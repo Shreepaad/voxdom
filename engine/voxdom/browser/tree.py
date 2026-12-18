@@ -489,7 +489,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
     lines = _tidy(lines, elements)
 
     u = urlsplit(raw["url"])
-    header = [f'Page: "{_clip(raw["title"], 80)}" | {u.netloc}{_clip(u.path, 60)}']
+    where = u.path + (f"?{u.query}" if u.query else "")   # page 2 of a list differs only here
+    header = [f'Page: "{_clip(raw["title"], 80)}" | {u.netloc}{_clip(where, 80)}']
     if focused_id:
         header.append(f"Focused: [{focused_id[-1]}]")
     footer = []

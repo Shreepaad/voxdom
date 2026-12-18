@@ -189,6 +189,36 @@ async def click(page: Page, el: Element, double: bool = False) -> ActionResult:
     return ActionResult(True, f"clicked [{el.id}] via DOM (element covered or hidden)")
 
 
+MEDIA_JS = """(() => {
+    const out = [];
+    for (const m of document.querySelectorAll("video, audio")) {
+        const r = m.getBoundingClientRect();
+        if (m.tagName === "VIDEO" && (r.width < 120 || r.height < 70)) continue;   // previews, ads
+        if (m.tagName === "AUDIO" && m.paused) continue;
+        let s = (m.tagName === "VIDEO" ? "video " : "audio ") + (m.paused ? "paused" : "playing");
+        s += m.muted || m.volume === 0 ? ", muted" : ", sound on";
+        if (m.playbackRate !== 1) s += ", speed " + m.playbackRate + "x";
+        const tracks = [...(m.textTracks || [])].filter(t => t.mode === "showing");
+        if (tracks.length) s += ", captions on";
+        out.push(s);
+        if (out.length >= 2) break;
+    }
+    return out.join("; ");
+})()"""
+
+
+async def link_href(page: Page, el: Element) -> str:
+    """The address a link element points to ("" if it isn't a link)."""
+    try:
+        obj = await _object_id(page, el)
+        r = await page.send("Runtime.callFunctionOn", {
+            "objectId": obj, "returnByValue": True,
+            "functionDeclaration": "function(){ const a = this.closest('a'); return a ? a.href : ''; }"})
+        return (r.get("result") or {}).get("value") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def focus(page: Page, el: Element) -> None:
     try:
         await page.send("DOM.focus", {"backendNodeId": el.backend_id})
@@ -461,7 +491,10 @@ FIND_JS = """((q) => {
         const t = norm(text);
         if (!t.includes(Q)) return;
         matches++;
-        const score = t === Q ? 3 : word.test(t) ? 2 : 1;
+        // "find History" means the History heading, not the 30 other places the word appears.
+        const kind = el.closest("h1,h2,h3,h4,h5,h6,[role=heading]") ? 2
+                   : el.closest("a,button,[role=button],[role=tab],summary,label") ? 1 : 0;
+        const score = (t === Q ? 3 : word.test(t) ? 2 : 1) * 3 + kind;
         if (score > bestScore) { best = el; bestScore = score; }
     };
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);

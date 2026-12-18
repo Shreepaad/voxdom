@@ -63,6 +63,9 @@ class Agent:
         self._read_left = ""
         self._amb_warned: set = set()
         self._sent, self._typed, self._request = {}, None, ""
+        # The inspector window is open: send what the model sees and decides (live only, never saved).
+        self.inspect = False
+        self._history_ref: list[dict] = []
         self._request_words = ""
         self.last_did = ""
 
@@ -86,6 +89,9 @@ class Agent:
         self._last_look = ""
         self._last_ok: dict | None = None
         self._fails: dict[tuple, int] = {}          # action -> times it failed this command
+        self._ok_count: dict[tuple, int] = {}       # action -> times it succeeded this command
+        self._spots: dict[tuple, int] = {}          # (screen, position) clicked successfully -> step
+        self._spot_warned: set = set()
         self._no_effect: dict[tuple, set] = {}      # action -> screens where it changed nothing
         emit = emit or (lambda e: None)
         confirm = confirm or _deny
@@ -107,6 +113,7 @@ class Agent:
         self._request_words = request + " " + " ".join(re.findall(r'^- "([^"]*)"', memory or "", re.M))
         result = AgentResult("max_steps", "I couldn't finish that.")
         spoke_ack = False
+        self._history_ref = history
 
         try:
             for step in range(self.max_steps):
@@ -117,6 +124,11 @@ class Agent:
                 t_snap = time.perf_counter()
                 prev_tree = tree if step > 0 else None
                 tree = first_tree if (step == 0 and first_tree is not None) else await env.snapshot()
+                page_wait_ms = 0
+                if step > 0 and history and _page_loading(tree, history[-1]["action"]):
+                    t_wait = time.perf_counter()
+                    tree = await _wait_for_page(env, tree)
+                    page_wait_ms = round((time.perf_counter() - t_wait) * 1000)
                 snap_ms = (time.perf_counter() - t_snap) * 1000
                 if history and not history[-1].get("changes_noted"):
                     # Tell the model what its last step visibly did: without it, an action whose
@@ -134,9 +146,17 @@ class Agent:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 screen_text, changes = self._view.show(tree)
+                screen_text = media_hints(screen_text)
+                changes = media_hints(changes) if changes else changes
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
                                     changes)
                 prep_ms = (time.perf_counter() - t_snap) * 1000 - snap_ms
+                if self.inspect:
+                    _emit(emit, {"type": "inspect_step", "step": step + 1, "request": request,
+                                 "app": getattr(tree, "app", None) or "", "url": getattr(tree, "url", "") or "",
+                                 "mode": "changes" if changes is not None else "whole",
+                                 "prompt": msgs[-1]["content"], "elements": len(getattr(tree, "elements", {}) or {}),
+                                 "page_wait_ms": page_wait_ms})
 
                 out, stats, final, act_task, speech = await self._generate(
                     msgs, tree, env, emit, confirm, step, spoke_ack)
@@ -173,13 +193,22 @@ class Agent:
                             "speculative": bool(stats.marks.get("speculative")),
                             "stopped_early": bool(stats.marks.get("stopped_early")),
                             "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
-                            "changes_only": changes is not None,
+                            "changes_only": changes is not None, "page_wait_ms": page_wait_ms,
                             "raw": out, "status": status, "detail": detail, "then": batch,
                             "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None)}
                 step_rec["screen_parts"] = screen_parts(tree.text())
                 if TRACE_SCREENS:
                     step_rec["screen"] = tree.text()
                 trace["steps"].append(step_rec)
+                if self.inspect:
+                    acts = [{"action": final, "status": status, "detail": detail}] + \
+                           [{"action": b["action"], "status": b["status"], "detail": b["detail"]} for b in batch]
+                    _emit(emit, {"type": "inspect_result", "step": step + 1, "output": out,
+                                 "actions": acts, "note": then_note,
+                                 "doubts": stats.marks.get("doubts") or [],
+                                 "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
+                                 "timing": {k: step_rec[k] for k in ("snapshot_ms", "page_wait_ms", "prep_ms",
+                                            "ttft_ms", "gen_ms", "gen_tokens", "prompt_tokens", "cached_tokens")}})
                 if step == 0 and speech and tool not in TERMINAL:
                     spoke_ack = True
 
@@ -234,6 +263,7 @@ class Agent:
                 for h in history[-(1 + len(batch)):]:
                     if h["result"].startswith("ok"):
                         self._worked.setdefault(_action_key(h), len(history))
+                        self._ok_count[_action_key(h)] = self._ok_count.get(_action_key(h), 0) + 1
                         self._note_sent(h, step + 1)
                     elif not h["result"].startswith("repeat"):
                         self._fails[_action_key(h)] = self._fails.get(_action_key(h), 0) + 1
@@ -246,9 +276,11 @@ class Agent:
                     break
                 redos = redos + 1 if status == "repeat" and detail.startswith("not repeated:") else 0
                 if redos >= 2:
-                    # It keeps wanting to redo something that already worked, only because the screen
-                    # didn't visibly change (a call button, a background action).
-                    result = AgentResult("done", "I did that, but I don't see a change on screen.")
+                    # It keeps wanting to redo something that already worked: because the screen didn't
+                    # visibly change (a call button, a background action), or it doubts a click that did.
+                    worked = any("it worked" in (h.get("result") or "") for h in history[-3:])
+                    result = AgentResult("done", "Done." if worked or "it worked" in detail else
+                                         "I did that, but I don't see a change on screen.")
                     break
                 if repeats >= 3:
                     result = AgentResult("stuck", "I seem to be stuck. Can you tell me more?")
@@ -268,6 +300,8 @@ class Agent:
                 kind = _settle_kind(dict(last, element_id=self._view.real_id(tree, last.get("element_id"))), tree)
                 await self._settle_and_preread(env, kind, last, request, history, extra, memory)
                 step_rec["settle_ms"] = round((time.perf_counter() - t_settle) * 1000)
+                if self.inspect:
+                    _emit(emit, {"type": "inspect_settle", "step": step + 1, "settle_ms": step_rec["settle_ms"]})
         except asyncio.CancelledError:
             result = AgentResult("cancelled", "")
             raise
@@ -371,9 +405,12 @@ class Agent:
         forced = prefix is not None
         if prefix is None:
             prefix = "why:" if step > 0 else ""
+        extra_kw = {"doubts": True} if self.inspect else {}
+        if self.inspect:
+            _emit(emit, {"type": "inspect_text", "step": step + 1, "text": prefix, "start": not forced})
         fut = asyncio.wrap_future(self.worker.submit(
             self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix,
-            checkpoint_before=prompt.CHECKPOINT))
+            checkpoint_before=prompt.CHECKPOINT, **extra_kw))
         fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(q.put_nowait, None))
 
         parser = StreamParser()
@@ -383,16 +420,20 @@ class Agent:
         speech_parts: list[str] = []
         speak = False
         first_line, first_done, rambling = prefix, False, False
+        rest, rest_checked = "", False
         while True:
             piece = await q.get()
             if piece is None:
                 break
+            if self.inspect and not rambling:
+                _emit(emit, {"type": "inspect_text", "step": step + 1, "text": piece})
             if rambling:
                 continue
             if not first_done:
                 first_line += piece
                 if "\n" in first_line:
                     first_done = True
+                    rest = first_line.split("\n", 1)[1]
                 elif len(first_line) > WHY_MAX and not forced and not _ACTION_START.match(first_line):
                     # The reasoning line is running away (1 step in ~30: "I will try X. If it doesn't
                     # work... Let's try X..." for up to 1200 tokens, 5-14 s). Cut it and make the
@@ -400,6 +441,23 @@ class Agent:
                     rambling = True
                     stop_evt.set()
                     continue
+            elif not rest_checked:
+                rest += piece
+            if first_done and not rest_checked:
+                line2 = rest.split("\n", 1)[0].strip()
+                if "\n" in rest or len(line2) > 60:
+                    rest_checked = True
+                    line1 = first_line.split("\n", 1)[0].strip().removeprefix("why:").strip()
+                    if line2 and not _ACTION_START.match(line2) and not line2.startswith(("say:", "why:")) \
+                            and not _ACTION_START.match(line1):
+                        # A second line of thinking instead of the action: the start of a long
+                        # monologue (1000+ tokens, 14 s seen). Keep the first line, write the action.
+                        stop_evt.set()
+                        if forced:
+                            break   # already the second try: stop here (no valid action -> one format retry)
+                        rambling = True
+                        first_line = first_line.split("\n", 1)[0]
+                        continue
             for kind, val in parser.feed(piece):
                 if kind == "action":
                     tool = val["tool"]
@@ -429,7 +487,7 @@ class Agent:
                 stop_evt.set()
         out, stats = await fut
         if rambling:
-            cut = _cut_reasoning(first_line)
+            cut = first_line if len(first_line) <= WHY_MAX else _cut_reasoning(first_line)
             out2, stats2, final, act_task, speech = await self._generate(
                 msgs, tree, env, emit, confirm, step, spoke_ack, prefix=cut + "\n")
             stats2.total_ms += stats.total_ms
@@ -513,6 +571,32 @@ class Agent:
                                  "request, use done; otherwise do the next part"
             return "repeat", "refused: this exact action already did nothing on this same screen. Do something " \
                              "different (another element, find, click \"text\", search, look) or ask_user"
+        many = _MANY.search(self._request) or _STEPPER.search(key[1] if isinstance(key[1], str) else "")
+        if tool in ("click", "double_click", "right_click", "back") and key in self._worked and not many:
+            # Clicking the same thing again after it worked does it twice (two meetings, a second
+            # message) or undoes it (a toggle). Seen often: "it is focused now, so click it to start".
+            did = "went back" if tool == "back" else "clicked this"
+            return "repeat", f"not repeated: step {self._worked[key]} already {did} and it worked (the " \
+                             f"screen changed after it). Doing it again would do it twice or undo it. If that " \
+                             "completes the request, use done; otherwise the next part is a different control"
+        if tool == "scroll" and _scroll_reversals(self._history_ref) >= 2 and not many:
+            # Down, up, down...: the thing isn't where it's being looked for.
+            return "repeat", "refused: scrolling back and forth isn't finding it. Use find \"words\" to jump to " \
+                             "it, click a link to it (e.g. in the page's contents), or ask_user"
+        if tool in ("click", "double_click") and el is not None and el.bounds and not many \
+                and not _STEPPER.search(el.name or "") and _spot(tree, el) in self._spots \
+                and _spot(tree, el) not in self._spot_warned:
+            # Said once; if it clicks again anyway it may be correcting a wrong first click
+            # (YouTube starts muted: the first click on "mute" turned sound on).
+            self._spot_warned.add(_spot(tree, el))
+            return "repeat", f"not repeated: step {self._spots[_spot(tree, el)]} already clicked this same button " \
+                             "and it worked (its label changes when clicked: Pause becomes Play, Mute becomes " \
+                             "Unmute). Clicking again would undo it. Check the screen: if the request is done, use " \
+                             "done; if the first click did the opposite, click it again"
+        if self._ok_count.get(key, 0) >= 2 and tool not in _REPEATABLE and not many:
+            return "repeat", f"refused: this already ran {self._ok_count[key]} times in this command and the " \
+                             "request still isn't done, so it isn't working. Do something different (another " \
+                             "element, the page's own search box, find, look) or ask_user"
 
         if tool in ("search", "create"):
             url = sites.search_url(action.get("text") or "") if tool == "search" else \
@@ -585,6 +669,15 @@ class Agent:
             return "error", str(e)
         ok = getattr(r, "ok", True)
         detail = getattr(r, "detail", "")
+        real = action.get("element_id")
+        if shown_id is not None and real is not None and real != shown_id:
+            # The model knows this element by its shown number (stable numbering); "clicked [14]"
+            # for its [47] made it think something else was clicked.
+            detail = detail.replace(f"[{real}]", f"[{shown_id}]")
+        if ok and tool in ("scroll", "navigate", "back", "search", "switch_tab", "new_tab", "find", "open_app"):
+            self._spots.clear()  # what sits at a position is different now
+        if ok and tool in ("click", "double_click") and el is not None and el.bounds:
+            self._spots.setdefault(_spot(tree, el), len(self._history_ref) + 1)
         if tool == "read" and ok:
             detail = self._read_chunk(detail)
         _emit(emit, {"type": "action_result", "ok": ok, "detail": detail[:300]})
@@ -669,6 +762,92 @@ _STOP = {"the", "a", "an", "to", "and", "or", "of", "in", "on", "for", "with", "
 
 
 _AGAIN = re.compile(r"\b(again|twice|times|repeat|resend|another)\b", re.I)
+# The request asks for something more than once ("add two slides", "next three times", "like all of them").
+_MANY = re.compile(r"\b(again|twice|thrice|times|repeat|resend|another|each|every|all|both|several|few|"
+                   r"two|three|four|five|six|seven|eight|nine|ten|\d+)\b", re.I)
+# Controls that are meant to be pressed repeatedly.
+_STEPPER = re.compile(r"\b(next|previous|prev|back|forward|more|increase|decrease|increment|decrement|zoom|"
+                      r"undo|redo|up|down|left|right|skip|refresh|reload|retry|try again|continue|ok|close|"
+                      r"dismiss|expand|collapse|page \d+)\b|^\W{1,2}(\s|$)", re.I)
+# Fine to run many times: they move around or look without changing anything.
+def _spot(tree, el) -> tuple:
+    """Where an element is: the page (header line) plus its rounded position."""
+    head = (tree.text().split("\n", 1)[0])[:120]
+    x, y, w, h = el.bounds[:4]
+    return head, round((x + w / 2) / 12), round((y + h / 2) / 12)
+
+
+_MEDIA = re.compile(r'(\[\d+\] button "((?:pause|mute|unmute)\b[^"]*)")', re.I)
+
+
+def media_hints(text: str) -> str:
+    """A media button's label says what clicking does, not the current state: "Pause" is shown
+    while playing. The model kept reading "Pause (k)" as "paused" and clicking it (6 times on
+    YouTube). State the meaning next to it."""
+    def hint(m):
+        name = m.group(2).lower()
+        what = ("playing now; clicking pauses it" if name.startswith("pause") else
+                "muted now; clicking turns sound on" if name.startswith("unmute") else
+                "sound is on now; clicking mutes it")
+        return f"{m.group(1)} ({what})"
+    return _MEDIA.sub(hint, text)
+
+
+_REPEATABLE = {"scroll", "read", "key", "look", "find", "hover", "copy", "switch_tab"}
+
+
+def _scroll_reversals(history: list[dict]) -> int:
+    """How often the scrolling direction flipped among the latest consecutive scrolls."""
+    dirs = []
+    for h in reversed(history):
+        a = h["action"]
+        if a["tool"] != "scroll" or not h["result"].startswith("ok"):
+            break
+        dirs.append("up" if "up" in (a.get("text") or "").lower() else "down")
+    return sum(1 for x, y in zip(dirs, dirs[1:]) if x != y)
+BROWSERS = {"Brave Browser", "Google Chrome", "Safari", "Arc", "Microsoft Edge", "Vivaldi", "Opera", "Chromium",
+            "Firefox", "Google Chrome Canary", "Orion", "Zen"}
+PAGE_WAIT_S = 3.0      # most a page load is waited for
+PAGE_MIN_TOKENS = 200  # less web page than this right after loading something: maybe still loading
+
+
+def _page_loading(tree, last_action: dict) -> bool:
+    """A browser right after something that loads a page, showing (almost) no web page yet.
+    Its UI goes quiet while the page is still coming over the network, so settling ends early."""
+    if getattr(tree, "app", None) not in BROWSERS:
+        return False
+    tool = last_action.get("tool")
+    if not (tool in ("navigate", "search", "create", "type_submit", "back", "click", "double_click")
+            or (tool == "key" and _is_submit_key(last_action))):
+        return False
+    parts = screen_parts(tree.text(), top=50)
+    if "tabs" not in parts and "toolbar" not in parts:
+        return False  # not the browser's own window (a dialog, full screen video...)
+    return _page_tokens(parts) < PAGE_MIN_TOKENS
+
+
+def _page_tokens(parts: dict[str, int]) -> int:
+    """Size of everything that is not the browser itself (a web page, a PDF viewer...)."""
+    return sum(v for k, v in parts.items() if k not in ("tabs", "toolbar", "header", "other"))
+
+
+async def _wait_for_page(env, tree):
+    """Read again until the web page shows up and holds still (or PAGE_WAIT_S passes)."""
+    t0, prev, still = time.perf_counter(), tree.text(), 0
+    while time.perf_counter() - t0 < PAGE_WAIT_S:
+        await asyncio.sleep(0.15)
+        try:
+            tree = await env.snapshot()
+        except Exception:  # noqa: BLE001
+            break
+        text = tree.text()
+        page = _page_tokens(screen_parts(text, top=50))
+        still = still + 1 if text == prev else 0
+        # Done: a full page that held still, or a small one (an error page) that held still a while.
+        if (page >= PAGE_MIN_TOKENS and still >= 1) or (page > 0 and still >= 4):
+            break
+        prev = text
+    return tree
 
 
 def _norm(text) -> str:
@@ -685,7 +864,8 @@ def _unnumbered_lines(tree) -> list[str]:
     out = []
     for ln in tree.text().splitlines():
         t = ln.strip()
-        if not t or "[" in t or t.startswith(("Page:", "App:", "Tabs:", "Menus:", "Focused:", "---", "#")) or t.endswith(":"):
+        if not t or "[" in t or t.startswith(("Page:", "App:", "Tabs:", "Menus:", "Focused:", "Media:", "---", "#")) \
+                or t.endswith(":"):
             continue
         m = re.match(r'^[a-z]+ "(.+)"$', t)  # `image "Profile"` -> Profile
         out.append((m.group(1) if m else t)[:80])

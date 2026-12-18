@@ -9,7 +9,7 @@ from voxdom.native.session import NativeResult, NativeTree
 
 
 def el(i, role, name):
-    return Element(i, role, name, None, [], None, i, None, [0, 0, 10, 10])
+    return Element(i, role, name, None, [], None, i, None, [0, 20 * i, 10, 10])
 
 
 def screen(*lines, els=()):
@@ -336,3 +336,138 @@ def test_redoing_a_succeeded_action_ends_honestly():
     env = FakeEnv(page)   # calling shows nothing on screen
     res, _ = run(["click 5\n"] + ["why: x\nclick 5\n"] * 4, env, request="call her")
     assert len(env.done) == 1 and res.status == "done" and "don't see a change" in res.speech
+
+
+def test_clicking_again_after_it_worked_is_refused():
+    # Real trace (chess.com): clicked "1 min", the button became focused, then "it is focused now,
+    # so clicking it will start the game" clicked it again. Same in Zoom (two "Start new meeting").
+    before = screen("Page: Play", '[34] button "1 min"', els=[el(34, "button", "1 min")])
+    after = screen("Page: Play", '[34] button "1 min" (focused)', '[40] button "Play"',
+                   els=[el(34, "button", "1 min"), el(40, "button", "Play")])
+    def act(env, a):
+        env.tree = after
+    env = FakeEnv(before, act)
+    res, llm = run(["click 34\n", "why: it is focused, click it to start\nclick 34\n",
+                    "why: start it with Play\nclick 40\n", "why: started\ndone\nsay: Started.\n"], env,
+                   request="start a one minute game")
+    assert [a["element_id"] for a in env.done] == [34, 40]
+    assert "already clicked this and it worked" in llm.prompts[2]
+    assert res.status == "done"
+
+
+def test_repeating_is_allowed_when_asked_for_or_for_next_buttons():
+    page = screen("Page: Deck", '[3] button "New slide"', '[4] button "Next"',
+                  els=[el(3, "button", "New slide"), el(4, "button", "Next")])
+    pages = iter(range(100))
+    def act(env, a):  # every click changes the screen a little
+        n = next(pages)
+        env.tree = screen(f"Page: Deck {n}", '[3] button "New slide"', '[4] button "Next"',
+                          els=[el(3, "button", "New slide"), el(4, "button", "Next")])
+    env = FakeEnv(page, act)
+    run(["click 3\n", "why: one more\nclick 3\n", "why: x\ndone\n"], env, request="add two slides")
+    assert [a["element_id"] for a in env.done] == [3, 3]
+    env = FakeEnv(page, act)
+    run(["click 4\n", "why: x\nclick 4\n", "why: x\nclick 4\n", "why: x\ndone\n"], env, request="go forward a bit")
+    assert [a["element_id"] for a in env.done] == [4, 4, 4]
+
+
+def test_doing_the_same_thing_a_third_time_is_refused():
+    # Real trace (YouTube in Brave): address bar search -> Google -> back to YouTube -> address bar
+    # search again..., 8 steps in a circle.
+    yt = screen("Page: YouTube", '[7] textfield "Address and search bar"', els=[el(7, "textfield", "Address and search bar")])
+    google = screen("Page: crab rave - Google", '[7] textfield "Address and search bar"',
+                    els=[el(7, "textfield", "Address and search bar")])
+    class Env(FakeEnv):
+        async def execute(self, a):
+            self.done.append(dict(a))
+            self.tree = google if a["tool"] == "type_submit" else yt
+            # the address bar keeps the text after Enter, so it doesn't count as sent
+            return NativeResult(True, "typed and pressed Enter; the text is still in the field"
+                                if a["tool"] == "type_submit" else "opened")
+    env = Env(yt)
+    res, llm = run(['type_submit 7 "crab rave"\n', "why: x\nnavigate https://www.youtube.com\n",
+                    'why: x\ntype_submit 7 "crab rave"\n', "why: x\nnavigate https://www.youtube.com\n",
+                    'why: x\ntype_submit 7 "crab rave"\n', "why: x\nask_user\nsay: I can't find YouTube's search.\n"],
+                   env, request="play crab rave on youtube")
+    assert [a["tool"] for a in env.done].count("type_submit") == 2
+    assert any("already ran 2 times" in p for p in llm.prompts)
+    assert res.status == "ask_user"
+
+
+def test_waits_for_a_page_that_is_still_loading():
+    # Real traces: right after navigate in Brave, half the screens had no web page at all
+    # (the browser goes quiet while waiting on the network), so the model saw only the toolbar.
+    chrome = ["tabs:", '  [1] tab "YouTube"', "toolbar:", '  [7] textfield "Address and search bar"']
+    blank = screen("App: Brave Browser", *chrome, els=[el(1, "tab", "YouTube"), el(7, "textfield", "Address")])
+    loaded = screen("App: Brave Browser", *chrome, 'webpage "YouTube":',
+                    *[f'  [{20 + i}] link "Video {i} with a fairly long title here"' for i in range(30)],
+                    els=[el(1, "tab", "YouTube"), el(7, "textfield", "Address")]
+                        + [el(20 + i, "link", f"Video {i} with a fairly long title here") for i in range(30)])
+    class Env(FakeEnv):
+        reads = 0
+        async def snapshot(self):
+            if self.done:
+                self.reads += 1
+                return blank if self.reads < 3 else loaded
+            return blank
+    env = Env(blank)
+    res, llm = run(["navigate https://www.youtube.com\n", "why: x\nclick 20\n", "why: x\ndone\n"], env)
+    assert "Video 0" in llm.prompts[1]
+
+
+def test_going_back_twice_is_refused_unless_asked():
+    # Real-site run: "go back" went back three times (Algae -> Lichen -> Fungus -> ...).
+    pages = iter(range(100))
+    def act(env, a):
+        env.tree = screen(f"Page: {next(pages)}", '[1] link "x"', els=[el(1, "link", "x")])
+    env = FakeEnv(screen("Page: Algae", '[1] link "x"', els=[el(1, "link", "x")]), act)
+    res, llm = run(["back\n", "why: go back\nback\n", "why: x\ndone\n"], env, request="go back")
+    assert [a["tool"] for a in env.done] == ["back"]
+    assert "already went back" in llm.prompts[2]
+    env = FakeEnv(screen("Page: Algae", '[1] link "x"', els=[el(1, "link", "x")]), act)
+    run(["back\n", "why: x\nback\n", "why: x\ndone\n"], env, request="go back two pages")
+    assert [a["tool"] for a in env.done] == ["back", "back"]
+
+
+def test_scrolling_back_and_forth_is_stopped():
+    # Real-site run (Wikipedia "go to the history section"): down, down, up, up, down, up...
+    pages = iter(range(100))
+    def act(env, a):
+        env.tree = screen(f"Page: Eiffel {next(pages)}", '[1] link "History"', els=[el(1, "link", "History")])
+    env = FakeEnv(screen("Page: Eiffel", '[1] link "History"', els=[el(1, "link", "History")]), act)
+    res, llm = run(["scroll down\n", "why: x\nscroll up\n", "why: x\nscroll down\n", "why: x\nscroll up\n",
+                    "why: x\nclick 1\n", "why: x\ndone\n"], env, request="go to the history section")
+    assert [a.get("text") for a in env.done if a["tool"] == "scroll"] == ["down", "up", "down"]
+    assert any("scrolling back and forth" in p for p in llm.prompts)
+    assert env.done[-1]["tool"] == "click"
+
+
+def test_media_buttons_say_what_they_mean():
+    from voxdom.brain.agent import media_hints
+    t = media_hints('[14] button "Pause (k)"\n[11] button "Mute (m)"\n[12] button "Unmute (m)"\n[3] button "Play"')
+    assert "playing now" in t and "sound is on now" in t and "muted now" in t
+    assert t.endswith('[3] button "Play"')   # "Play" is too common (games, music apps) to guess
+
+
+def test_a_toggle_is_not_clicked_again_when_its_label_flips():
+    # Real-site run (YouTube): the video was playing; "Pause (k)" was read as "paused" and the
+    # button clicked 6 times. Its name flips Pause <-> Play, so the name-based check missed it.
+    playing = screen('Page: Crab Rave', '[14] button "Pause (k)"', els=[el(14, "button", "Pause (k)")])
+    paused = screen('Page: Crab Rave', '[14] button "Play (k)"', els=[el(14, "button", "Play (k)")])
+    def act(env, a):
+        env.tree = paused if env.tree is playing else playing
+    env = FakeEnv(paused, act)
+    res, llm = run(["click 14\n", "why: still paused, play it\nclick 14\n", "why: x\ndone\n"], env,
+                   request="play the video")
+    assert len(env.done) == 1
+    assert "already clicked this same button" in llm.prompts[2]
+
+
+def test_a_second_line_of_thinking_is_cut_and_the_action_follows():
+    # Real-site run: line 1 reasoning, then 1000+ tokens of "Let's look... Wait... Usually..." (14 s).
+    env = FakeEnv(screen("Page: Lichen", '[5] link "Fungus"', els=[el(5, "link", "Fungus")]))
+    res, llm = run(["click 1\n" if False else 'why: the fungus link opens the article\nLet\'s look at the elements. ' + "Wait, maybe " * 40 + "\nclick 5\n",
+                    "click 5\n", "why: opened\ndone\n"], env, request="open the article about fungi")
+    assert env.done[0]["element_id"] == 5
+    assert llm.prefixes[1].startswith("why: the fungus link opens the article\n")
+    assert res.steps[0]["reasoning_cut"]

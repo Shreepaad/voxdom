@@ -31,12 +31,12 @@ public final class HUDModel: ObservableObject {
 
     var tint: Color {
         switch phase {
-        case .listening: return Color(red: 0.35, green: 0.65, blue: 1.0)
-        case .transcribing, .thinking, .settling: return Color(red: 1.0, green: 0.7, blue: 0.3)
-        case .looking: return Color(red: 0.4, green: 0.85, blue: 0.95)
-        case .acting: return Color(red: 0.4, green: 0.85, blue: 0.55)
-        case .done: return Color(red: 0.35, green: 0.85, blue: 0.5)
-        case .confirm, .error: return Color(red: 1.0, green: 0.4, blue: 0.4)
+        case .listening: return Color(red: 0.4, green: 0.68, blue: 1.0)
+        case .transcribing, .thinking, .settling: return Color(red: 1.0, green: 0.74, blue: 0.38)
+        case .looking: return Color(red: 0.45, green: 0.82, blue: 0.95)
+        case .acting: return Color(red: 0.45, green: 0.85, blue: 0.6)
+        case .done: return Color(red: 0.42, green: 0.85, blue: 0.56)
+        case .confirm, .error: return PillView.red
         case .idle: return Color.white.opacity(0.6)
         }
     }
@@ -72,16 +72,18 @@ public final class HUDModel: ObservableObject {
 
 struct PillView: View {
     @ObservedObject var model: HUDModel
-    private let spring = Animation.spring(response: 0.36, dampingFraction: 0.85)
-    static let width: CGFloat = 400
+    private let spring = Animation.spring(response: 0.34, dampingFraction: 0.9)
+    static let width: CGFloat = 372
+    static let radius: CGFloat = 16
+    static let red = Color(red: 1.0, green: 0.42, blue: 0.4)
 
     var body: some View {
         VStack {
             if model.visible {
                 card
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.9, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -8)),
-                        removal: .scale(scale: 0.96, anchor: .top).combined(with: .opacity)))
+                        insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -4)),
+                        removal: .scale(scale: 0.98, anchor: .top).combined(with: .opacity)))
             }
             Spacer(minLength: 0)
         }
@@ -90,125 +92,117 @@ struct PillView: View {
         .animation(spring, value: model.visible)
     }
 
+    private var isConfirm: Bool { model.phase == .confirm }
+
     private var card: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let shape = RoundedRectangle(cornerRadius: PillView.radius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
             header
-            if !model.heard.isEmpty { heard }
+            if !model.heard.isEmpty {
+                heard.padding(.top, 8)
+            }
             if !model.steps.isEmpty {
-                divider
-                stepList
+                stepList.padding(.top, 12)
             }
             if !model.line.isEmpty {
-                divider
                 Text(model.line)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity.combined(with: .offset(y: 4)))
+                    .padding(.top, model.steps.isEmpty ? 10 : 14)
+                    .transition(.opacity.combined(with: .offset(y: 3)))
             }
-            if model.phase == .confirm { keyHints }
+            if isConfirm { keyHints.padding(.top, 14) }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 13)
         .frame(width: PillView.width, alignment: .leading)
         .background(
             ZStack {
-                if model.preview { Color(white: 0.16) } else { VisualEffect() }
-                Color.black.opacity(0.45)
+                if model.preview { Color(white: 0.17) } else { VisualEffect() }
+                Color.black.opacity(0.32)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(shape)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(model.tint.opacity(0.55), lineWidth: 1)
-        )
-        .shadow(color: model.tint.opacity(0.25), radius: 14, y: 2)
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 6)
+        .overlay(shape.strokeBorder(.white.opacity(0.1), lineWidth: 1))
+        .overlay(shape.strokeBorder(PillView.red.opacity(isConfirm ? 0.55 : 0), lineWidth: 1))
+        .shadow(color: .black.opacity(0.28), radius: 16, y: 8)
+        .shadow(color: .black.opacity(0.12), radius: 1.5, y: 0.5)
         .animation(spring, value: model.phase)
         .animation(spring, value: model.steps)
         .animation(spring, value: model.line)
         .animation(.easeOut(duration: 0.15), value: model.heard)
     }
 
-    private var divider: some View {
-        Rectangle().fill(.white.opacity(0.1)).frame(height: 1)
-    }
-
     private var header: some View {
-        HStack(spacing: 10) {
-            Indicator(model: model).frame(width: 28, height: 28)
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 9) {
+            Indicator(model: model).frame(width: 22, height: 22)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(model.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(model.tint)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isConfirm ? PillView.red : .white)
+                    .lineLimit(1)
+                    .layoutPriority(1)
                     .contentTransition(.opacity)
                 if !model.hint.isEmpty {
                     Text(model.hint)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .contentTransition(.opacity)
                 }
             }
             Spacer(minLength: 0)
-            if model.steps.count > 1 {
-                Text("\(model.steps.count) steps")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Capsule().fill(.white.opacity(0.1)))
-            }
         }
     }
 
     private var heard: some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "quote.opening")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.white.opacity(0.35))
-                .padding(.top, 3)
-            Text(model.heard + (model.heardLive ? " ▍" : ""))
-                .font(.system(size: 14))
-                .foregroundStyle(.white.opacity(model.heardLive ? 0.95 : 0.75))
-                .lineLimit(3)
-                .truncationMode(.head)
-                .fixedSize(horizontal: false, vertical: true)
-                .contentTransition(.interpolate)
-        }
+        Text(model.heard + (model.heardLive ? " ▍" : ""))
+            .font(.system(size: 13))
+            .foregroundStyle(.white.opacity(model.heardLive ? 0.85 : 0.6))
+            .lineLimit(3)
+            .truncationMode(.head)
+            .fixedSize(horizontal: false, vertical: true)
+            .contentTransition(.interpolate)
     }
 
-    /// The last few steps; older ones fade so the current one stands out.
+    /// The last few steps; finished ones recede so the current one stands out.
     private var stepList: some View {
-        let shown = Array(model.steps.suffix(5))
+        let shown = Array(model.steps.suffix(4))
         let hidden = model.steps.count - shown.count
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             if hidden > 0 {
-                Text("+ \(hidden) earlier")
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
+                Text("+\(hidden) earlier")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.32))
+                    .padding(.leading, 20)
             }
-            ForEach(Array(shown.enumerated()), id: \.element.id) { i, st in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    StepIcon(state: st.state).frame(width: 14)
+            ForEach(shown) { st in
+                HStack(alignment: .top, spacing: 8) {
+                    // Centred on the first line of text.
+                    StepIcon(state: st.state).frame(width: 12, height: 15)
                     Text(st.text)
-                        .font(.system(size: 13, weight: st.state == .running ? .medium : .regular))
-                        .foregroundStyle(.white.opacity(st.state == .running ? 1 : (i == shown.count - 1 ? 0.85 : 0.6)))
+                        .font(.system(size: 12, weight: st.state == .running ? .medium : .regular))
+                        .foregroundStyle(.white.opacity(st.state == .running ? 0.95 : (st.state == .failed ? 0.75 : 0.5)))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.opacity.combined(with: .offset(y: -3)))
             }
         }
     }
 
     private var keyHints: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             KeyCap(key: "return", label: "Yes, do it")
             KeyCap(key: "esc", label: "No")
             Spacer(minLength: 0)
             Text("or say yes / no")
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.5))
+                .foregroundStyle(.white.opacity(0.38))
         }
-        .padding(.top, 2)
     }
 }
 
@@ -217,13 +211,13 @@ struct StepIcon: View {
     var body: some View {
         switch state {
         case .running:
-            Spinner(color: .white, size: 10, lineWidth: 1.8)
+            Spinner(color: .white.opacity(0.9), size: 9, lineWidth: 1.6)
         case .ok:
-            Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Color(red: 0.4, green: 0.85, blue: 0.55))
+            Image(systemName: "checkmark").font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.4))
         case .failed:
-            Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                .foregroundStyle(PillView.red)
         }
     }
 }
@@ -232,14 +226,14 @@ struct KeyCap: View {
     let key: String
     let label: String
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Text(key)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.18)))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.white.opacity(0.25), lineWidth: 0.5))
-            Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 6).frame(height: 18)
+                .background(RoundedRectangle(cornerRadius: 4.5, style: .continuous).fill(.white.opacity(0.1)))
+                .overlay(RoundedRectangle(cornerRadius: 4.5, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+            Text(label).font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
         }
     }
 }
@@ -251,31 +245,31 @@ struct Indicator: View {
 
     var body: some View {
         ZStack {
-            Circle().fill(model.tint.opacity(0.16))
+            Circle().fill(model.tint.opacity(0.18))
             Group {
                 switch model.phase {
                 case .listening: MicBars(levels: model.levels, color: model.tint)
-                case .transcribing, .thinking, .settling: Spinner(color: model.tint)
+                case .transcribing, .thinking, .settling: Spinner(color: model.tint, size: 11, lineWidth: 1.8)
                 case .acting:
                     Image(systemName: "cursorarrow.click.2").symbolEffect(.bounce, value: model.steps.count)
                 case .looking:
                     Image(systemName: "eye").symbolEffect(.pulse)
                 case .confirm:
-                    Image(systemName: "exclamationmark.shield.fill").symbolEffect(.pulse)
+                    Image(systemName: "exclamationmark").fontWeight(.heavy).symbolEffect(.pulse)
                 case .done:
                     Image(systemName: "checkmark").fontWeight(.bold).transition(.scale.combined(with: .opacity))
                 case .error:
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: "xmark").fontWeight(.bold)
                 case .idle:
                     Image(systemName: "waveform")
                 }
             }
-            .font(.system(size: 13, weight: .semibold))
+            .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(model.tint)
-            .transition(.scale(scale: 0.6).combined(with: .opacity))
+            .transition(.scale(scale: 0.7).combined(with: .opacity))
             .id(model.phase)
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: model.phase)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: model.phase)
     }
 }
 
@@ -284,11 +278,11 @@ struct MicBars: View {
     let levels: [CGFloat]
     let color: Color
     var body: some View {
-        HStack(spacing: 2.5) {
+        HStack(spacing: 1.5) {
             ForEach(0..<5, id: \.self) { i in
                 Capsule()
                     .fill(color)
-                    .frame(width: 2.5, height: 4 + 14 * min(1, levels[safe: i] ?? 0))
+                    .frame(width: 2, height: 3 + 9 * min(1, levels[safe: i] ?? 0))
             }
         }
         .animation(.spring(response: 0.16, dampingFraction: 0.6), value: levels)
@@ -570,7 +564,7 @@ public enum HUDPreview {
         ]
         let column = VStack(spacing: 16) {
             ForEach(Array(samples.enumerated()), id: \.offset) { _, m in
-                PillView(model: m).frame(height: 300, alignment: .top)
+                PillView(model: m).frame(height: 230, alignment: .top)
             }
         }
         .padding(20)

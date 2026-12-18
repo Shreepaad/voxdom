@@ -35,6 +35,14 @@ class BrowserSession:
     async def snapshot(self) -> TreeSnapshot:
         page = await self.refresh_page()
         self.tree = await snapshot(page)
+        try:
+            media = await asyncio.wait_for(page.evaluate(A.MEDIA_JS), 0.5)
+        except Exception:  # noqa: BLE001
+            media = None
+        if media:
+            # The real state, from the page: button labels ("Pause", "Mute") say what a click
+            # does, and YouTube starts videos muted, so guessing from labels went wrong.
+            self.tree.lines.insert(1, f"Media: {media}")
         # With several tabs open, list them so "switch to my GitHub tab" works.
         targets = await self.browser.page_targets()
         if len(targets) > 1:
@@ -104,7 +112,23 @@ class BrowserSession:
         if tool in ("click", "double_click") and eid is None and text.strip():
             return await A.click_text(page, text, double=tool == "double_click")
         if tool == "click":
-            return await A.click(page, self.element(eid))
+            el = self.element(eid)
+            if el.role != "link":
+                return await A.click(page, el)
+            before = await page.evaluate("location.href")
+            r = await A.click(page, el)
+            # Sites like GitHub switch pages in place: the DOM goes quiet before the new page is
+            # drawn, so the next screen would still show the old one ("the click did nothing").
+            for _ in range(10):
+                if await page.evaluate("location.href") != before:
+                    return r
+                await asyncio.sleep(0.1)
+            # Still here: a page still starting up can drop the click (BBC "Sport"). Open the link.
+            href = await A.link_href(page, el)
+            if href and href.split("#")[0] != before.split("#")[0] and href.startswith(("http://", "https://")):
+                await A.navigate(page, href)
+                return A.ActionResult(True, f"{r.detail}; it didn't open, so opened its link {href[:80]}")
+            return r
         if tool == "double_click":
             return await A.click(page, self.element(eid), double=True)
         if tool == "hover":
@@ -135,9 +159,9 @@ class BrowserSession:
             return await A.drag(page, *pts[0], *pts[1])
         if tool == "quit_app":
             return A.ActionResult(False, "quit_app works for desktop apps, not web pages; close the tab with key Meta+W")
-        if tool == "type":
+        if tool in ("type", "type_submit"):
             el = self.element(eid) if eid is not None else None
-            submit = bool(action.get("submit"))
+            submit = bool(action.get("submit")) or tool == "type_submit"
             clear = bool(action.get("clear")) or (el is not None and not text and not submit)  # type ID "" = empty it
             return await A.type_text(page, el, text, clear=clear, submit=submit)
         if tool == "key":

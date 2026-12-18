@@ -22,4 +22,25 @@ final class MenuScoreTests: XCTestCase {
         XCTAssertEqual(best("show sidebar", items), ["View", "Show Sidebar"])
         XCTAssertEqual(best("New Note", [["File", "New Note"], ["File", "New Folder"]]), ["File", "New Note"])
     }
+
+    func testWordsInsideOtherWordsDoNotMatch() {
+        // "View" used to choose the bookmark "Top Interview 150" (interVIEW).
+        let items = [["Bookmarks", "Top Interview 150 - Study Plan - LeetCode"], ["Edit", "Find"]]
+        XCTAssertNil(best("View", items))
+    }
+
+    func testUserContentMenusOnlyWhenNamed() {
+        let items = [["Bookmarks", "Dark Mode Tips"], ["View", "Dark Mode"]]
+        XCTAssertEqual(best("dark mode", items), ["View", "Dark Mode"])
+        XCTAssertEqual(best("dark mode tips", [["Bookmarks", "Dark Mode Tips"]]), ["Bookmarks", "Dark Mode Tips"])
+    }
+
+    func testAWholeMenuIsListedNotGuessed() {
+        let paths = [["View", "Developer", "View Source"], ["View", "Always Show Bookmarks Bar"], ["File", "New Tab"]]
+        let listing = AXActions.menuListing("view", paths)
+        XCTAssertNotNil(listing)
+        XCTAssertTrue(listing!.contains("Developer > View Source"))
+        XCTAssertFalse(listing!.contains("New Tab"))
+        XCTAssertNil(AXActions.menuListing("new tab", paths))
+    }
 }

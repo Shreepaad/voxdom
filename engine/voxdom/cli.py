@@ -136,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default=None)
     p.add_argument("--tasks", default=None, help="glob of task files")
     p.add_argument("--only", default=None, help="comma-separated task ids")
+    p.add_argument("--via-engine", default=None, metavar="APP",
+                   help="send tasks to the running Voxdom, acting in APP through accessibility (e.g. \"Google Chrome\")")
 
     args = ap.parse_args(argv)
     if args.cmd == "dump":

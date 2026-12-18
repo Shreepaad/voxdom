@@ -163,6 +163,8 @@ class Engine:
             await self._cancel()
         elif t == "confirm":
             self._resolve_confirm(bool(msg.get("ok")))
+        elif t == "inspector":
+            self.agent.inspect = bool(msg.get("on"))
         elif t == "ask":
             if self.task and not self.task.done():
                 await conn.send({"type": "error", "message": "busy"})

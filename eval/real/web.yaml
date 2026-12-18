@@ -1,0 +1,119 @@
+# Real websites (needs internet). Run: voxdom eval --tasks '../eval/real/*.yaml'
+# Read-only on purpose: search, open, play, mute, read. Nothing is posted, starred, bought or signed into.
+# `check` runs in every open tab after the task; the task passes if it holds in any of them.
+# Sites change: a failure here can be the site, so read the speech/actions before blaming the agent.
+
+# ---------------------------------------------------------------- YouTube
+- id: yt-search-play
+  category: youtube
+  url: https://www.youtube.com
+  request: search for crab rave and play it
+  check: "location.pathname === '/watch' && /crab/i.test(document.title)"
+- id: yt-from-blank-tab
+  category: youtube
+  url: about:blank
+  request: go to youtube and play crab rave
+  check: "location.pathname === '/watch' && /crab/i.test(document.title)"
+- id: yt-mute
+  category: youtube
+  url: https://www.youtube.com/watch?v=LDU_Txk06tM
+  request: mute the video
+  check: "document.querySelector('video') && document.querySelector('video').muted === true"
+- id: yt-search-only
+  category: youtube
+  url: https://www.youtube.com
+  request: search youtube for lofi hip hop
+  check: "location.pathname === '/results' && /lofi/i.test(location.search)"
+
+# ---------------------------------------------------------------- Wikipedia
+- id: wiki-search
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Main_Page
+  request: search for lichen
+  check: "location.pathname === '/wiki/Lichen'"
+- id: wiki-fact
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Eiffel_Tower
+  request: how tall is the eiffel tower?
+  check: "true"
+  expect_speech: "3[0-9]{2}(\\.[0-9])? ?(m\\b|metres|meters)|1,?0[0-9]{2} ?(ft|feet)"
+- id: wiki-follow-link
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Lichen
+  request: open the article about fungi
+  check: "/^\\/wiki\\/Fung(us|i)$/.test(location.pathname)"
+- id: wiki-then-back
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Lichen
+  requests:
+    - open the article about algae
+    - go back
+  check: "location.pathname === '/wiki/Lichen'"
+- id: wiki-history-section
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Eiffel_Tower
+  request: go to the history section
+  check: "/history/i.test(location.hash) || [...document.querySelectorAll('h2,h3')].some(h => /history/i.test(h.textContent) && h.getBoundingClientRect().top > -80 && h.getBoundingClientRect().top < innerHeight)"
+
+# ---------------------------------------------------------------- GitHub
+- id: gh-issues-tab
+  category: github
+  url: https://github.com/ml-explore/mlx
+  request: open the issues tab
+  check: "location.pathname.startsWith('/ml-explore/mlx/issues')"
+- id: gh-stars
+  category: github
+  url: https://github.com/ml-explore/mlx
+  request: how many stars does this repo have?
+  check: "true"
+  expect_speech: "[0-9]"
+- id: gh-open-folder
+  category: github
+  url: https://github.com/ml-explore/mlx
+  request: open the python folder
+  check: "location.pathname.startsWith('/ml-explore/mlx/tree/') && location.pathname.endsWith('/python')"
+
+# ---------------------------------------------------------------- Search and docs
+- id: google-search
+  category: search
+  url: https://www.google.com
+  request: search for weather in tokyo
+  check: "location.pathname === '/search' && /tokyo/i.test(new URLSearchParams(location.search).get('q') || '')"
+- id: google-to-arxiv
+  category: search
+  url: https://www.google.com/search?q=attention+is+all+you+need+arxiv
+  request: open the arxiv page for this paper
+  check: "location.href.includes('1706.03762')"
+- id: ddg-search
+  category: search
+  url: https://duckduckgo.com
+  request: search for apple mlx framework
+  check: "/mlx/i.test(new URLSearchParams(location.search).get('q') || '')"
+- id: mdn-array-map
+  category: search
+  url: https://developer.mozilla.org/en-US/
+  request: find the docs for array map
+  check: "/array\\/map/i.test(location.pathname)"
+- id: python-docs-search
+  category: search
+  url: https://docs.python.org/3/
+  request: search the docs for asyncio gather
+  check: "/gather/i.test(location.search + location.pathname + location.hash)"
+
+# ---------------------------------------------------------------- Hacker News
+- id: hn-top-comments
+  category: hn
+  url: https://news.ycombinator.com
+  request: open the comments on the top story
+  check: "location.pathname === '/item'"
+- id: hn-next-page
+  category: hn
+  url: https://news.ycombinator.com
+  request: go to the next page
+  check: "/p=2/.test(location.search)"
+- id: hn-read-title
+  category: hn
+  url: https://news.ycombinator.com
+  request: what's the top story right now?
+  check: "true"
+  expect_speech: "[a-z]{3}"

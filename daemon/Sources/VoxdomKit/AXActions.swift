@@ -468,23 +468,44 @@ public final class AXActions {
         let norm: (String) -> String = { $0.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "")
             .trimmingCharacters(in: .whitespaces) }
         let q = norm(query), t = norm(title)
-        if q == t { return 100 }
-        if t.hasPrefix(q) { return 80 }
-        if t.contains(q) { return 60 }
+        let split = { (s: String) in s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init) }
+        // Menus of the user's own things (bookmarks, history, open windows): only when asked for by name,
+        // never as a loose match ("View" must not pick the bookmark "Top Interview 150").
+        let userContent = ["bookmarks", "history", "window", "favorites", "profiles", "people"]
+        let top = norm(path.first ?? "")
+        let penalty: Double = userContent.contains(top) && !split(q).contains(top) ? 40 : 0
+        if q == t { return 100 - penalty }
+        let qa = split(q), ta = split(t)
+        // Whole words only: the request's words in order at the start of the item, or anywhere in it.
+        let startsWithWords = !qa.isEmpty && ta.count >= qa.count && Array(ta.prefix(qa.count)) == qa
+        if startsWithWords { return 80 - penalty }
+        let containsWords = !qa.isEmpty && ta.count >= qa.count
+            && (0...(ta.count - qa.count)).contains { Array(ta[$0..<($0 + qa.count)]) == qa }
+        if containsWords { return 60 - penalty }
         // Word match: most of the request's words must appear in the item or the menus above it
         // ("open file" -> File > Open…), with at least one in the item itself.
-        let words = { (s: String) in Set(s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)) }
-        let qw = words(q), tw = words(t), pw = words(norm(path.joined(separator: " ")))
+        let qw = Set(qa), tw = Set(ta), pw = Set(split(norm(path.joined(separator: " "))))
         guard !qw.isEmpty, !qw.isDisjoint(with: tw) else { return 0 }
         let covered = Double(qw.filter { tw.contains($0) || pw.contains($0) }.count) / Double(qw.count)
         guard covered >= 0.6 else { return 0 }
         let extra = Double(tw.subtracting(qw).count)  // prefer items without unrelated words
-        return 50 * covered - min(extra, 5)
+        return 50 * covered - min(extra, 5) - penalty
+    }
+
+    /// The request names a whole menu ("View"): list what is in it instead of guessing an item.
+    static func menuListing(_ query: String, _ paths: [[String]]) -> String? {
+        let q = query.lowercased().trimmingCharacters(in: .whitespaces)
+        let inMenu = paths.filter { ($0.first ?? "").lowercased() == q }
+        guard !inMenu.isEmpty else { return nil }
+        let names = inMenu.prefix(40).map { $0.dropFirst().joined(separator: " > ") }
+        return "\"\(inMenu[0][0])\" is a menu, not an item. Its items: " + names.joined(separator: "; ")
+            + (inMenu.count > 40 ? "; …" : "") + ". Use menu_search with one of these"
     }
 
     func menuSearch(_ query: String, pid: pid_t?) -> ActionResult {
         guard let pid else { return ActionResult(false, "no app") }
         let entries = menuEntries(pid: pid)
+        if let listing = Self.menuListing(query, entries.map(\.path)) { return ActionResult(false, listing) }
         let ranked = entries.map { ($0, Self.score(query, $0.path.last ?? "", path: Array($0.path.dropLast()))
                                        + ($0.enabled ? 0 : -30)) }
             .filter { $0.1 >= 25 }.sorted { $0.1 > $1.1 }

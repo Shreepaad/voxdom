@@ -200,11 +200,28 @@ class LLM:
 
     # ---------------------------------------------------------------- generation
 
+    MAX_DOUBTS = 60
+    DOUBT_BELOW = 0.8   # a chosen token less likely than this counts as a doubt
+
+    def _doubt(self, r) -> dict | None:
+        """The chosen token's probability and the runner-ups, if the model wasn't sure (inspector only)."""
+        import mlx.core as mx
+        lp = r.logprobs
+        p = float(mx.exp(lp[r.token]).item())
+        if p >= self.DOUBT_BELOW:
+            return None
+        top = mx.argpartition(-lp, kth=4)[:4]
+        alts = sorted(((float(mx.exp(lp[i]).item()), int(i)) for i in top.tolist() if int(i) != r.token),
+                      reverse=True)[:3]
+        dec = lambda i: self.tokenizer.decode([i])
+        return {"text": dec(r.token), "p": round(p, 3),
+                "alts": [{"text": dec(i), "p": round(q, 3)} for q, i in alts if q >= 0.01]}
+
     def stream(self, messages: list[dict], max_tokens: int = 200,
                temperature: float = 0.0, use_prefix: bool = True,
                on_text: Callable[[str], None] | None = None,
                stop: Callable[[], bool] | None = None, prefix: str = "",
-               checkpoint_before: str | None = None) -> tuple[str, GenStats]:
+               checkpoint_before: str | None = None, doubts: bool = False) -> tuple[str, GenStats]:
         """Generate synchronously (call from the MLX thread). `on_text` gets each new piece.
         `prefix` is text the answer must start with (part of the prompt, not returned)."""
         from mlx_lm import stream_generate
@@ -233,6 +250,8 @@ class LLM:
             out = []
             first = True
             last = None
+            n_chars = 0
+            unsure: list[dict] = []
             for r in stream_generate(self.model, self.tokenizer, prompt=suffix, max_tokens=max_tokens,
                                      sampler=make_sampler(temp=temperature),
                                      prompt_cache=cache):
@@ -240,8 +259,14 @@ class LLM:
                     st.first_token_ms = (time.perf_counter() - t0) * 1000
                     st.prefill_ms = st.first_token_ms
                     first = False
+                if doubts and r.logprobs is not None and len(unsure) < self.MAX_DOUBTS:
+                    d = self._doubt(r)
+                    if d is not None:
+                        d["at"] = n_chars
+                        unsure.append(d)
                 if r.text:
                     out.append(r.text)
+                    n_chars += len(r.text)
                     if on_text:
                         on_text(r.text)
                 last = r
@@ -249,6 +274,8 @@ class LLM:
                     st.marks["stopped_early"] = True
                     break
             st.total_ms = (time.perf_counter() - t0) * 1000
+            if doubts:
+                st.marks["doubts"] = unsure
             if last is not None:
                 st.gen_tokens = last.generation_tokens
                 st.decode_tps = last.generation_tps

@@ -1,0 +1,87 @@
+# More real websites: shopping, news, docs, multi-step controls. Read-only (no posting, buying, signing in).
+
+- id: yt-speed
+  category: youtube
+  url: https://www.youtube.com/watch?v=LDU_Txk06tM
+  request: set the playback speed to 1.5
+  check: "document.querySelector('video') && document.querySelector('video').playbackRate === 1.5"
+- id: yt-captions
+  category: youtube
+  url: https://www.youtube.com/watch?v=LDU_Txk06tM
+  request: turn on captions
+  check: "(document.querySelector('.ytp-subtitles-button') || {}).getAttribute?.('aria-pressed') === 'true'"
+- id: yt-open-channel
+  category: youtube
+  url: https://www.youtube.com/watch?v=LDU_Txk06tM
+  request: open this video's channel
+  check: "/^\\/(@|channel\\/|c\\/|user\\/)/.test(location.pathname)"
+
+- id: amazon-search
+  category: shopping
+  url: https://www.amazon.com
+  request: search for a usb c cable
+  check: "location.pathname === '/s' && /usb/i.test(location.search)"
+- id: ebay-search
+  category: shopping
+  url: https://www.ebay.com
+  request: search for vintage film cameras
+  check: "/\\/sch\\//.test(location.pathname) && /camera/i.test(location.search)"
+
+- id: imdb-search
+  category: media
+  url: https://www.imdb.com
+  request: open the page for the movie inception
+  check: "location.pathname.includes('tt1375666')"
+- id: apple-iphone
+  category: media
+  url: https://www.apple.com
+  request: open the iphone page
+  check: "location.pathname.replace(/\\/$/, '') === '/iphone'"
+- id: bbc-sport
+  category: media
+  url: https://www.bbc.com/news
+  request: open the sport section
+  check: "location.pathname.startsWith('/sport')"
+
+- id: pypi-requests
+  category: dev
+  url: https://pypi.org
+  request: find the requests package
+  check: "location.pathname.startsWith('/project/requests')"
+- id: npm-search
+  category: dev
+  url: https://www.npmjs.com
+  request: search for react
+  check: "/search/.test(location.pathname) && /react/i.test(location.search)"
+- id: gh-search-repo
+  category: dev
+  url: https://github.com/ml-explore/mlx
+  request: go to the mlx-lm repo
+  check: "location.pathname.replace(/\\/$/, '') === '/ml-explore/mlx-lm'"
+
+- id: google-images
+  category: search
+  url: https://www.google.com/search?q=lichen
+  request: show me images instead
+  check: "/tbm=isch|udm=2/.test(location.search)"
+- id: wiki-french
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Lichen
+  request: switch this article to french
+  check: "location.host.startsWith('fr.')"
+- id: wiki-talk
+  category: wikipedia
+  url: https://en.wikipedia.org/wiki/Lichen
+  request: open the talk page
+  check: "location.pathname.startsWith('/wiki/Talk:')"
+- id: hn-ask
+  category: hn
+  url: https://news.ycombinator.com
+  request: open the ask section
+  check: "location.pathname === '/ask'"
+- id: so-answer-votes
+  category: dev
+  url: https://stackoverflow.com/questions/231767/what-does-the-yield-keyword-do-in-python
+  request: how many votes does the top answer have?
+  check: "true"
+  expect_speech: "[0-9]"

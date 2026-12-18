@@ -169,3 +169,26 @@ All 4-bit MLX, all "mixture of experts" with about 2–4B parameters used per to
 - Caveat: the prompt was developed with Qwen. Others might gain a few tasks with tuning, but not enough to close these gaps.
 
 Engine changes made for the test, kept: llm.py closes a reasoning block a template always opens, and clone_cache gives every KV cache type (incl. rotating) its own buffer. Saved-state answers matched from-scratch answers for every model except near-ties (same arithmetic, verified).
+
+## 2026-12-18: real websites (eval/real/*.yaml, 36 tasks, debug Chrome)
+
+Run: `voxdom eval --tasks '../eval/real/*.yaml'` (needs internet; read-only tasks: search, open, play, mute, read).
+YouTube, Wikipedia, GitHub, Google, DuckDuckGo, MDN, arXiv, Python docs, Hacker News, Amazon, eBay, IMDb, Apple, BBC, PyPI, npm, Stack Overflow.
+
+| | passed | median task |
+|---|---|---|
+| first run (20 tasks) | 15/20 | 6.0 s |
+| after fixes (20 tasks) | 18/20 | 5.1 s |
+| all 36 tasks | 31/36 | 5.2 s |
+
+Bugs found only on real sites, fixed in code:
+- `type_submit` was an unknown tool in the Chrome path (every site search failed first).
+- Page header dropped the query string (`?p=2`, `?q=`): page 2 looked like page 1.
+- Link clicks on pages that switch in place (GitHub) read the old page; now waits up to 1 s for the address, and opens the link's address if the click was dropped (BBC while the page starts up).
+- `find` preferred any mention of a word over the heading/link with it.
+- YouTube: "Pause (k)" read as "paused" (6 toggles); now the real media state is on screen (`Media: video playing, muted`) and media buttons say what they do.
+- Model numbers vs internal numbers in action results ("clicked [14]" for its [47]).
+- Reasoning that continues on line 2 (1000+ tokens, 14 s) is cut like line 1.
+Still failing (judgment): Wikipedia language switch, "next page" after it already worked (HN), a link that isn't in view (Wikipedia "fungi").
+
+Real Brave usage (54 steps): half the screens had no web page because the read happened while the page was loading (settle ends in the network gap). Now: re-read until the page appears (up to 3 s).

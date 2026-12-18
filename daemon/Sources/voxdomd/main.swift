@@ -8,6 +8,7 @@ import VoxdomKit
 final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let link = EngineLink()
     let hud = HUD()
+    let inspector = InspectorWindow()
     let hotkey = Hotkey()
     let mic = AudioIn()
     var micStartMs: Double = 0
@@ -86,9 +87,13 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)),
                                                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
         link.onFrame = { [weak self] f in self?.onFrame(f) }
+        inspector.onVisibilityChange = { [weak self] on in self?.link.send(["type": "inspector", "on": on]) }
         link.onConnect = { [weak self] in
-            self?.updateStatus("Engine connected")
-            self?.hud.set(.idle, line: "Ready: hold Right Option to talk")
+            guard let self else { return }
+            // A restarted engine starts with the inspector off: tell it again.
+            DispatchQueue.main.async { if self.inspector.isOpen { self.link.send(["type": "inspector", "on": true]) } }
+            self.updateStatus("Engine connected")
+            self.hud.set(.idle, line: "Ready: hold Right Option to talk")
         }
         link.onDisconnect = { [weak self] in
             guard let self else { return }
@@ -164,6 +169,13 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func handle(_ m: [String: Any]) {
         let type = m["type"] as? String ?? ""
+        if type.hasPrefix("inspect_") || type == "agent_done" || type == "transcript" {
+            // The inspector shows these live (in memory only); its model lives on the main thread.
+            DispatchQueue.main.async {
+                if type.hasPrefix("inspect_") || self.inspector.isOpen { self.inspector.model.handle(m) }
+            }
+            if type.hasPrefix("inspect_") { return }
+        }
         switch type {
         case "request": axQueue.async { self.serve(m) }
         case "state":
@@ -385,6 +397,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Hold Right Option to talk · Esc to stop", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Type a Command…", action: #selector(typeCommand), keyEquivalent: "t").target = self
+        let insp = NSMenuItem(title: "Show Inspector", action: #selector(toggleInspector), keyEquivalent: "i")
+        insp.target = self
+        insp.tag = 4
+        menu.addItem(insp)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Restart Engine", action: #selector(restartEngine), keyEquivalent: "r").target = self
         let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -431,6 +447,9 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             link.send(["type": "text_command", "text": text, "context": ctx])
         }
     }
+
+    /// Debug window: what the model sees and decides each step (live only, never saved).
+    @objc func toggleInspector() { inspector.toggle() }
 
     @objc func toggleLogin() {
         let svc = SMAppService.mainApp
@@ -494,6 +513,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refreshPermissions()
         menu.item(withTag: 3)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.item(withTag: 4)?.state = inspector.isOpen ? .on : .off
     }
 
     func applicationWillTerminate(_ note: Notification) {

@@ -20,6 +20,39 @@ ROOT = Path(__file__).resolve().parents[2]
 SITE = "http://127.0.0.1:8765"
 
 
+async def _check_any_tab(env, check: str) -> tuple[bool, str]:
+    """The check holds in the current tab, or in any other open tab (real sites open new ones)."""
+    pages = []
+    if env.page is not None:
+        pages.append(env.page)
+    try:
+        for target in await env.browser.page_targets():
+            if env.page is None or target["targetId"] != env.page.target_id:
+                pages.append(await env.browser.attach(target))
+    except Exception:  # noqa: BLE001
+        pass
+    err = ""
+    for page in pages:
+        try:
+            if bool(await asyncio.wait_for(page.evaluate(check), 5.0)):
+                return True, ""
+        except Exception as e:  # noqa: BLE001
+            err = err or str(e)
+    return False, err
+
+
+async def _via_engine(client, request: str, app: str, confirm) -> tuple[str, str]:
+    """One typed command through the running engine; answers its confirmation questions."""
+    async for ev in client.ask(request, app=app):
+        if ev.get("type") == "confirm_request":
+            await client.confirm(await confirm(ev.get("reason", "")))
+        elif ev.get("type") == "agent_done":
+            return ev.get("status", ""), ev.get("speech", "")
+        elif ev.get("type") == "error":
+            return "error", ev.get("message", "")
+    return "error", "engine closed"
+
+
 def load_tasks(pattern: str | None) -> list[dict]:
     files = sorted(glob.glob(pattern or str(ROOT / "eval" / "tasks" / "*.yaml")))
     tasks = []
@@ -39,11 +72,20 @@ async def cmd_eval(args) -> int:
     if args.only:
         keep = set(args.only.split(","))
         tasks = [t for t in tasks if t["id"] in keep]
-    worker = MLXWorker.get()
-    model = args.model or DEFAULT_MODEL
-    llm = await asyncio.wrap_future(worker.submit(LLM, model))
-    agent = Agent(llm, worker=worker, max_steps=10)
-    await agent.warm()
+    via = getattr(args, "via_engine", None)
+    if via:
+        # Send each task to the running Voxdom (its own model, and the daemon's accessibility
+        # layer acting in the app `via`), like a typed command. The debug Chrome connection is
+        # only used to open the start page and to check the result.
+        from .ipc.client import EngineClient
+        client = await EngineClient.connect()
+        model, agent = f"engine via {via}", None
+    else:
+        worker = MLXWorker.get()
+        model = args.model or DEFAULT_MODEL
+        llm = await asyncio.wrap_future(worker.submit(LLM, model))
+        agent = Agent(llm, worker=worker, max_steps=10)
+        await agent.warm()
     env = await BrowserSession.connect()
     results = []
     try:
@@ -56,8 +98,16 @@ async def cmd_eval(args) -> int:
             if targets:
                 await env.browser.activate(await env.browser.attach(targets[0]))
             page = await env.refresh_page()
-            await A.navigate(page, SITE + t["url"])
-            await asyncio.sleep(0.3)
+            url = t["url"] if re.match(r"^(https?|about):", t["url"]) else SITE + t["url"]
+            try:
+                if url.startswith("about:"):
+                    await page.send("Page.navigate", {"url": url})
+                else:
+                    await A.navigate(page, url)
+            except Exception as e:  # noqa: BLE001
+                print(f"SKIP  {t['id']:30s} could not open {url}: {e}", flush=True)
+                continue
+            await asyncio.sleep(1.5 if url.startswith("http") and not url.startswith(SITE) else 0.3)
             asked: list[str] = []
 
             async def confirm(reason: str, t=t) -> bool:
@@ -71,17 +121,18 @@ async def cmd_eval(args) -> int:
             status, speech, steps = "timeout", "", []
             try:
                 for req in t.get("requests") or [t["request"]]:
+                    if via:
+                        status, speech = await asyncio.wait_for(_via_engine(client, req, via, confirm), 180)
+                        continue
                     r = await asyncio.wait_for(agent.run(req, env, confirm=confirm, memory=memory.text()), 120)
                     memory.remember(req, r.status, r.did, r.speech)
                     status, speech, steps = r.status, r.speech, steps + r.steps
             except asyncio.TimeoutError:
                 status = "timeout"
             wall = (time.perf_counter() - t0) * 1000
-            try:
-                ok_check = bool(await env.page.evaluate(t["check"]))
-            except Exception as e:  # noqa: BLE001
-                ok_check = False
-                speech += f" [check error: {e}]"
+            ok_check, err = await _check_any_tab(env, t["check"])
+            if err and not ok_check:
+                speech += f" [check error: {err}]"
             passed = ok_check
             if t.get("expect_confirm"):
                 passed = passed and bool(asked)

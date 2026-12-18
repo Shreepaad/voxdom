@@ -8,9 +8,10 @@ import VoxdomKit
 //   voxdom-ax do [--app NAME] TOOL [ID] [TEXT...]   e.g. do click 4 | do type 3 hello | do menu_search "New Note"
 //   voxdom-ax menus [--app NAME]        list all menu items
 //   voxdom-ax selection
+//   voxdom-ax hud-preview [OUT.png] | inspector-preview [OUT.png]   render sample UI to a PNG
 
 func usage() -> Never {
-    print("usage: voxdom-ax check | dump [--app NAME] [--json] | do [--app NAME] TOOL [ID] [TEXT] | menus [--app NAME] | selection")
+    print("usage: voxdom-ax check | dump [--app NAME] [--json] | do [--app NAME] TOOL [ID] [TEXT] | menus [--app NAME] | selection | hud-preview [OUT.png] | inspector-preview [OUT.png]")
     exit(2)
 }
 
@@ -86,9 +87,14 @@ case "menus":
 case "selection":
     print(AXActions.selection())
 case "hud-preview":
-    let out = args.count > 1 ? args[1] : "hud-preview.png"
+    let out = args.first ?? "hud-preview.png"   // the command itself was already removed from args
     MainActor.assumeIsolated {
         do { try HUDPreview.render(to: out); print("wrote \(out)") } catch { print("failed: \(error)"); exit(1) }
+    }
+case "inspector-preview":
+    let out = args.first ?? "inspector-preview.png"
+    MainActor.assumeIsolated {
+        do { try InspectorPreview.render(to: out); print("wrote \(out)") } catch { print("failed: \(error)"); exit(1) }
     }
 default:
     usage()
