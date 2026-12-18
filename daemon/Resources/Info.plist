@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.voxdom.daemon</string>
+    <key>CFBundleName</key><string>Voxdom</string>
+    <key>CFBundleDisplayName</key><string>Voxdom</string>
+    <key>CFBundleExecutable</key><string>voxdomd</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSDocumentsFolderUsageDescription</key>
+	<string>Voxdom runs its local speech and language engine from the project folder.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Voxdom runs its local speech and language engine from the project folder.</string>
+	<key>NSMicrophoneUsageDescription</key><string>Voxdom listens while you hold the push-to-talk key.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Voxdom controls apps on your behalf.</string>
+</dict>
+</plist>

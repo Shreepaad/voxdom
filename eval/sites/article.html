@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Field Report: Alpine Lichen Survey - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<label>Notes <textarea id="notes" rows="3" cols="60" oninput="vox('notes', this.value)"></textarea></label>
+<article>
+<h1>Field Report: Alpine Lichen Survey</h1>
+<div id="filler"></div>
+<h2>Appendix B: Field results</h2>
+<p>Across 1,200 samples collected above 2,000 meters, the handheld spectrometer misread 4.2 percent of lichen samples, almost all of them crustose species growing on wet granite. Readings taken after noon were twice as reliable as morning readings, because dew distorted the reflectance.</p>
+<h2>Appendix C: Equipment</h2>
+<p>All readings used the same calibrated spectrometer, serviced before the season.</p>
+</article>
+<script>
+const topics = ['ridge transects', 'sampling permits', 'weather windows', 'team rotation', 'storage of specimens', 'labelling rules', 'photo protocol', 'GPS accuracy'];
+let html = '';
+for (let i = 0; i < 40; i++) html += `<h3>Section ${i + 1}: ${topics[i % topics.length]}</h3><p>This section describes ${topics[i % topics.length]} for the survey season in routine detail. Nothing here concerns accuracy figures; it records procedures the field team followed each day, including checklists, handovers and the order in which plots were visited.</p>`;
+document.getElementById('filler').innerHTML = html;
+</script></body></html>

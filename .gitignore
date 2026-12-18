@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+# Swift
+daemon/.build/
+daemon/build/
+*.app/
+# Local data: models, logs, browser profile, personal fixtures
+*.safetensors
+*.gguf
+models/
+logs/
+engine/tests/fixtures/private/
+bench/out/
+build/

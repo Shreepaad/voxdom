@@ -1,0 +1,30 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Inbox (3) - TestMail</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<h1>Inbox</h1>
+<button onclick="openCompose('')">Compose</button>
+<div role="list" id="list"></div>
+<div role="dialog" aria-label="New message" id="compose" hidden>
+  <h2>New message</h2>
+  <p><label>To <input id="to"></label></p>
+  <p><label>Subject <input id="subj"></label></p>
+  <div role="textbox" aria-multiline="true" aria-label="Message body" contenteditable="true" id="body" style="border:1px solid #999;min-height:80px"></div>
+  <p><button onclick="send()">Send</button> <button onclick="closeCompose()">Discard</button></p>
+</div>
+<script>
+const msgs = [
+  {id: 1, from: 'Alex Kim', subject: 'Q3 numbers', preview: 'Can you send the latest revenue figures?'},
+  {id: 2, from: 'Priya Shah', subject: 'Lunch Thursday?', preview: 'Thinking of trying the new ramen place.'},
+  {id: 3, from: 'GitHub', subject: '[voxdom] PR #42 ready for review', preview: 'grace requested your review.'},
+];
+const list = document.getElementById('list');
+for (const m of msgs) {
+  const li = document.createElement('div'); li.setAttribute('role', 'listitem'); li.className = 'row';
+  li.innerHTML = `<b>${m.from}</b> <span>${m.subject}</span> <span style="color:#777">${m.preview}</span>
+    <button onclick="openCompose('${m.from}', 'Re: ${m.subject}')">Reply</button>
+    <button onclick="archive(${m.id}, this)">Archive</button>`;
+  list.appendChild(li);
+}
+function openCompose(to, subj) { document.getElementById('compose').hidden = false; document.getElementById('to').value = to || ''; document.getElementById('subj').value = subj || ''; vox('compose_open', to || true); document.getElementById('body').focus(); }
+function closeCompose() { document.getElementById('compose').hidden = true; vox('compose_open', false); }
+function send() { vox('sent', {to: document.getElementById('to').value, subject: document.getElementById('subj').value, body: document.getElementById('body').innerText}); closeCompose(); }
+function archive(id, btn) { vox('archived', id); btn.closest('[role=listitem]').remove(); }
+</script></body></html>

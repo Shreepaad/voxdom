@@ -1,0 +1,141 @@
+import AppKit
+import Carbon.HIToolbox
+import CoreGraphics
+
+/// Synthetic mouse and keyboard input through CoreGraphics events.
+public enum Input {
+    static let source = CGEventSource(stateID: .hidSystemState)
+
+    public static func click(at p: CGPoint, count: Int = 1, right: Bool = false) {
+        let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
+            right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
+        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.post(tap: .cghidEventTap)
+        for i in 1...max(1, count) {
+            let d = CGEvent(mouseEventSource: source, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
+            d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            d?.post(tap: .cghidEventTap)
+            let u = CGEvent(mouseEventSource: source, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
+            u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            u?.post(tap: .cghidEventTap)
+        }
+    }
+
+    public static func move(to p: CGPoint) {
+        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+
+    /// Press at one point, move in small steps, release at another (pieces, sliders, files).
+    public static func drag(from a: CGPoint, to b: CGPoint, steps: Int = 12) {
+        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
+        CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(60_000)
+        for i in 1...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(12_000)
+        }
+        usleep(60_000)
+        CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+
+    public static func scroll(at p: CGPoint, dy: Int32, dx: Int32 = 0) {
+        let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+        e?.location = p
+        e?.post(tap: .cghidEventTap)
+    }
+
+    /// Type arbitrary Unicode text as keyboard events (works in nearly every app).
+    public static func type(_ text: String) {
+        let utf16 = Array(text.utf16)
+        var i = 0
+        while i < utf16.count {
+            let chunk = Array(utf16[i..<min(i + 16, utf16.count)])
+            if chunk == [10] || chunk == [13] {
+                key(UInt16(kVK_Return), flags: [])
+            } else {
+                let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+                down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                down?.post(tap: .cghidEventTap)
+                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+                up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                up?.post(tap: .cghidEventTap)
+            }
+            i += 16
+            usleep(2000)
+        }
+    }
+
+    public static func key(_ code: UInt16, flags: CGEventFlags) {
+        let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
+        down?.flags = flags
+        down?.post(tap: .cghidEventTap)
+        let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        up?.flags = flags
+        up?.post(tap: .cghidEventTap)
+    }
+
+    /// "Meta+Shift+Z", "Cmd+[", "Enter", "Option+/"
+    public static func combo(_ s: String) throws {
+        var parts = s.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+        if s.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["+"] }
+        guard let keyName = parts.last else { throw VoxdomError.failed("empty key") }
+        var flags: CGEventFlags = []
+        for m in parts.dropLast() {
+            switch m.lowercased() {
+            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            case "alt", "option", "opt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "shift": flags.insert(.maskShift)
+            case "fn": flags.insert(.maskSecondaryFn)
+            default: throw VoxdomError.failed("unknown modifier \(m)")
+            }
+        }
+        guard let code = keyCode(keyName) else { throw VoxdomError.failed("unknown key \(keyName)") }
+        key(code, flags: flags)
+    }
+
+    static func keyCode(_ name: String) -> UInt16? {
+        let n = name.lowercased()
+        let special: [String: Int] = [
+            "enter": kVK_Return, "return": kVK_Return, "tab": kVK_Tab, "space": kVK_Space, "escape": kVK_Escape,
+            "esc": kVK_Escape, "backspace": kVK_Delete, "delete": kVK_ForwardDelete, "up": kVK_UpArrow,
+            "arrowup": kVK_UpArrow, "down": kVK_DownArrow, "arrowdown": kVK_DownArrow, "left": kVK_LeftArrow,
+            "arrowleft": kVK_LeftArrow, "right": kVK_RightArrow, "arrowright": kVK_RightArrow, "home": kVK_Home,
+            "end": kVK_End, "pageup": kVK_PageUp, "pagedown": kVK_PageDown,
+            "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6, "f7": kVK_F7,
+            "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
+            "/": kVK_ANSI_Slash, ".": kVK_ANSI_Period, ",": kVK_ANSI_Comma, ";": kVK_ANSI_Semicolon,
+            "'": kVK_ANSI_Quote, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket, "-": kVK_ANSI_Minus,
+            "=": kVK_ANSI_Equal, "`": kVK_ANSI_Grave, "\\": kVK_ANSI_Backslash,
+        ]
+        if let c = special[n] { return UInt16(c) }
+        let letters: [Character: Int] = [
+            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F,
+            "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R,
+            "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
+            "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+        ]
+        if n.count == 1, let ch = n.first, let c = letters[ch] { return UInt16(c) }
+        return nil
+    }
+
+    /// Paste text through the clipboard, restoring the previous contents afterwards.
+    public static func paste(_ text: String) {
+        let pb = NSPasteboard.general
+        let saved = pb.pasteboardItems?.compactMap { item -> NSPasteboardItem? in
+            let copy = NSPasteboardItem()
+            for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t) } }
+            return copy
+        } ?? []
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        key(UInt16(kVK_ANSI_V), flags: .maskCommand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            pb.clearContents()
+            if !saved.isEmpty { pb.writeObjects(saved) }
+        }
+    }
+}

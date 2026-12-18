@@ -1,0 +1,25 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Assistant - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>#composer { border: 1px solid #999; min-height: 40px; padding: 6px; } .msg { margin: 6px 0; }</style></head><body>
+<!-- A chat app: rich-text composer (like Claude / ChatGPT) that already holds a half-written draft.
+     Enter sends and empties it. A search box above already has text in it. -->
+<input id="search" type="search" aria-label="Search chats" value="github.com">
+<button onclick="vox('searched', document.getElementById('search').value)">Search</button>
+<main id="log" aria-label="Conversation">
+  <div class="msg"><b>Assistant:</b> Hi! What would you like to talk about?</div>
+</main>
+<div id="composer" contenteditable="true" role="textbox" aria-label="Message the assistant" aria-multiline="true">Can you explain</div>
+<button id="send" aria-label="Send message">Send</button>
+<script>
+voxState.sent = [];
+const c = document.getElementById('composer'), log = document.getElementById('log');
+function send() {
+  const t = c.innerText.trim(); if (!t) return;
+  voxState.sent.push(t);
+  log.insertAdjacentHTML('beforeend', `<div class="msg"><b>You:</b> ${t.replace(/</g,'&lt;')}</div>`);
+  c.innerText = '';
+  setTimeout(() => log.insertAdjacentHTML('beforeend', '<div class="msg"><b>Assistant:</b> Thinking…</div>'), 300);
+}
+c.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+document.getElementById('send').onclick = send;
+document.getElementById('search').addEventListener('keydown', e => { if (e.key === 'Enter') vox('searched', e.target.value); });
+</script></body></html>

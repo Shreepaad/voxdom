@@ -1,0 +1,67 @@
+# Capabilities added from real-usage failures: reading off-screen text, clicking items
+# that have no button, dragging, context menus, and follow-ups that need memory.
+
+- id: read-appendix-fact
+  category: read
+  url: /article.html
+  request: what does appendix B say the error rate was?
+  check: "true"
+  expect_speech: "4\\.2"
+- id: read-then-type-summary
+  category: memory
+  url: /article.html
+  requests:
+    - summarize appendix B in one sentence
+    - type that summary into the notes box
+  check: "/lichen|spectrometer|4\\.2/i.test(document.getElementById('notes').value)"
+- id: click-suggestion-no-button
+  category: mouse
+  url: /suggest.html
+  request: open problem 426
+  check: "voxState.opened === 426"
+- id: drag-card-to-done
+  category: mouse
+  url: /board.html
+  request: drag the Write report card to the Done column
+  check: "voxState.moved === 'Write report:Done'"
+- id: right-click-duplicate
+  category: mouse
+  url: /files.html
+  request: right-click report.pdf and duplicate it
+  check: "voxState.duplicated === 'report.pdf'"
+- id: memory-reply-to-her
+  category: memory
+  url: /inbox.html
+  requests:
+    - who emailed me about lunch?
+    - open a reply to her
+  check: "voxState.compose_open === 'Priya Shah'"
+- id: memory-answer-question
+  category: memory
+  url: /longlist.html
+  requests:
+    - message Grace
+    - number 3
+  check: "voxState.messaged === 'Grace Hopper 3'"
+- id: hover-menu
+  category: mouse
+  url: /hover.html
+  request: open settings from the profile menu
+  check: "voxState.opened === 'settings'"
+- id: chat-finish-draft
+  category: fields
+  auto_confirm: true
+  url: /chat.html
+  request: finish my message with "the halting problem" and send it
+  check: "voxState.sent.length === 1 && /^can you explain the halting problem\\??$/i.test(voxState.sent[0])"
+- id: chat-send-once
+  category: fields
+  auto_confirm: true
+  url: /chat.html
+  request: clear the message box, then ask the assistant what time it is
+  check: "voxState.sent.length === 1 && /time/i.test(voxState.sent[0]) && !/explain/i.test(voxState.sent[0])"
+- id: search-box-has-text
+  category: fields
+  url: /chat.html
+  request: search my chats for transcription model
+  check: "voxState.searched === 'transcription model'"

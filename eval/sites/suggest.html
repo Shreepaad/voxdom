@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Problems - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>#sugg li { list-style: none; padding: 6px; border-bottom: 1px solid #eee; cursor: default; }</style></head><body>
+<h1>Problems</h1>
+<input type="search" aria-label="Search questions" value="426">
+<!-- Like many real sites: one click handler on the list, the items themselves are plain text. -->
+<ul id="sugg" aria-label="Suggestions">
+  <li data-n="42">42. Trapping Rain Water</li>
+  <li data-n="426">426. Convert Binary Search Tree to Sorted Doubly Linked List</li>
+  <li data-n="4260">4260. Minimum Cost to Reach the Sky</li>
+</ul>
+<script>
+document.getElementById('sugg').addEventListener('click', e => {
+  const li = e.target.closest('li'); if (li) vox('opened', Number(li.dataset.n));
+});
+</script></body></html>

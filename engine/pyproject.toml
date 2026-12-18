@@ -1,0 +1,48 @@
+[project]
+name = "voxdom"
+version = "0.1.0"
+description = "Local voice copilot for macOS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "en-core-web-sm",
+    "espeakng-loader>=0.2.4",
+    "misaki>=0.9.4",
+    "mlx>=0.32.5",
+    "mlx-audio>=0.6.12",
+    "mlx-lm>=0.32.2",
+    "mlx-vlm>=0.8.5",
+    "num2words>=0.5.14",
+    "numpy>=2.5.5",
+    "parakeet-mlx>=0.8.2",
+    "phonemizer-fork>=3.3.2",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.5",
+    "soundfile>=0.14.0",
+    "spacy>=3.8.21",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+voxdom = "voxdom.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.17,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"

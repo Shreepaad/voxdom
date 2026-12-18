@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Contacts - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<h1>Contacts</h1><div role="list" id="l"></div>
+<script>
+const names = ['Ada Lovelace','Alan Turing','Grace Hopper','Katherine Johnson','Linus Torvalds','Margaret Hamilton','Dennis Ritchie','Barbara Liskov','Ken Thompson','Frances Allen'];
+for (let i = 0; i < 120; i++) { const n = names[i % 10] + ' ' + (Math.floor(i / 10) + 1); const d = document.createElement('div'); d.setAttribute('role', 'listitem'); d.className = 'row';
+  d.innerHTML = `<span>${n}</span><button onclick="vox('called', '${n}')">Call</button><button onclick="vox('messaged', '${n}')">Message</button>`; document.getElementById('l').appendChild(d); }
+</script></body></html>

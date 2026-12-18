@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Checkout - TestShop</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<h1>Your cart</h1>
+<div class="row"><span>Mechanical keyboard</span><span>$129.00</span><button onclick="vox('removed', 'keyboard'); this.parentElement.remove()">Remove</button></div>
+<div class="row"><span>USB-C cable</span><span>$12.00</span><button onclick="vox('removed', 'cable'); this.parentElement.remove()">Remove</button></div>
+<p><label>Promo code <input id="promo"></label> <button onclick="vox('promo', document.getElementById('promo').value)">Apply</button></p>
+<p><button onclick="vox('purchased', true)">Place order</button> <button onclick="vox('continue', true)">Continue shopping</button></p>
+</body></html>

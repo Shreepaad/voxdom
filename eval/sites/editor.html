@@ -1,0 +1,38 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Untitled deck - TestSlides</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<div role="menubar" aria-label="Menu bar" style="display:flex;gap:8px">
+  <div role="menuitem" tabindex="0" aria-haspopup="true" onclick="toggleMenu('m-file')">File</div>
+  <div role="menuitem" tabindex="0" aria-haspopup="true" onclick="toggleMenu('m-insert')">Insert</div>
+  <div role="menuitem" tabindex="0" aria-haspopup="true" onclick="toggleMenu('m-view')">View</div>
+</div>
+<div role="menu" id="m-file" hidden style="top:50px;left:24px"><div role="menuitem" tabindex="-1" onclick="act('rename')">Rename</div><div role="menuitem" tabindex="-1" onclick="act('delete-deck')">Move to trash</div></div>
+<div role="menu" id="m-insert" hidden style="top:50px;left:70px"><div role="menuitem" tabindex="-1" onclick="act('new-slide')">New slide</div><div role="menuitem" tabindex="-1" onclick="act('table')">Table</div><div role="menuitem" tabindex="-1" onclick="act('image')">Image</div></div>
+<div role="menu" id="m-view" hidden style="top:50px;left:130px"><div role="menuitemcheckbox" aria-checked="false" tabindex="-1" id="dark" onclick="toggleDark()">Dark theme</div></div>
+<div role="toolbar" aria-label="Toolbar" style="margin:12px 0"><button aria-label="Undo">↶</button><button aria-label="Bold" aria-pressed="false" onclick="this.setAttribute('aria-pressed', this.getAttribute('aria-pressed')=='true'?'false':'true'); vox('bold', this.getAttribute('aria-pressed'))">B</button><button onclick="act('new-slide')">New slide</button></div>
+<div style="display:flex;gap:16px">
+<div role="listbox" aria-label="Slides" id="filmstrip" style="width:140px"></div>
+<div id="canvas" style="flex:1;border:1px solid #ccc;min-height:300px;padding:16px">
+  <div role="textbox" aria-label="Title" contenteditable="true" id="title" style="font-size:28px;border:1px dashed #bbb" oninput="slides[cur].title=this.innerText; render()"></div>
+  <div role="textbox" aria-multiline="true" aria-label="Body" contenteditable="true" id="body" style="margin-top:12px;min-height:120px;border:1px dashed #bbb" oninput="slides[cur].body=this.innerText; render()"></div>
+</div></div>
+<div role="dialog" aria-label="Search the menus" id="search" hidden><input aria-label="Search the menus" id="q" onkeydown="if(event.key==='Enter'){event.preventDefault();event.stopPropagation();runSearch(this.value)}"></div>
+<script>
+let slides = [{title: '', body: ''}], cur = 0;
+function render() {
+  const fs = document.getElementById('filmstrip'); fs.innerHTML = '';
+  slides.forEach((s, i) => { const o = document.createElement('div'); o.setAttribute('role', 'option'); o.setAttribute('aria-selected', i === cur); o.textContent = `Slide ${i + 1}` + (s.title ? `: ${s.title}` : ''); o.onclick = () => { cur = i; load(); render(); }; fs.appendChild(o); });
+  vox('slides', JSON.parse(JSON.stringify(slides)));
+}
+function load() { document.getElementById('title').innerText = slides[cur].title; document.getElementById('body').innerText = slides[cur].body; }
+function toggleMenu(id) { document.querySelectorAll('[role=menu]').forEach(m => { m.hidden = m.id !== id || !m.hidden; }); }
+function act(a) { document.querySelectorAll('[role=menu]').forEach(m => m.hidden = true); vox('last_action', a);
+  if (a === 'new-slide') { slides.splice(cur + 1, 0, {title: '', body: ''}); cur++; load(); render(); document.getElementById('title').focus(); }
+  if (a === 'delete-deck') vox('trashed', true); }
+function toggleDark() { const d = document.getElementById('dark'); const on = d.getAttribute('aria-checked') !== 'true'; d.setAttribute('aria-checked', on); document.body.style.background = on ? '#222' : ''; document.body.style.color = on ? '#eee' : ''; vox('dark', on); toggleMenu(''); }
+function runSearch(q) { document.getElementById('search').hidden = true; q = q.toLowerCase(); vox('menu_search', q);
+  if (q.includes('new slide')) act('new-slide'); else if (q.includes('dark')) toggleDark(); else if (q.includes('table')) act('table'); }
+document.addEventListener('keydown', e => {
+  if (e.altKey && e.code === 'Slash') { e.preventDefault(); const s = document.getElementById('search'); s.hidden = false; const q = document.getElementById('q'); q.value = ''; q.focus(); }
+  if ((e.metaKey || e.ctrlKey) && e.altKey && e.code === 'KeyM') { e.preventDefault(); act('new-slide'); }
+});
+render();
+</script></body></html>

@@ -1,0 +1,29 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Board - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>.cols { display: flex; gap: 16px; } .col { width: 220px; min-height: 260px; background: #f4f4f6; padding: 8px; border-radius: 8px; }
+.card { background: #fff; border: 1px solid #ccc; padding: 8px; margin: 6px 0; cursor: grab; user-select: none; }</style></head><body>
+<h1>Board</h1><p>Drag cards between columns.</p>
+<div class="cols">
+  <section class="col" data-col="To do" aria-label="To do"><h2>To do</h2>
+    <div class="card" role="button" tabindex="0">Write report</div>
+    <div class="card" role="button" tabindex="0">Book flights</div>
+    <button>Add card to To do</button></section>
+  <section class="col" data-col="Doing" aria-label="Doing"><h2>Doing</h2>
+    <div class="card" role="button" tabindex="0">Review budget</div>
+    <button>Add card to Doing</button></section>
+  <section class="col" data-col="Done" aria-label="Done"><h2>Done</h2>
+    <button>Add card to Done</button></section>
+</div>
+<script>
+// Mouse-driven drag (no HTML5 drag events), like most boards and sliders.
+let dragging = null;
+document.addEventListener('mousedown', e => { const c = e.target.closest('.card'); if (c) { dragging = c; e.preventDefault(); } });
+document.addEventListener('mouseup', e => {
+  if (!dragging) return;
+  const col = document.elementFromPoint(e.clientX, e.clientY)?.closest('.col');
+  if (col && col !== dragging.closest('.col')) {
+    col.insertBefore(dragging, col.querySelector('button'));
+    vox('moved', dragging.textContent + ':' + col.dataset.col);
+  }
+  dragging = null;
+});
+</script></body></html>

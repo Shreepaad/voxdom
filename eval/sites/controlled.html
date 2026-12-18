@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Controlled input - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<h1>Controlled input</h1>
+<p>The app keeps its own state and only updates it from input events (like React).</p>
+<label>Project name <input id="name"></label>
+<p>Saved state: <span id="state">(empty)</span></p>
+<button onclick="vox('saved', model.name); document.getElementById('msg').textContent = model.name ? 'Saved ' + model.name : 'Nothing to save';">Save</button>
+<p id="msg" role="status"></p>
+<script>
+const model = { name: '' };
+const el = document.getElementById('name');
+el.addEventListener('input', () => { model.name = el.value; document.getElementById('state').textContent = model.name || '(empty)'; vox('model', model.name); });
+</script></body></html>

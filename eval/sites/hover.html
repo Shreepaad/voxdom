@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Account - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>#pmenu { position: absolute; top: 60px; left: 24px; border: 1px solid #aaa; background: #fff; padding: 6px; }</style></head><body>
+<!-- The menu opens on hover only: clicking the profile picture does nothing. -->
+<div id="profile" aria-label="Profile" role="img" style="width:40px;height:40px;border-radius:20px;background:#88a;"></div>
+<div id="pmenu" hidden role="menu" aria-label="Profile menu">
+  <button role="menuitem" onclick="vox('opened', 'settings')">Settings</button>
+  <button role="menuitem" onclick="vox('opened', 'sign out')">Sign out</button>
+</div>
+<h1>Welcome back</h1><p>Your dashboard is empty.</p>
+<script>
+const p = document.getElementById('profile'), m = document.getElementById('pmenu');
+p.addEventListener('mouseenter', () => { m.hidden = false; });
+document.addEventListener('mousemove', e => { if (!p.contains(e.target) && !m.contains(e.target) && e.clientY > 140) m.hidden = true; });
+</script></body></html>

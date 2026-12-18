@@ -1,0 +1,215 @@
+"""High-level browser session: snapshot the active tab and execute actions
+expressed as the agent's action dicts."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import actions as A
+from .cdp import Browser, Page
+from .tree import Element, TreeSnapshot, snapshot
+
+STATE_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "state"
+
+
+class BrowserSession:
+    def __init__(self, browser: Browser):
+        self.browser = browser
+        self.page: Page | None = None
+        self.tree: TreeSnapshot | None = None
+
+    @classmethod
+    async def connect(cls) -> "BrowserSession":
+        return cls(await Browser.connect())
+
+    async def close(self) -> None:
+        await self.browser.close()
+
+    async def refresh_page(self) -> Page:
+        self.page = await self.browser.active_page()
+        return self.page
+
+    async def snapshot(self) -> TreeSnapshot:
+        page = await self.refresh_page()
+        self.tree = await snapshot(page)
+        # With several tabs open, list them so "switch to my GitHub tab" works.
+        targets = await self.browser.page_targets()
+        if len(targets) > 1:
+            tabs = " · ".join(f'{i + 1}. {t["title"][:30]}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
+                              for i, t in enumerate(targets[:8]))
+            self.tree.lines.insert(1, f"Tabs: {tabs}")
+        return self.tree
+
+    async def browser_pid(self) -> int | None:
+        try:
+            r = await self.browser.cdp.send("SystemInfo.getProcessInfo")
+            return next((p["id"] for p in r["processInfo"] if p["type"] == "browser"), None)
+        except Exception:  # noqa: BLE001
+            return None
+
+    # ------------------------------------------------------------- persistence (CLI)
+
+    def save_state(self) -> None:
+        if self.tree:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            (STATE_DIR / "last_tree.json").write_text(json.dumps(self.tree.to_json()))
+
+    def load_state(self) -> TreeSnapshot | None:
+        p = STATE_DIR / "last_tree.json"
+        if p.exists():
+            self.tree = TreeSnapshot.from_json(json.loads(p.read_text()))
+        return self.tree
+
+    # ------------------------------------------------------------- execution
+
+    def element(self, element_id) -> Element:
+        if self.tree is None:
+            raise A.ActionError("no snapshot yet")
+        if element_id is None:
+            raise A.ActionError("this action needs an element_id")
+        el = self.tree.find(int(element_id))
+        if el is None:
+            raise A.ActionError(f"no element [{element_id}] in the current view")
+        return el
+
+    async def execute(self, action: dict) -> A.ActionResult:
+        """Run one agent action. Raises ActionError on invalid input."""
+        if action.get("tool") not in ("type", "type_submit", "key", "replace_selection"):
+            return await self._execute(action)
+        # Key presses only reach a page whose window has focus: with the browser behind another
+        # app, Enter / Cmd+A were silently dropped (the field was never cleared, the message never
+        # sent). Focus emulation makes the page take them; it is switched off again right after so
+        # it doesn't confuse finding the tab the user is looking at.
+        page = self.page or await self.refresh_page()
+        try:
+            await page.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return await self._execute(action)
+        finally:
+            try:
+                await page.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _execute(self, action: dict) -> A.ActionResult:
+        tool = action.get("tool")
+        page = self.page or await self.refresh_page()
+        eid = action.get("element_id")
+        text = action.get("text") or ""
+        if tool in ("click", "double_click") and eid is None and text.strip():
+            return await A.click_text(page, text, double=tool == "double_click")
+        if tool == "click":
+            return await A.click(page, self.element(eid))
+        if tool == "double_click":
+            return await A.click(page, self.element(eid), double=True)
+        if tool == "hover":
+            if eid is None:
+                r = await page.evaluate(A.FIND_JS % json.dumps(text))
+                if not r or not r.get("found"):
+                    return A.ActionResult(False, f"{text!r} is not on this page")
+                await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": r["x"], "y": r["y"]})
+                return A.ActionResult(True, f"pointer over {r['text']!r}")
+            x, y = await A.center_of(page, self.element(eid))
+            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            return A.ActionResult(True, f"pointer over [{eid}]")
+        if tool == "right_click":
+            if eid is None:
+                r = await page.evaluate(A.FIND_JS % json.dumps(text))
+                if not r or not r.get("found"):
+                    return A.ActionResult(False, f"{text!r} is not on this page")
+                return await A.right_click_at(page, r["x"], r["y"])
+            return await A.right_click(page, self.element(eid))
+        if tool == "read":
+            return await A.read(page, text)
+        if tool == "drag":
+            from ..brain.schema import parse_drag
+            ends = parse_drag(eid, text)
+            if not ends:
+                return A.ActionResult(False, "drag needs: drag ID to ID, drag ID to X,Y or drag X,Y to X,Y")
+            pts = [(e[1], e[2]) if e[0] == "pt" else await A.center_of(page, self.element(e[1])) for e in ends]
+            return await A.drag(page, *pts[0], *pts[1])
+        if tool == "quit_app":
+            return A.ActionResult(False, "quit_app works for desktop apps, not web pages; close the tab with key Meta+W")
+        if tool == "type":
+            el = self.element(eid) if eid is not None else None
+            submit = bool(action.get("submit"))
+            clear = bool(action.get("clear")) or (el is not None and not text and not submit)  # type ID "" = empty it
+            return await A.type_text(page, el, text, clear=clear, submit=submit)
+        if tool == "key":
+            combo = action.get("keys") or text
+            if not combo:
+                raise A.ActionError("key needs keys")
+            return await A.press_key(page, combo)
+        if tool == "scroll":
+            el = self.element(eid) if eid is not None else None
+            return await A.scroll(page, (text or "down").lower(), el=el)
+        if tool == "find":
+            return await A.find(page, text)
+        if tool == "navigate":
+            return await A.navigate(page, text)
+        if tool == "back":
+            return await A.go_back(page)
+        if tool == "select":
+            return await A.select_option(page, self.element(eid), text)
+        if tool == "menu_search":
+            host = urlsplit(self.tree.url if self.tree else page.url).hostname or ""
+            if host != "docs.google.com" and host not in ("127.0.0.1", "localhost"):
+                return A.ActionResult(False, "menu_search only works in Google Docs/Slides/Sheets; click the element instead")
+            return await A.menu_search(page, text)
+        if tool == "new_tab":
+            self.page = await self.browser.new_tab(("https://" + text) if text and "://" not in text
+                                                   else (text or "about:blank"))
+            await self.browser.activate(self.page)
+            return A.ActionResult(True, "opened new tab")
+        if tool == "switch_tab":
+            targets = await self.browser.page_targets()
+            n = int(text or eid or 0) - 1
+            if not 0 <= n < len(targets):
+                return A.ActionResult(False, f"no tab {n + 1}")
+            self.page = await self.browser.attach(targets[n])
+            await self.browser.activate(self.page)
+            return A.ActionResult(True, f"switched to tab {n + 1}")
+        if tool == "click_point":
+            x, y = (float(v) for v in text.replace(" ", "").split(",")[:2])
+            await A.mouse_click(page, x, y)
+            return A.ActionResult(True, f"clicked at ({x:.0f},{y:.0f})")
+        if tool == "open_app":
+            proc = await asyncio.create_subprocess_exec("/usr/bin/open", "-a", text)
+            rc = await proc.wait()
+            return A.ActionResult(rc == 0, f"opened {text}" if rc == 0 else f"no app named {text!r}")
+        raise A.ActionError(f"unknown tool {tool!r}")
+
+    # ------------------------------------------------------------- Env protocol (agent)
+
+    # (quiet ms, cap ms) per kind of action: see agent._settle_kind
+    SETTLE = {"none": (40, 250), "light": (100, 700), "full": (250, 2000)}
+
+    async def settle(self, kind: str = "full") -> None:
+        if self.page is not None:
+            quiet, cap = self.SETTLE.get(kind, self.SETTLE["full"])
+            await A.wait_settle(self.page, quiet_ms=quiet, cap_ms=cap)
+
+    async def screen_rect(self, el: Element) -> list[float] | None:
+        """Element rect in macOS screen points (for the HUD highlight)."""
+        if self.page is None or not el.bounds:
+            return None
+        w = await self.page.evaluate("[window.screenX, window.screenY, window.outerHeight - window.innerHeight]")
+        if not w:
+            return None
+        sx, sy, chrome_h = w
+        x, y, bw, bh = el.bounds
+        return [sx + x, sy + chrome_h + y, bw, bh]
+
+    async def read_selection(self) -> str:
+        page = self.page or await self.refresh_page()
+        return await A.read_selection(page)
+
+    async def replace_selection(self, text: str) -> A.ActionResult:
+        page = self.page or await self.refresh_page()
+        await page.send("Input.insertText", {"text": text})
+        return A.ActionResult(True, "replaced selection")

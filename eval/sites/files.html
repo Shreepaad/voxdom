@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Files - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<h1>Files</h1><p>Right-click a file for more actions.</p>
+<div role="list">
+  <div role="listitem" class="row"><button class="file">notes.txt</button></div>
+  <div role="listitem" class="row"><button class="file">report.pdf</button></div>
+  <div role="listitem" class="row"><button class="file">photo.jpg</button></div>
+</div>
+<div role="menu" id="menu" hidden aria-label="File actions">
+  <button role="menuitem" data-a="opened">Open</button>
+  <button role="menuitem" data-a="duplicated">Duplicate</button>
+  <button role="menuitem" data-a="deleted">Move to Trash</button>
+</div>
+<script>
+let target = null; const menu = document.getElementById('menu');
+document.querySelectorAll('.file').forEach(f => {
+  f.addEventListener('click', () => vox('opened', f.textContent));
+  f.addEventListener('contextmenu', e => { e.preventDefault(); target = f.textContent;
+    menu.style.left = e.pageX + 'px'; menu.style.top = e.pageY + 'px'; menu.hidden = false; });
+});
+menu.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) { vox(b.dataset.a, target); menu.hidden = true; } });
+</script></body></html>

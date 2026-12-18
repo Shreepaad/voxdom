@@ -1,0 +1,7 @@
+body { font: 15px -apple-system, system-ui, sans-serif; margin: 24px; max-width: 900px; }
+button { font: inherit; padding: 4px 10px; margin: 2px; }
+.row { display: flex; gap: 12px; align-items: center; padding: 6px 0; border-bottom: 1px solid #eee; }
+.hidden-input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.fake-check { display: inline-block; width: 14px; height: 14px; border: 1px solid #555; }
+[role=menu] { border: 1px solid #aaa; background: #fff; position: absolute; padding: 4px; }
+[role=dialog] { position: fixed; top: 80px; left: 120px; background: #fff; border: 2px solid #333; padding: 16px; width: 420px; }
