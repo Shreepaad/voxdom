@@ -93,3 +93,79 @@ Both miss the same hard cases ("cart" → "car", "Frances" → "Francis"); the m
 | Later step: new tokens to read | 245 | 20 |
 | Later step: first token (median) | 462 ms | 90 ms |
 | Eval | 29/30, median 1.5 s | 30/30 (×2), median 1.3–1.5 s |
+
+## 2026-12-18: where a step's time goes (eval run with per-step timing)
+
+45 tasks (41 eval tasks, some with 2 commands), 127 s in all:
+
+| Part | Share |
+|---|---|
+| model (prefill + decode) | 65% |
+| waiting for the page to settle after actions | 9% |
+| actions themselves, screen reads | 4% |
+| one runaway reasoning line ("insert a table", 1,100 tokens) | 12% |
+| other | 10% |
+
+Decode runs at 87 tokens/s (the hardware limit for this model); replies are short (median 24 tokens).
+
+Time to first token depends on how much new screen text the model must read:
+
+| new tokens | eval: steps / median | real use: steps / median / share of all wait |
+|---|---|---|
+| under 100 | 17 / 90 ms | 293 / 209 ms / 19% |
+| 100–400 | 76 / 335 ms | 30 / 444 ms / 4% |
+| 400–1,000 | 13 / 588 ms | 53 / 973 ms / 12% |
+| 1,000–2,500 | 5 / 1.6 s | 56 / 2.6 s / 30% |
+| over 2,500 | 0 | 40 / 4.4 s / 35% |
+
+- In real use, the 20% of steps that re-read over 1,000 tokens (big Brave pages after a scroll, click or typing) cause 65% of the wait.
+- Checked and rejected: KV checkpoints to resume from the longest unchanged start of the screen. On real pages (Wikipedia, GitHub, Hacker News) consecutive screens share under 5% of their beginning (scrolling changes the first lines and element numbers restart), so there would be almost nothing to reuse.
+- Fixed: runaway reasoning lines (1 step in 30; 4–14 s each) are cut at 320 characters, and the model writes its action right away. Eval total 126 s → 117 s.
+- Added: per-step `act_wait_ms`, `settle_ms`, `prep_ms`, and `screen_parts` (tokens per top-level screen section, role words only, no content) in traces, to find what makes Brave screens large.
+- System-dialog scan: about 2 ms per screen read.
+
+## 2026-12-18: earlier screen + changes (engine/voxdom/brain/screenview.py)
+
+When under 20% of a big screen's lines changed (at least 2,000 characters; not after scrolling or a new page), the model is shown the earlier screen again (still in its memory, via a saved state right after the screen block) plus a short change list. Element numbers stay stable (matched by name), and actions are translated back to the real ids.
+
+Real Wikipedia pages in the test Chrome, the step after typing into the search box:
+
+| | new tokens to read | time to first token |
+|---|---|---|
+| whole screen (before) | 845–1,172 | 1.2–1.6 s |
+| earlier screen + changes | 190–250 | 0.31–0.38 s |
+
+Accuracy: eval 41/41 with the mode forced on for every step (64 of 120 steps used it) and 41/41 with default settings. On the small eval pages it changes nothing: they are under the size threshold and cheap to read whole.
+
+## 2026-12-18: model check
+
+- Qwen4-35B-A3B (Dec 3–4, 2026) is the successor to the current model, in the same size class (about 3B parameters used per token), so it should be similarly fast. It is not runnable yet: mlx-lm 0.32.2 (the newest release) lacks the `qwen4_moe` architecture (open PR #2140). Its 4-bit MLX build is 32 GB (vs about 20 GB now), which is tight on 48 GB.
+- Reading speed is set mainly by the number of parameters used per token. Models in the 3B-active class all read at roughly 800–1,000 tokens/s on an M4 Pro. Much faster reading means about 1B-active models, which are noticeably less capable.
+
+## 2026-12-18: small dense model vs current model, same 41 tasks
+
+| Model | Parameters used per token | Passed | Reading speed | Writing speed |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B (current) | about 3B (of 35B) | 41/41 | about 720 tok/s | 86 tok/s |
+| Qwen3.5-4B (dense) | 4B (of 4B) | 34/41 | about 710 tok/s | 77 tok/s |
+
+Speed is set by the parameters used per token, not the total: the 35B mixture-of-experts reads as fast as a 4B. The 4B failed through judgment (5 unnecessary questions to the user, "I don't see the GitHub email" when it was on screen, 2 stuck), not formatting. The other 31B parameters cost memory (about 20 GB), not time.
+
+## 2026-12-18: alternative models, same 41 tasks, same machine (M4 Pro 48 GB)
+
+All 4-bit MLX, all "mixture of experts" with about 2–4B parameters used per token, thinking off.
+
+| Model | Passed | Median task | Steps per command | Reading speed (big pages) | Writing speed | Memory |
+|---|---|---|---|---|---|---|
+| **Qwen3.6-35B-A3B (current)** | **41/41** | **1.9 s** | **2.5** | 890–990 tok/s | 85–90 tok/s | 22 GB |
+| Gemma 4 26B-A4B (Google) | 36/41 | 2.9 s | 2.6 | 710–770 tok/s | 54 tok/s | 17 GB |
+| Nemotron 3 Nano 30B-A3B (NVIDIA) | 33/41 | 3.0 s | 3.8 | 730–770 tok/s | 90 tok/s | 22 GB |
+| LFM2.5-24B-A2B (Liquid AI) | 23/41 | 3.8 s | 3.1 | 1,060–1,190 tok/s | 105 tok/s | 15 GB |
+| (earlier) Qwen3.5-4B dense | 34/41 | 2.0 s | 2.6 | about 710 tok/s | 77 tok/s | 4 GB |
+
+- Gemma 4: correct but slower everywhere. It uses about 4B parameters per token, and its writing is about 40% slower.
+- Nemotron 3 Nano: indecisive. It took 50% more steps, often flipped between near-tied choices (e.g. an email row vs its Archive button), and claimed success on failures.
+- LFM2.5 reads about 20% faster but is built to think first. With thinking off its output breaks (invented tags, loops; 23/41). With thinking on it writes 130–400 tokens of deliberation per step (+2–5 s).
+- Caveat: the prompt was developed with Qwen. Others might gain a few tasks with tuning, but not enough to close these gaps.
+
+Engine changes made for the test, kept: llm.py closes a reasoning block a template always opens, and clone_cache gives every KV cache type (incl. rotating) its own buffer. Saved-state answers matched from-scratch answers for every model except near-ties (same arithmetic, verified).

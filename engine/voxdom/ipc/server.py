@@ -271,7 +271,7 @@ class Engine:
             # While the user is still talking, read the screen into the model's cache.
             from ..brain import prompt
             msgs = prompt.build(self.llm.SENTINEL, tree.text(), [], selection or None, memory=self._memory_text())
-            self.spec_task = asyncio.ensure_future(self._mlx(self.llm.prefill_screen, msgs))
+            self.spec_task = asyncio.ensure_future(self._mlx(self.llm.prefill_screen, msgs, checkpoint_before=prompt.CHECKPOINT))
         return env, tree, selection
 
     async def _ptt_up(self, mic_start_ms: float | None = None) -> None:

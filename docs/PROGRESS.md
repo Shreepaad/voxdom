@@ -124,3 +124,13 @@ Legend: ✅ done · 🟡 partial / built but not fully verified · ⬜ not start
   - Unit tests no longer write traces into ~/.voxdom/logs (tests/conftest.py).
   - chrome-debug.sh adds --disable-backgrounding-occluded-windows: a covered window ignored clicks.
   - New eval page chat.html with tasks chat-finish-draft, chat-send-once and search-box-has-text. Eval 40/41; the failure was the model-judgment Grace task, which passed in other runs. Tests: 102.
+- 2026-12-18 (performance pass). See bench/results.md.
+  - Runaway reasoning lines are cut at 320 characters (up to 14 s each before).
+  - Fixed: browser screens went blank after scrolling past one window height on pages whose <body> is window-sized (Wikipedia); the body was culled as off screen. Regression fixture: wikipedia_scrolled.
+  - When the model only wants to redo an action that already succeeded, the command ends with "I did that, but I don't see a change on screen" instead of "stuck".
+  - The ambiguity note says when more matches may be off screen, so the question doesn't offer only the visible ones.
+  - Traces gain act_wait_ms, settle_ms, prep_ms, reasoning_cut and screen_parts (sizes only).
+  - Dead-code scan (vulture plus Swift reference counts): nothing unused besides a few stats fields.
+  - Eval 41/41, median task 1.8 s. Tests: 106 Python, 6 Swift.
+- 2026-12-18 (changes-only screens). New brain/screenview.py: on big screens with small changes, the model sees the earlier screen (kept in its memory through a saved state after the screen block in llm.py) plus a change list. Element numbers stay stable. Re-reading after typing on a big page went from 1.2–1.6 s to 0.35 s. Eval 41/41 (default and forced on). Tests: 111. Qwen4-35B-A3B checked: not supported by mlx-lm yet (PR #2140), 32 GB.
+- 2026-12-18 (model comparison). 41 tasks on Gemma 4 26B-A4B (36/41, 2.9 s), Nemotron 3 Nano 30B-A3B (33/41, 3.0 s), LFM2.5-24B-A2B (23/41, 3.8 s) vs Qwen3.6-35B-A3B (41/41, 1.9 s). Keeping Qwen3.6. Downloaded models deleted. llm.py: closes forced reasoning blocks; clone_cache handles rotating caches.

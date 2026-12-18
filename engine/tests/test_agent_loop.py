@@ -24,7 +24,7 @@ class FakeLLM:
         self.prompts = []
 
     def stream(self, messages, max_tokens=200, temperature=0.0, use_prefix=True, on_text=None, stop=None,
-               prefix=""):
+               prefix="", checkpoint_before=None):
         self.prompts.append(messages[-1]["content"])
         self.prefixes = getattr(self, "prefixes", []) + [prefix]
         out = self.outputs.pop(0)
@@ -34,7 +34,7 @@ class FakeLLM:
             on_text(out)
         return out, GenStats(prompt_tokens=10)
 
-    def prefill_screen(self, messages):
+    def prefill_screen(self, messages, checkpoint_before=None):
         return 0
 
 
@@ -329,3 +329,10 @@ def test_long_typed_text_is_not_cut():
     env = FakeEnv(CHAT)
     res, _ = run([essay, "why: x\ndone\n"], env, request="write an essay on grass")
     assert not res.steps[0]["reasoning_cut"] and len(env.done[0]["text"]) > 900
+
+
+def test_redoing_a_succeeded_action_ends_honestly():
+    page = screen("Page: Contacts", '[5] button "Call"', els=[el(5, "button", "Call")])
+    env = FakeEnv(page)   # calling shows nothing on screen
+    res, _ = run(["click 5\n"] + ["why: x\nclick 5\n"] * 4, env, request="call her")
+    assert len(env.done) == 1 and res.status == "done" and "don't see a change" in res.speech

@@ -53,10 +53,11 @@ def clone_cache(cache: list) -> list:
         n = copy.copy(c)
         n.state = dup(c.state)
         keys = getattr(n, "keys", None)
-        if keys is not None and getattr(n, "offset", 0) < keys.shape[2]:
-            # KVCache writes new tokens into its spare buffer space in place: give the copy
-            # its own buffer instead of sharing the original's.
-            n.keys, n.values = keys[..., : n.offset, :], n.values[..., : n.offset, :]
+        if keys is not None and hasattr(keys, "shape"):
+            # KV caches write new tokens into their buffer in place (a rotating cache
+            # overwrites its oldest slots): give the copy its own buffer.
+            end = min(getattr(n, "offset", keys.shape[2]), keys.shape[2])
+            n.keys, n.values = keys[..., :end, :], n.values[..., :end, :]
         out.append(n)
     return out
 
@@ -84,6 +85,9 @@ class LLM:
         self._prefix_cache = None
         self._spec_tokens: list[int] = []
         self._spec_cache = None
+        # Model state saved right after a screen block, so a later step that shows the same
+        # screen (plus a short list of changes) only reads what comes after it.
+        self._ckpts: list[tuple[list[int], list]] = []
         self._lock = threading.Lock()
 
     # ---------------------------------------------------------------- templating
@@ -91,9 +95,13 @@ class LLM:
     def render(self, messages: list[dict], add_generation_prompt: bool = True) -> str:
         kw = dict(tokenize=False, add_generation_prompt=add_generation_prompt)
         try:
-            return self.tokenizer.apply_chat_template(messages, enable_thinking=False, **kw)
+            text = self.tokenizer.apply_chat_template(messages, enable_thinking=False, **kw)
         except TypeError:
-            return self.tokenizer.apply_chat_template(messages, **kw)
+            text = self.tokenizer.apply_chat_template(messages, **kw)
+        if add_generation_prompt and text.rstrip().endswith("<think>"):
+            # Templates that always open a reasoning block: close it, so the answer starts now.
+            text = text.rstrip() + "\n</think>\n\n"
+        return text
 
     def encode(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -123,42 +131,80 @@ class LLM:
 
     SENTINEL = "\u2063VOXDOM_REQUEST\u2063"
 
-    def prefill_screen(self, messages: list[dict]) -> int:
-        """Speculative prefill while the user is still talking.
+    def prefill_screen(self, messages: list[dict], checkpoint_before: str | None = None) -> int:
+        """Speculative prefill while the user is still talking (or while the app settles).
 
         `messages` is the real prompt with the request replaced by SENTINEL. Everything
         up to the line holding the request (system prompt, screen, selection) is
         prefilled now; when the request arrives only its few tokens remain.
         Returns the number of tokens added (0 if it couldn't be used).
         """
-        import mlx.core as mx
         full = self.render(messages)
         head = full[: full.index(self.SENTINEL)]
         nl = head.rfind("\n")
         if nl < 0:
             return 0
-        toks = self.encode(head[: nl + 1])
+        text = head[: nl + 1]
+        toks = self.encode(text)
         pre = self._prefix_tokens
         with self._lock:
             if self._prefix_cache is None or toks[: len(pre)] != pre or len(toks) <= len(pre):
                 return 0
             if toks == self._spec_tokens:
                 return 0  # same screen as last time: already cached
-            cache = clone_cache(self._prefix_cache)
-            rest = toks[len(pre):]
-            step = 512
-            for i in range(0, len(rest), step):
-                self.model(mx.array(rest[i:i + step])[None], cache=cache)
-                mx.eval([c.state for c in cache])
+            start_toks, start_cache = self._start(toks)
+            cache = clone_cache(start_cache)
+            pos = self._to_checkpoint(cache, toks, len(start_toks), text, checkpoint_before)
+            self._advance(cache, toks, pos, len(toks))
             self._spec_tokens, self._spec_cache = toks, cache
-            return len(rest)
+            return len(toks) - len(start_toks)
+
+    # ---------------------------------------------------------------- saved states
+
+    MAX_CKPTS = 3
+
+    def _start(self, toks: list[int]):
+        """The longest saved state whose tokens are the start of `toks`."""
+        best_t, best_c = None, None
+        for t, c in [(self._prefix_tokens, self._prefix_cache), (self._spec_tokens, self._spec_cache)] + self._ckpts:
+            if c is None or not t or len(t) >= len(toks) or (best_t is not None and len(t) <= len(best_t)):
+                continue
+            if toks[: len(t)] == t:
+                best_t, best_c = t, c
+        return best_t, best_c
+
+    def _advance(self, cache, toks: list[int], start: int, end: int) -> None:
+        import mlx.core as mx
+        step = 512
+        for i in range(start, end, step):
+            self.model(mx.array(toks[i:min(i + step, end)])[None], cache=cache)
+            mx.eval([c.state for c in cache])
+
+    def _to_checkpoint(self, cache, toks: list[int], pos: int, text: str, marker: str | None) -> int:
+        """Read up to just before `marker` (the line after the screen) and save the state there.
+        Returns the new position (unchanged if there is no usable marker)."""
+        if not marker:
+            return pos
+        i = text.rfind(marker)
+        if i <= 0:
+            return pos
+        head = self.encode(text[:i])
+        n = len(head)
+        if not (pos < n < len(toks)) or toks[:n] != head:
+            return pos  # tokens don't split cleanly there
+        self._advance(cache, toks, pos, n)
+        if not any(t == head for t, _ in self._ckpts):
+            self._ckpts.insert(0, (head, clone_cache(cache)))
+            del self._ckpts[self.MAX_CKPTS:]
+        return n
 
     # ---------------------------------------------------------------- generation
 
     def stream(self, messages: list[dict], max_tokens: int = 200,
                temperature: float = 0.0, use_prefix: bool = True,
                on_text: Callable[[str], None] | None = None,
-               stop: Callable[[], bool] | None = None, prefix: str = "") -> tuple[str, GenStats]:
+               stop: Callable[[], bool] | None = None, prefix: str = "",
+               checkpoint_before: str | None = None) -> tuple[str, GenStats]:
         """Generate synchronously (call from the MLX thread). `on_text` gets each new piece.
         `prefix` is text the answer must start with (part of the prompt, not returned)."""
         from mlx_lm import stream_generate
@@ -168,22 +214,22 @@ class LLM:
         with self._lock:
             st = GenStats()
             t0 = time.perf_counter()
-            toks = self.encode(self.render(messages) + prefix)
+            text = self.render(messages) + prefix
+            toks = self.encode(text)
             st.prompt_tokens = len(toks)
-            pre = self._prefix_tokens
-            spec = self._spec_tokens
-            if use_prefix and self._spec_cache is not None and len(toks) > len(spec) and toks[:len(spec)] == spec:
-                cache = clone_cache(self._spec_cache)
-                suffix = toks[len(spec):]
-                st.cached_tokens = len(spec)
-                st.marks["speculative"] = True
-            elif use_prefix and self._prefix_cache is not None and len(toks) > len(pre) and toks[:len(pre)] == pre:
-                cache = clone_cache(self._prefix_cache)
-                suffix = toks[len(pre):]
-                st.cached_tokens = len(pre)
+            start_toks, start_cache = self._start(toks) if use_prefix else (None, None)
+            if start_cache is not None:
+                cache = clone_cache(start_cache)
+                pos = st.cached_tokens = len(start_toks)
+                if start_toks is self._spec_tokens:
+                    st.marks["speculative"] = True
+                elif start_toks is not self._prefix_tokens:
+                    st.marks["checkpoint"] = True
+                pos = self._to_checkpoint(cache, toks, pos, text, checkpoint_before)
             else:
                 cache = make_prompt_cache(self.model)
-                suffix = toks
+                pos = 0
+            suffix = toks[pos:]
             out = []
             first = True
             last = None

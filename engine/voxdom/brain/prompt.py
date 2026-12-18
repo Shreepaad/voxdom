@@ -284,8 +284,11 @@ def format_did(history: list[dict]) -> str:
     return "; ".join(out[-8:])
 
 
+CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
+
+
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,
-                 extra: str | None = None, memory: str | None = None) -> str:
+                 extra: str | None = None, memory: str | None = None, changes: str | None = None) -> str:
     parts = ["Earlier in this conversation (oldest first):", memory, ""] if memory else []
     parts += ["Screen:", screen]
     if selection:
@@ -294,12 +297,19 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
     if extra:
         parts.append(extra)
     parts += ["", "Steps so far: none" if not history else
-              "Steps so far (already done, do not repeat them):\n" + format_history(history), f"Request: {request}"]
+              "Steps so far (already done, do not repeat them):\n" + format_history(history)]
+    if changes is not None:
+        # The screen above is from an earlier step; only what changed since is listed here
+        # (re-reading a whole big page for one changed line takes seconds).
+        parts.append("Screen now: the Screen above with these changes; where they differ, this list is what is on "
+                     "screen now (element numbers above are still valid):\n"
+                     + changes if changes else "Screen now: the same as the Screen above.")
+    parts.append(f"Request: {request}")
     return "\n".join(parts)
 
 
 def build(request: str, screen: str, history: list[dict], selection: str | None = None,
-          extra: str | None = None, memory: str | None = None) -> list[dict]:
+          extra: str | None = None, memory: str | None = None, changes: str | None = None) -> list[dict]:
     return system_messages() + [{"role": "user", "content": user_message(request, screen, history, selection, extra,
-                                                                         memory)}]
+                                                                         memory, changes)}]
 

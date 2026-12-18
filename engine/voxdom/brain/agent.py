@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from ..safety.guard import Guard
 from . import prompt, sites
 from .llm import LLM, MLXWorker
+from .screenview import ScreenView
 from .schema import BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS
 from .stream import StreamParser
 
@@ -93,11 +94,12 @@ class Agent:
         t_start = time.perf_counter()
         errors = 0
         blocked = 0
-        repeats = resends = 0
+        repeats = resends = redos = 0
         tree = None
         self._worked: dict[tuple, int] = {}         # action -> step number where it succeeded
         self._read_left = ""                        # the unread rest of the last read
         self._amb_warned: set = set()
+        self._view = ScreenView()                   # whole screen, or earlier screen + changes
         self._sent: dict[str, int] = {}             # text already sent this command -> step
         self._typed: str | None = None
         self._request = request
@@ -131,7 +133,9 @@ class Agent:
                     if not change and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
-                msgs = prompt.build(request, tree.text(), history, selection if step == 0 else None, extra, memory)
+                screen_text, changes = self._view.show(tree)
+                msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
+                                    changes)
                 prep_ms = (time.perf_counter() - t_snap) * 1000 - snap_ms
 
                 out, stats, final, act_task, speech = await self._generate(
@@ -169,6 +173,7 @@ class Agent:
                             "speculative": bool(stats.marks.get("speculative")),
                             "stopped_early": bool(stats.marks.get("stopped_early")),
                             "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
+                            "changes_only": changes is not None,
                             "raw": out, "status": status, "detail": detail, "then": batch,
                             "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None)}
                 step_rec["screen_parts"] = screen_parts(tree.text())
@@ -208,7 +213,7 @@ class Agent:
                         break
 
                 self._last_ok = final if status == "ok" else None
-                target = _describe(tree, final.get("element_id"))
+                target = _describe(tree, self._view.real_id(tree, final.get("element_id")))
                 main = {k: final.get(k) for k in ("thought", "tool", "element_id", "text")}
                 res = "ok" if status == "ok" else f"{status}: {detail}"
                 if then_note and not batch:
@@ -239,6 +244,12 @@ class Agent:
                     # can't tell from the screen. Better to say so than "I seem to be stuck".
                     result = AgentResult("done", "That's sent.")
                     break
+                redos = redos + 1 if status == "repeat" and detail.startswith("not repeated:") else 0
+                if redos >= 2:
+                    # It keeps wanting to redo something that already worked, only because the screen
+                    # didn't visibly change (a call button, a background action).
+                    result = AgentResult("done", "I did that, but I don't see a change on screen.")
+                    break
                 if repeats >= 3:
                     result = AgentResult("stuck", "I seem to be stuck. Can you tell me more?")
                     break
@@ -254,7 +265,8 @@ class Agent:
                 _emit(emit, {"type": "state", "state": "settling"})
                 last = batch[-1]["action"] if batch else final
                 t_settle = time.perf_counter()
-                await self._settle_and_preread(env, _settle_kind(last, tree), last, request, history, extra, memory)
+                kind = _settle_kind(dict(last, element_id=self._view.real_id(tree, last.get("element_id"))), tree)
+                await self._settle_and_preread(env, kind, last, request, history, extra, memory)
                 step_rec["settle_ms"] = round((time.perf_counter() - t_settle) * 1000)
         except asyncio.CancelledError:
             result = AgentResult("cancelled", "")
@@ -304,8 +316,11 @@ class Agent:
             return None
         self._amb_warned.add(key)
         shown = ", ".join(f'"{r[:40]}"' for r in [el.context] + rivals[:4])
-        return (f'not done: "{" ".join(sorted(named))}" matches {len(rivals) + 1} items ({shown}'
-                f'{", …" if len(rivals) > 4 else ""}). Use ask_user to ask which one')
+        more = bool(re.search(r"more (interactive )?elements (below|above|outside)", tree.text()))
+        return (f'not done: "{" ".join(sorted(named))}" matches {len(rivals) + 1} items on screen ({shown}'
+                f'{", …" if len(rivals) > 4 else ""})'
+                + (", and the list goes on off screen, so there may be more" if more else "")
+                + ". Use ask_user to ask which one" + (" (don't offer only the ones on screen)" if more else ""))
 
     def _read_chunk(self, text: str) -> str:
         """Up to READ_CHARS of the text; the rest is kept for `read more`."""
@@ -329,8 +344,10 @@ class Agent:
         if not settle.done():
             try:
                 early = await env.snapshot()
-                msgs = prompt.build(self.llm.SENTINEL, early.text(), history, None, extra, memory)
-                self.worker.submit(self.llm.prefill_screen, msgs)  # queued ahead of the next step
+                screen_text, changes = self._view.show(early, commit=False)
+                msgs = prompt.build(self.llm.SENTINEL, screen_text, history, None, extra, memory, changes)
+                # queued ahead of the next step
+                self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.CHECKPOINT)
             except Exception:  # noqa: BLE001
                 pass
         await settle
@@ -355,7 +372,8 @@ class Agent:
         if prefix is None:
             prefix = "why:" if step > 0 else ""
         fut = asyncio.wrap_future(self.worker.submit(
-            self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix))
+            self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix,
+            checkpoint_before=prompt.CHECKPOINT))
         fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(q.put_nowait, None))
 
         parser = StreamParser()
@@ -398,7 +416,7 @@ class Agent:
                         line_spoken = True
                         speak = False
                     _emit(emit, {"type": "action_planned", "action": val, "step": step + 1,
-                                 "target": _target_name(tree, val.get("element_id"))})
+                                 "target": _target_name(tree, self._view.real_id(tree, val.get("element_id")))})
                     if tool not in ("done", "answer", "ask_user"):
                         act_task = asyncio.ensure_future(self._act(val, tree, env, emit, confirm))
                 elif kind == "speech":
@@ -430,6 +448,7 @@ class Agent:
         done: list[dict] = []
         items = [i for i in (final.get("then") or []) if isinstance(i, dict)][:MAX_THEN]
         prev = final
+        orig = tree  # the numbers in the batch refer to this screen
         for n, item in enumerate(items):
             left = len(items) - n
             if self._cancel.is_set():
@@ -437,10 +456,11 @@ class Agent:
             a = {"tool": item.get("tool"), "element_id": item.get("element_id"), "text": item.get("text")}
             if a["tool"] not in BATCHABLE:
                 return done, f"{left} extra action(s) not run: do them as their own step"
-            await env.settle(_settle_kind(prev, tree))
+            await env.settle(_settle_kind(dict(prev, element_id=self._view.real_id(orig, prev.get("element_id")))
+                                          if prev is final else prev, tree))
             fresh = await env.snapshot()
             if a["element_id"] is not None:
-                new_id = _same_element(tree, fresh, a["element_id"])
+                new_id = _same_element(orig, fresh, self._view.real_id(orig, a["element_id"]))
                 if new_id is None:
                     return done, f"the screen changed; {left} extra action(s) not run, plan them again"
                 a["element_id"] = new_id
@@ -461,12 +481,15 @@ class Agent:
     async def _act(self, action: dict, tree, env, emit, confirm) -> tuple[str, str]:
         tool = action["tool"]
         el = None
+        shown_id = action.get("element_id")  # the number the model used
+        if shown_id is not None:
+            action = dict(action, element_id=self._view.real_id(tree, shown_id))  # -1: no such number
         if action.get("element_id") is not None and hasattr(tree, "find"):
             el = tree.find(action["element_id"])
             if el is None:
                 hint = _unnumbered_lines(tree)
                 verb = action["tool"]
-                return "error", f"no element [{action['element_id']}] on screen" + (
+                return "error", f"no element [{shown_id}] on screen" + (
                     f'. Things without a number are used by their text, e.g. {verb} "{hint[0]}"'
                     + (f' (others: {", ".join(repr(h) for h in hint[1:4])})' if len(hint) > 1 else "")
                     if hint and verb in BY_TEXT else "")
