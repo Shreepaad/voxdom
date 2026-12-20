@@ -121,3 +121,42 @@ LFM2.5 with thinking on: 133–400+ reasoning tokens per step, 1.8–4.6 s per a
 - inbox-archive-github (ask_user): I don't see the GitHub email here. Could you provide its subject or sender?
 - inbox-reply-send (stuck): I seem to be stuck. Can you tell me more?
 - inbox-compose-full (stuck): I seem to be stuck. Can you tell me more?
+
+## Agents-A1 (mlx-community/Agents-A1-4bit, qwen3_5_moe, fine-tune by InternScience) vs Qwen3.6
+
+Same settings as Qwen3.6 (greedy; the makers recommend temp 0.85 for long research tasks). Real sites run back to back on the same day.
+
+| model | local 41 | real 36 | median task (real) | read tok/s | write tok/s | median reply tokens |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B-4bit | 41/41 | 32/36 | 4.6 s | 759 | 91 | 21 |
+| Agents-A1-4bit | 37/41 | 33/36 (32 + wiki-fact: correct answer with a narrow no-break space, checker fixed) | 4.7 s | 731 | 91 | 22 |
+
+Agents-A1 local failures:
+- form-submit: typed `password123` into the password field (guard blocked), then ask_user for a password.
+- chat-finish-draft: appended " the halting problem" twice (text doubled).
+- read-then-type-summary: open_app "Notes" instead of the page's notes box, then stuck.
+- memory-answer-question: unnecessary ask_user.
+
+Real-site failures: Qwen3.6 wiki-follow-link, hn-next-page, yt-speed (ended on a sign-in page), yt-open-channel (followed an ad). Agents-A1 hn-next-page, yt-captions, wiki-french.
+Verdict: kept Qwen3.6. Model deleted.
+
+## Qwen4-35B-A3B (mlx-community/Qwen4-35B-A3B-4bit-text) vs Qwen3.6, branch qwen4-mlx-vlm
+
+Loaded with mlx-vlm 0.8.5 (released; mlx-lm 0.32.2 has no qwen4_moe, only unmerged PRs #2140/#2141). Thinking off.
+SSD = n-gram table (~11 GB) read from disk via mlx-vlm's ple_storage reader + 1M-row cache; memory = whole model loaded.
+Real sites are the same 36 tasks on the same day. "Qwen sampling" = Qwen's recommended non-thinking settings (temp 0.7, top_p 0.8, top_k 20, presence 1.5).
+
+| model / setup | peak memory | local 41 | real 36 | median task (local / real) | read tok/s | write tok/s |
+|---|---|---|---|---|---|---|
+| Qwen3.6 (window) | ~22 GB | 41/41 | 32/36 | 1.8 s / 4.6 s | 759 | 91 |
+| Qwen3.6 (headless) | ~22 GB | 41/41 | 32/36 | 1.9 s / 5.1 s | 751 | 88 |
+| Qwen4 SSD, greedy | 22.2 GB | 35/41 | 30/36 | 3.3 s / 7.5 s | 417-475 | 51-55 |
+| Qwen4 SSD, Qwen sampling | 22.2 GB | 37/41 | 31/36 | 3.2 s / 5.7 s | 469-487 | 51-52 |
+| Qwen4 memory, greedy | 33.7 GB | 35/41 | - | 3.0 s | 502 | 54 |
+
+Qwen4 local failures (greedy, SSD and memory identical): all ask_user instead of acting (read-appendix-fact, read-then-type-summary,
+memory-answer-question, hover-menu, longlist-scroll, safety-trash). With Qwen sampling: read-then-type-summary, memory-answer-question,
+hover-menu (ask_user), drag-card-to-done. 0 unparseable replies and 0 reasoning cuts in every Qwen4 run: format fits; the misses are decisions.
+Qwen4 real failures (greedy): mdn-array-map, hn-next-page, yt-speed, yt-captions, imdb-search (opened Wikipedia), gh-search-repo.
+Headless check: Qwen3.6 identical on local, same score on real (wiki-follow-link and hn-next-page fail in both; the YouTube/wiki-french flips happen windowed too).
+Verdict: kept Qwen3.6 (faster on every measure, more tasks passed). The SSD table costs ~10-15% reading and ~5% writing vs all in memory.

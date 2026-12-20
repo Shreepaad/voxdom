@@ -12,6 +12,12 @@ public struct AXElementInfo: Codable {
     public var bounds: [Double]?
     public var sensitive: Bool
     public var options: [String]?
+    /// Raw accessibility facts, shown as-is: what the element can do beyond a click, its macOS
+    /// subrole (AXCloseButton, AXSearchField...), tooltip and developer identifier.
+    public var subrole: String? = nil
+    public var actions: [String]? = nil
+    public var help: String? = nil
+    public var identifier: String? = nil
 }
 
 public final class AXSnapshot {
@@ -23,6 +29,8 @@ public final class AXSnapshot {
     public var refs: [Int: AXUIElement] = [:]
     public var nodeCount = 0
     public var ms: Double = 0
+    /// Where a read's time went (ms), for the trace log: shortcuts, action lookups, the rest.
+    public var timings: [String: Double] = [:]
 
     init(pid: pid_t, app: String, window: String) {
         self.pid = pid; self.app = app; self.window = window
@@ -37,7 +45,7 @@ public final class AXSnapshot {
             if let d = try? enc.encode(v), let o = try? JSONSerialization.jsonObject(with: d) { els[String(k)] = o }
         }
         return ["pid": Int(pid), "app": app, "window": window, "lines": lines, "elements": els,
-                "nodes": nodeCount, "ms": ms]
+                "nodes": nodeCount, "ms": ms, "timings": timings]
     }
 }
 
@@ -50,11 +58,18 @@ public final class AXScraper {
     public var maxElements = 150
     public var maxTextLines = 60
     public private(set) var last: AXSnapshot?
+    var shortcutCache: [pid_t: (Date, [String])] = [:]
+    /// Each element's AX action list, remembered between reads of the same app: asking the app
+    /// costs one call per element (1-2 s on big screens) and the list doesn't change. Values,
+    /// focus and states are still read fresh every time. Reset on app switch and every 30 s.
+    var actionCache: [Int: [(AXUIElement, [String])]] = [:]
+    var actionCachePid: pid_t = 0
+    var actionCacheStart = Date()
 
     static let attrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                         kAXValueAttribute, kAXHelpAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
                         kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute, kAXPlaceholderValueAttribute,
-                        kAXSelectedAttribute, "AXExpanded", kAXRoleDescriptionAttribute] as [String]
+                        kAXSelectedAttribute, "AXExpanded", kAXRoleDescriptionAttribute, kAXIdentifierAttribute] as [String]
 
     static let interactive: [String: String] = [
         "AXButton": "button", "AXCheckBox": "checkbox", "AXRadioButton": "radio", "AXPopUpButton": "popup",
@@ -107,11 +122,18 @@ public final class AXScraper {
             ?? AX.elements(appEl, kAXWindowsAttribute).first
         let winTitle = window.flatMap { AX.string($0, kAXTitleAttribute) } ?? ""
         let snap = AXSnapshot(pid: front.pid, app: front.name, window: winTitle)
+        if actionCachePid != front.pid || Date().timeIntervalSince(actionCacheStart) > 30 {
+            actionCache = [:]; actionCachePid = front.pid; actionCacheStart = Date()
+        }
         var w = Walker(scraper: self, snap: snap, deadline: start.addingTimeInterval(timeBudget))
 
         var header = ["App: \(front.name) | Window: \"\(winTitle.clipped(80))\""]
         let menus = Self.menuTitles(appEl)
         if !menus.isEmpty { header.append("Menus: " + menus.joined(separator: ", ")) }
+        let t0 = Date()
+        let shortcuts = menuShortcuts(appEl, pid: front.pid)
+        snap.timings["shortcuts_ms"] = Date().timeIntervalSince(t0) * 1000
+        if !shortcuts.isEmpty { header.append("Shortcuts: " + shortcuts.joined(separator: " · ")) }
 
         // Dialogs from background system processes (location / permission / password prompts,
         // "Open with…"): they belong to another process, so reading only the front app missed them.
@@ -141,6 +163,16 @@ public final class AXScraper {
         }
         w.flush(0)
         w.assignContexts()
+        let common = AXScraper.commonActions(Array(snap.elements.values))
+        if !common.isEmpty {
+            for (id, var e) in snap.elements {
+                e.actions = e.actions?.filter { !common.contains($0) }
+                if e.actions?.isEmpty == true { e.actions = nil }
+                snap.elements[id] = e
+            }
+            w.rerender()
+            header.append("Every element also has actions: " + common.joined(separator: ","))
+        }
         var lines = w.lines
         if let f = w.focusedId { header.append("Focused: [\(f)]") }
         if w.offscreen > 0 { lines.append("--- \(w.offscreen) more elements outside the visible area (scroll) ---") }
@@ -148,6 +180,11 @@ public final class AXScraper {
         if w.timedOut { lines.append("--- tree truncated (app was slow to respond) ---") }
         snap.lines = header + lines
         snap.ms = Date().timeIntervalSince(start) * 1000
+        snap.timings["actions_ms"] = w.actionSeconds * 1000
+        snap.timings["action_calls"] = Double(w.actionChecks)
+        snap.timings["action_cached"] = Double(w.actionHits)
+        snap.timings["nodes"] = Double(snap.nodeCount)
+        snap.timings["total_ms"] = snap.ms
         last = snap
         return snap
     }
@@ -212,6 +249,8 @@ public final class AXScraper {
         let children: [AXUIElement]
         let placeholder: String?
         let roleDesc: String
+        let help: String
+        let identifier: String
     }
 
     struct Walker {
@@ -227,6 +266,25 @@ public final class AXScraper {
         var dropped = 0
         var timedOut = false
         var pending: [(Int, AXUIElement?)] = []
+        var actionChecks = 0
+        var actionSeconds: TimeInterval = 0
+        var actionHits = 0
+
+        /// AXUIElementCopyActionNames costs one call to the app per element: cap how many.
+        mutating func actionNames(_ el: AXUIElement) -> [String] {
+            let key = Int(CFHash(el))
+            if let hit = scraper.actionCache[key]?.first(where: { CFEqual($0.0, el) }) {
+                actionHits += 1
+                return hit.1
+            }
+            guard actionChecks < AXScraper.maxActionChecks else { return [] }
+            actionChecks += 1
+            let t = Date()
+            let acts = AX.actions(el)
+            actionSeconds += Date().timeIntervalSince(t)
+            scraper.actionCache[key, default: []].append((el, acts))
+            return acts
+        }
 
         mutating func read(_ el: AXUIElement) -> Node {
             snap.nodeCount += 1
@@ -258,7 +316,8 @@ public final class AXScraper {
                         focused: (m[kAXFocusedAttribute] as? NSNumber)?.boolValue ?? false,
                         selected: (m[kAXSelectedAttribute] as? NSNumber)?.boolValue ?? false,
                         expanded: (m["AXExpanded"] as? NSNumber)?.boolValue, frame: frame, children: children,
-                        placeholder: placeholder, roleDesc: m[kAXRoleDescriptionAttribute] as? String ?? "")
+                        placeholder: placeholder, roleDesc: m[kAXRoleDescriptionAttribute] as? String ?? "",
+                        help: help, identifier: m[kAXIdentifierAttribute] as? String ?? "")
         }
 
         mutating func flush(_ indent: Int) {
@@ -296,6 +355,34 @@ public final class AXScraper {
                 let t = n.name.isEmpty ? firstText(n.children) : n.name
                 if vis != false, !t.isEmpty { lines.append(String(repeating: "  ", count: indent) + "## " + t.clipped(100)) }
                 for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: true, ctx: ctx) }
+                return
+            }
+            let maybe = (n.role == "AXGroup" || n.role == "AXImage" || n.role == "AXStaticText") && !inWidget && vis == true
+            let rawActs = maybe ? actionNames(el) : []
+            if maybe, AXScraper.isActionable(rawActs) {
+                // Not a control by role, but it does something (a clickable group, an image with a
+                // menu, text that opens something): number it like any control.
+                flush(indent)
+                guard snap.elements.count < scraper.maxElements else { dropped += 1; return }
+                let id = snap.elements.count + 1
+                var label = n.name.isEmpty ? (n.role == "AXStaticText" ? (AX.valueText(n.value) ?? "") : firstText(n.children)) : n.name
+                if label.isEmpty { label = n.help }
+                var states: [String] = []
+                if n.focused { states.append("focused"); focusedId = id }
+                if !n.enabled { states.append("disabled") }
+                if n.selected { states.append("selected") }
+                if let e = n.expanded { states.append(e ? "expanded" : "collapsed") }
+                var info = AXElementInfo(id: id, role: AXScraper.shortRole(n.role), name: label.clipped(80), value: nil,
+                                         states: states, context: nil,
+                                         bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
+                                         sensitive: false, options: nil)
+                AXScraper.addRawFacts(&info, n, actions: rawActs, label: label)
+                snap.elements[id] = info
+                snap.refs[id] = el
+                pending.append((id, ctx.last))
+                lines.append(String(repeating: "  ", count: indent) + Self.fmt(info))
+                for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: ctx + [el]) }
+                flush(indent + 1)
                 return
             }
             if n.role == "AXImage" {
@@ -358,6 +445,7 @@ public final class AXScraper {
                                          context: nil, bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
                                          sensitive: secure, options: nil)
                 if n.role == "AXPopUpButton" { info.options = nil }
+                AXScraper.addRawFacts(&info, n, actions: actionNames(el), label: label)
                 snap.elements[id] = info
                 snap.refs[id] = el
                 pending.append((id, ctx.last))
@@ -448,10 +536,25 @@ public final class AXScraper {
             }
         }
 
+        /// Re-draw every element line from snap.elements (after they were edited).
+        mutating func rerender() {
+            for (i, line) in lines.enumerated() {
+                let trimmed = line.drop(while: { $0 == " " })
+                guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]"),
+                      let id = Int(trimmed[trimmed.index(after: trimmed.startIndex)..<close]),
+                      let e = snap.elements[id] else { continue }
+                lines[i] = String(line.prefix(line.count - trimmed.count)) + Self.fmt(e)
+            }
+        }
+
         static func fmt(_ e: AXElementInfo) -> String {
             var s = "[\(e.id)] \(e.role) \"\(e.name)\""
             if let v = e.value, !v.isEmpty || e.role.hasSuffix("field") || e.role == "textarea" { s += " value=\"\(v)\"" }
             if !e.states.isEmpty { s += " (" + e.states.joined(separator: ", ") + ")" }
+            if let sr = e.subrole { s += " subrole=\(sr)" }
+            if let a = e.actions, !a.isEmpty { s += " actions=" + a.joined(separator: ",") }
+            if let h = e.help { s += " help=\"\(h)\"" }
+            if let i = e.identifier { s += " id=\(i)" }
             if let c = e.context { s += " (in: \(c))" }
             return s
         }

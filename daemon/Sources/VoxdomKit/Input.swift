@@ -91,8 +91,39 @@ public enum Input {
             default: throw VoxdomError.failed("unknown modifier \(m)")
             }
         }
+        if let media = mediaKey(keyName) {
+            mediaPress(media)
+            return
+        }
         guard let code = keyCode(keyName) else { throw VoxdomError.failed("unknown key \(keyName)") }
         key(code, flags: flags)
+    }
+
+    /// The keyboard's special keys (NX_KEYTYPE_*): volume, mute, play, tracks, brightness.
+    /// "VolumeUp", "MediaVolumeUp", "volume_up" all work.
+    static func mediaKey(_ name: String) -> Int32? {
+        var n = name.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+        if n.hasPrefix("media") { n.removeFirst(5) }
+        if n.hasPrefix("audio") { n.removeFirst(5) }
+        let keys: [String: Int32] = [
+            "volumeup": 0, "soundup": 0, "volumedown": 1, "sounddown": 1,
+            "mute": 7, "volumemute": 7, "unmute": 7,
+            "brightnessup": 2, "brightnessdown": 3,
+            "play": 16, "pause": 16, "playpause": 16,
+            "next": 17, "nexttrack": 17, "fastforward": 19,
+            "previous": 18, "prev": 18, "previoustrack": 18, "prevtrack": 18, "rewind": 20,
+        ]
+        return keys[n]
+    }
+
+    static func mediaPress(_ type: Int32) {
+        for down in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
+            let data1 = Int((type << 16) | ((down ? 0xa : 0xb) << 8))
+            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: flags, timestamp: 0,
+                               windowNumber: 0, context: nil, subtype: 8, data1: data1, data2: -1)?
+                .cgEvent?.post(tap: .cghidEventTap)
+        }
     }
 
     static func keyCode(_ name: String) -> UInt16? {

@@ -114,6 +114,7 @@ class Agent:
         result = AgentResult("max_steps", "I couldn't finish that.")
         spoke_ack = False
         self._history_ref = history
+        self._reopened = False
 
         try:
             for step in range(self.max_steps):
@@ -125,6 +126,14 @@ class Agent:
                 prev_tree = tree if step > 0 else None
                 tree = first_tree if (step == 0 and first_tree is not None) else await env.snapshot()
                 page_wait_ms = 0
+                reopened = _windowless_app(tree)
+                if reopened and not self._reopened:
+                    # The app is in front with no window (its window was closed): bring one back,
+                    # like clicking its Dock icon. Nothing on a windowless screen can be clicked,
+                    # so the command could not continue (Messages after "close window").
+                    self._reopened = True
+                    await _safe(env.execute({"tool": "open_app", "text": reopened, "element_id": None}))
+                    tree = await env.snapshot()
                 if step > 0 and history and _page_loading(tree, history[-1]["action"]):
                     t_wait = time.perf_counter()
                     tree = await _wait_for_page(env, tree)
@@ -138,6 +147,10 @@ class Agent:
                     together = last_h.get("batched")
                     before = prev_tree.text() if prev_tree is not None else ""
                     change = screen_change(before, tree.text())
+                    events = env.take_events() if hasattr(env, "take_events") else []
+                    if events:
+                        # What the app itself reported (window closed, popover opened, focus moved).
+                        last_h["result"] += "; app reported: " + "; ".join(events)
                     if last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED and last_h["result"].startswith("ok"):
                         note = change or "no visible change on screen"
                         # Several actions ran in one step: the change belongs to all of them together.
@@ -146,8 +159,6 @@ class Agent:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 screen_text, changes = self._view.show(tree)
-                screen_text = media_hints(screen_text)
-                changes = media_hints(changes) if changes else changes
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
                                     changes)
                 prep_ms = (time.perf_counter() - t_snap) * 1000 - snap_ms
@@ -192,6 +203,7 @@ class Agent:
                             "gen_ms": round(stats.total_ms), "gen_tokens": stats.gen_tokens,
                             "speculative": bool(stats.marks.get("speculative")),
                             "stopped_early": bool(stats.marks.get("stopped_early")),
+                            "read": getattr(tree, "timings", None) or None,
                             "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
                             "changes_only": changes is not None, "page_wait_ms": page_wait_ms,
                             "raw": out, "status": status, "detail": detail, "then": batch,
@@ -381,7 +393,7 @@ class Agent:
                 screen_text, changes = self._view.show(early, commit=False)
                 msgs = prompt.build(self.llm.SENTINEL, screen_text, history, None, extra, memory, changes)
                 # queued ahead of the next step
-                self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.CHECKPOINT)
+                self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints)
             except Exception:  # noqa: BLE001
                 pass
         await settle
@@ -410,7 +422,7 @@ class Agent:
             _emit(emit, {"type": "inspect_text", "step": step + 1, "text": prefix, "start": not forced})
         fut = asyncio.wrap_future(self.worker.submit(
             self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix,
-            checkpoint_before=prompt.CHECKPOINT, **extra_kw))
+            checkpoint_before=prompt.checkpoints, **extra_kw))
         fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(q.put_nowait, None))
 
         parser = StreamParser()
@@ -769,7 +781,8 @@ _MANY = re.compile(r"\b(again|twice|thrice|times|repeat|resend|another|each|ever
 _STEPPER = re.compile(r"\b(next|previous|prev|back|forward|more|increase|decrease|increment|decrement|zoom|"
                       r"undo|redo|up|down|left|right|skip|refresh|reload|retry|try again|continue|ok|close|"
                       r"dismiss|expand|collapse|page \d+)\b|^\W{1,2}(\s|$)", re.I)
-# Fine to run many times: they move around or look without changing anything.
+
+
 def _spot(tree, el) -> tuple:
     """Where an element is: the page (header line) plus its rounded position."""
     head = (tree.text().split("\n", 1)[0])[:120]
@@ -777,22 +790,15 @@ def _spot(tree, el) -> tuple:
     return head, round((x + w / 2) / 12), round((y + h / 2) / 12)
 
 
-_MEDIA = re.compile(r'(\[\d+\] button "((?:pause|mute|unmute)\b[^"]*)")', re.I)
+_WINDOWLESS = re.compile(r'^App: (.+?) \| Window: ""\n(?:.*\n)*?\(no window\)', re.M)
 
 
-def media_hints(text: str) -> str:
-    """A media button's label says what clicking does, not the current state: "Pause" is shown
-    while playing. The model kept reading "Pause (k)" as "paused" and clicking it (6 times on
-    YouTube). State the meaning next to it."""
-    def hint(m):
-        name = m.group(2).lower()
-        what = ("playing now; clicking pauses it" if name.startswith("pause") else
-                "muted now; clicking turns sound on" if name.startswith("unmute") else
-                "sound is on now; clicking mutes it")
-        return f"{m.group(1)} ({what})"
-    return _MEDIA.sub(hint, text)
+def _windowless_app(tree) -> str | None:
+    m = _WINDOWLESS.match("\n".join(tree.text().split("\n")[:8]))
+    return m.group(1) if m else None
 
 
+# Fine to run many times: they move around or look without changing anything.
 _REPEATABLE = {"scroll", "read", "key", "look", "find", "hover", "copy", "switch_tab"}
 
 

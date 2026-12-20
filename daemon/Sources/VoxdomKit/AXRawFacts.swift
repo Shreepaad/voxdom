@@ -1,0 +1,130 @@
+import AppKit
+import ApplicationServices
+
+/// Raw accessibility facts added to the screen text, the same way for every app: what an
+/// element can do (its AX actions), its subrole, tooltip and developer identifier, and the
+/// app's menu shortcuts. Nothing here interprets labels or knows about specific apps.
+extension AXScraper {
+    /// Action lookups per snapshot (one call to the app each).
+    static let maxActionChecks = 300   // new (uncached) lookups per read
+
+    /// Roles for which "press" is what the role already says.
+    static let pressImplied: Set<String> = ["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXCheckBox",
+                                            "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle",
+                                            "AXDockItem"]
+    /// Subroles already spelled out by the short role name, or the default for their role.
+    static let quietSubroles: Set<String> = ["AXTableRow", "AXOutlineRow", "AXUnknown", "AXTabButton", "AXSwitch",
+                                             "AXSearchField", "AXSecureTextField", ""]
+
+    /// "AXConfirm" -> "confirm"; a custom action ("Name:Reply\nTarget:...") -> "Reply".
+    static func actionLabel(_ raw: String) -> String? {
+        if raw == "AXScrollToVisible" { return nil }   // every element can be scrolled to
+        if raw.hasPrefix("Name:") {
+            let name = raw.dropFirst(5).split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+            return name.isEmpty ? nil : "\"\(name.clipped(30))\""
+        }
+        return raw.hasPrefix("AX") ? String(raw.dropFirst(2)).lowercased() : raw.lowercased()
+    }
+
+    /// Actions that make an element do something (a context menu alone doesn't: browsers give it to everything).
+    static func isActionable(_ raw: [String]) -> Bool {
+        raw.contains { a in
+            ["AXPress", "AXConfirm", "AXIncrement", "AXDecrement", "AXPick"].contains(a) || a.hasPrefix("Name:")
+        }
+    }
+
+    static func shortRole(_ role: String) -> String {
+        if let s = interactive[role] { return s }
+        return role.hasPrefix("AX") ? String(role.dropFirst(2)).lowercased() : role.lowercased()
+    }
+
+    static func cleanIdentifier(_ id: String) -> String? {
+        let t = id.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty || t.hasPrefix("_NS:") || t.contains("0x") || t.count > 60 { return nil }
+        if t.allSatisfy({ $0.isNumber || $0 == "-" || $0 == ":" }) { return nil }   // generated numbers
+        return t
+    }
+
+    static func addRawFacts(_ info: inout AXElementInfo, _ n: Node, actions raw: [String], label: String) {
+        var acts = raw.compactMap(actionLabel)
+        if pressImplied.contains(n.role) { acts.removeAll { $0 == "press" } }
+        var seen = Set<String>()
+        acts = acts.filter { seen.insert($0).inserted }
+        info.actions = acts.isEmpty ? nil : acts
+        info.subrole = quietSubroles.contains(n.subrole) ? nil : n.subrole
+        let help = n.help.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !help.isEmpty, help != label, help != n.name { info.help = help.clipped(80) }
+        info.identifier = cleanIdentifier(n.identifier)
+    }
+
+    /// Actions shared by nearly every element (a browser gives "showmenu" to all of them) are
+    /// listed once instead of on every line.
+    static func commonActions(_ elements: [AXElementInfo]) -> [String] {
+        guard elements.count >= 10 else { return [] }
+        var counts: [String: Int] = [:]
+        for e in elements { for a in e.actions ?? [] { counts[a, default: 0] += 1 } }
+        return counts.filter { Double($0.value) >= 0.8 * Double(elements.count) }.keys.sorted()
+    }
+
+    // MARK: - Menu shortcuts
+
+    /// Keyboard shortcuts of the app's enabled menu items, in the key tool's syntax
+    /// ("New Message Meta+N"). Read from the menu bar; cached per app for a minute.
+    func menuShortcuts(_ appEl: AXUIElement, pid: pid_t) -> [String] {
+        if let c = shortcutCache[pid], Date().timeIntervalSince(c.0) < 60 { return c.1 }
+        var out: [String] = []
+        let deadline = Date().addingTimeInterval(0.35)
+        if let bar = AX.element(appEl, kAXMenuBarAttribute) {
+            for top in AX.elements(bar, kAXChildrenAttribute).dropFirst() {   // skip the Apple menu
+                for menu in AX.elements(top, kAXChildrenAttribute) {
+                    collectShortcuts(menu, depth: 0, into: &out, deadline: deadline)
+                }
+                if out.count >= 80 || Date() > deadline { break }
+            }
+        }
+        shortcutCache[pid] = (Date(), out)
+        return out
+    }
+
+    private func collectShortcuts(_ menu: AXUIElement, depth: Int, into out: inout [String], deadline: Date) {
+        for item in AX.elements(menu, kAXChildrenAttribute) {
+            if out.count >= 80 || Date() > deadline { return }
+            let m = AX.multi(item, [kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
+                                    kAXMenuItemCmdModifiersAttribute, kAXMenuItemCmdGlyphAttribute, kAXChildrenAttribute])
+            let title = (m[kAXTitleAttribute] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let enabled = (m[kAXEnabledAttribute] as? NSNumber)?.boolValue ?? true
+            if depth < 1, let subs = m[kAXChildrenAttribute] as? [AXUIElement], !subs.isEmpty {
+                for sub in subs { collectShortcuts(sub, depth: depth + 1, into: &out, deadline: deadline) }
+                continue
+            }
+            guard enabled, !title.isEmpty,
+                  let key = Self.shortcut(char: m[kAXMenuItemCmdCharAttribute] as? String,
+                                          glyph: (m[kAXMenuItemCmdGlyphAttribute] as? NSNumber)?.intValue,
+                                          modifiers: (m[kAXMenuItemCmdModifiersAttribute] as? NSNumber)?.intValue ?? 0)
+            else { continue }
+            out.append("\(title.clipped(40)) \(key)")
+        }
+    }
+
+    /// Menu shortcut -> "Meta+Shift+N". Modifier bits: 1 Shift, 2 Option, 4 Control, 8 no Command.
+    static func shortcut(char: String?, glyph: Int?, modifiers: Int) -> String? {
+        let glyphs = [2: "Tab", 9: "Space", 10: "Delete", 11: "Enter", 23: "Backspace", 27: "Escape",
+                      100: "Left", 101: "Right", 104: "Up", 106: "Down"]
+        var key: String
+        if let c = char?.trimmingCharacters(in: .whitespaces), !c.isEmpty, c.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value < 0xF700 }) {
+            key = c.uppercased()
+        } else if let g = glyph, let name = glyphs[g] {
+            key = name
+        } else {
+            return nil
+        }
+        var parts: [String] = []
+        if modifiers & 4 != 0 { parts.append("Ctrl") }
+        if modifiers & 2 != 0 { parts.append("Alt") }
+        if modifiers & 1 != 0 { parts.append("Shift") }
+        if modifiers & 8 == 0 { parts.insert("Meta", at: 0) }
+        if parts.isEmpty { return nil }   // a bare key isn't a menu shortcut
+        parts.append(key)
+        return parts.joined(separator: "+")
+    }
+}

@@ -63,3 +63,14 @@ def test_conversation_commands():
     s._remember("summarize it", "answer", "read", "It proves positivity is undecidable.")
     assert run("what did you say") and said[-1] == "It proves positivity is undecidable."
     assert run("Start over.") and s._memory_text() is None
+
+
+def test_reading_is_saved_after_the_screens_unchanging_top():
+    from voxdom.brain import prompt
+    screen = "App: Messages | Window: \"Omar\"\nMenus: File, Edit\nShortcuts: New Message Meta+N\nFocused: [6]\n[6] textfield \"Message\""
+    text = prompt.user_message("hi", screen, [])
+    pts = prompt.checkpoints(text)
+    assert len(pts) == 2
+    assert text[:pts[0]].endswith("Shortcuts: New Message Meta+N\n")   # Focused: changes, so it's after
+    assert text[pts[1]:].startswith(prompt.CHECKPOINT)
+    assert prompt.checkpoints("no screen here") == []

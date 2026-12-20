@@ -36,7 +36,7 @@
   url: https://en.wikipedia.org/wiki/Eiffel_Tower
   request: how tall is the eiffel tower?
   check: "true"
-  expect_speech: "3[0-9]{2}(\\.[0-9])? ?(m\\b|metres|meters)|1,?0[0-9]{2} ?(ft|feet)"
+  expect_speech: "3[0-9]{2}(\\.[0-9])?\\s?(m\\b|metres|meters)|1,?0[0-9]{2}\\s?(ft|feet)"
 - id: wiki-follow-link
   category: wikipedia
   url: https://en.wikipedia.org/wiki/Lichen

@@ -88,10 +88,13 @@ class Engine:
         await self.agent.warm()
         log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
         if self.speech_enabled:
-            from ..speech.stt import STT
             from ..speech.tts import TTS
-            self.stt = STT()
-            await self._mlx(self.stt.warm)
+            if os.environ.get("VOXDOM_STT_ENGINE") == "mlx":
+                # Old path: Parakeet on the GPU here. By default the daemon transcribes on the
+                # Neural Engine and sends the text, so the GPU is left to the model.
+                from ..speech.stt import STT
+                self.stt = STT()
+                await self._mlx(self.stt.warm)
             self.tts = await self._mlx(TTS)
             await self._mlx(self.tts.warm)
             log.info("speech ready")
@@ -156,7 +159,7 @@ class Engine:
         elif t == "ptt_down":
             await self._ptt_down(msg.get("context") or {})
         elif t == "ptt_up":
-            asyncio.ensure_future(self._ptt_up(msg.get("mic_start_ms")))
+            asyncio.ensure_future(self._ptt_up(msg.get("mic_start_ms"), msg))
         elif t == "text_command":
             await self._text_command(msg.get("text") or "", msg.get("context") or {})
         elif t == "cancel":
@@ -273,12 +276,20 @@ class Engine:
             # While the user is still talking, read the screen into the model's cache.
             from ..brain import prompt
             msgs = prompt.build(self.llm.SENTINEL, tree.text(), [], selection or None, memory=self._memory_text())
-            self.spec_task = asyncio.ensure_future(self._mlx(self.llm.prefill_screen, msgs, checkpoint_before=prompt.CHECKPOINT))
+            self.spec_task = asyncio.ensure_future(self._mlx(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints))
         return env, tree, selection
 
-    async def _ptt_up(self, mic_start_ms: float | None = None) -> None:
+    async def _ptt_up(self, mic_start_ms: float | None = None, msg: dict | None = None) -> None:
         audio = bytes(self.audio)
         self.audio = bytearray()
+        if msg and "text" in msg:
+            # Transcribed by the daemon on the Neural Engine.
+            if self.live_task:
+                self.live_task.cancel()
+                self.live_task = None
+            await self._heard(msg.get("text") or "", float(msg.get("stt_ms") or 0), bool(msg.get("reused_live")),
+                              mic_start_ms, float(msg.get("audio_s") or 0))
+            return
         if self.stt is None:
             await self.broadcast({"type": "error", "message": "speech is disabled"})
             return
@@ -296,8 +307,13 @@ class Engine:
         if self.partial and _only_silence_after(pcm, self.partial[0] // 2):
             text, reused = self.partial[1], True
         else:
-            text = await self._mlx(self.stt.transcribe, pcm)
+            # Ahead of the screen read-ahead started at key-down (it can take seconds).
+            text = await asyncio.wrap_future(self.worker.submit_urgent(self.stt.transcribe, pcm))
         stt_ms = (time.perf_counter() - t0) * 1000
+        await self._heard(text, stt_ms, reused, mic_start_ms, round(len(pcm) / 16000, 2))
+
+    async def _heard(self, text: str, stt_ms: float, reused: bool, mic_start_ms, audio_s: float) -> None:
+        """A finished transcript: answer a pending confirmation, or run it as a command."""
         await self.broadcast({"type": "transcript", "text": text, "ms": round(stt_ms), "reused_live": reused})
         if self.confirm_fut is not None:
             ok = bool(YES.search(text)) and not NO.search(text)
@@ -306,8 +322,7 @@ class Engine:
         if not text:
             await self.broadcast({"type": "state", "state": "idle"})
             return
-        self.speech_meta = {"mic_start_ms": mic_start_ms, "stt_ms": round(stt_ms),
-                            "audio_s": round(len(pcm) / 16000, 2)}
+        self.speech_meta = {"mic_start_ms": mic_start_ms, "stt_ms": round(stt_ms), "audio_s": audio_s}
         self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False))
 
     # ------------------------------------------------------------------ running the agent

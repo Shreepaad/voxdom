@@ -12,6 +12,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let hotkey = Hotkey()
     let mic = AudioIn()
     var micStartMs: Double = 0
+    let recording = Recording()
+    var liveTask: Task<Void, Never>?
+    /// Live transcription while the key is held: needs 0.6 s of audio, refreshed every 0.3 s.
+    static let liveInterval: UInt64 = 300_000_000
     let speaker = AudioOut()
     let scraper = AXScraper()
     lazy var actions = AXActions(scraper: scraper)
@@ -73,7 +77,16 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.speaker.stop()
             self.link.send(["type": "cancel"])
         }
-        mic.onChunk = { [weak self] d in self?.link.sendAudio(d) }
+        mic.onChunk = { [weak self] d in self?.recording.append(pcm16: d) }
+        Task.detached { [weak self] in
+            do {
+                let s = try await Transcriber.shared.load()
+                NSLog("voxdom: speech model ready in %.1fs (Neural Engine)", s)
+            } catch {
+                NSLog("voxdom: speech model failed to load: %@", "\(error)")
+                DispatchQueue.main.async { self?.hud.set(.error, line: "Speech model failed to load") }
+            }
+        }
         mic.onLevel = { [weak self] l in self?.hud.setLevel(l) }
         mic.onLive = { [weak self] ms in
             self?.micStartMs = ms
@@ -134,12 +147,35 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func pttDown() {
         guard link.connected else { hud.set(.error, line: "Engine not running"); return }
+        guard Transcriber.shared.isReady else { hud.set(.error, line: "Speech model still loading…"); return }
         hud.begin()
+        recording.reset()
         // Mic first: every millisecond before it runs is speech that gets cut off.
         do { try mic.start() } catch { hud.set(.error, line: "Mic error: \(error.localizedDescription)"); return }
         speaker.stop()
         link.send(["type": "ptt_down", "context": context(contextApp(skipTerminals: false))])
         hud.set(.listening)
+        startLiveTranscription()
+    }
+
+    /// Re-transcribe everything said so far while the key is held, and show it on the HUD.
+    /// On the Neural Engine, so it never waits for (or slows) the model on the GPU.
+    func startLiveTranscription() {
+        liveTask?.cancel()
+        let rec = recording
+        liveTask = Task.detached { [weak self] in
+            var last = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Daemon.liveInterval)
+                let s = rec.snapshot()
+                if s.count < 9600 || s.count - last < 4000 { continue }   // 0.6 s, then 0.25 s more
+                last = s.count
+                let text = await Transcriber.shared.transcribe(s)
+                if Task.isCancelled { return }
+                rec.setPartial(count: s.count, text: text)
+                if !text.isEmpty { DispatchQueue.main.async { self?.hud.setHeard(text, live: true) } }
+            }
+        }
     }
 
     func pttUp(_ held: TimeInterval) {
@@ -151,7 +187,26 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hud.set(.idle, line: "")
             return
         }
-        link.send(["type": "ptt_up", "mic_start_ms": micStartMs.rounded()])
+        let live = liveTask
+        liveTask = nil
+        live?.cancel()
+        let rec = recording, micMs = micStartMs.rounded()
+        hud.set(.transcribing)
+        Task.detached { [weak self] in
+            let t0 = Date()
+            await live?.value   // a live pass in flight may already cover everything
+            let samples = rec.snapshot()
+            var text = "", reused = false
+            if let p = rec.latestPartial(), SpeechGate.onlySilenceAfter(samples, start: p.count) {
+                text = p.text
+                reused = true
+            } else {
+                text = await Transcriber.shared.transcribe(samples)
+            }
+            let ms = (Date().timeIntervalSince(t0) * 1000).rounded()
+            self?.link.send(["type": "ptt_up", "mic_start_ms": micMs, "text": text, "stt_ms": ms,
+                             "reused_live": reused, "audio_s": (Double(samples.count) / 160).rounded() / 100])
+        }
     }
 
     // MARK: - Engine messages
@@ -287,6 +342,8 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 reply.merge(try scraper.snapshot(pid: target).json()) { $1 }
             } catch { reply["error"] = "\(error)" }
         case "ax_action":
+            // Record what the app reports while the action runs and settles (see ax_settle).
+            if let p = pid ?? scraper.last?.pid { AXEvents.shared.begin(pid: p, refs: scraper.last?.refs ?? [:]) }
             let r = actions.execute(m["action"] as? [String: Any] ?? [:], pid: pid)
             reply.merge(r.json) { $1 }
         case "ax_settle":
@@ -294,6 +351,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Settle.wait(pid: p, quiet: Double(m["quiet_ms"] as? Int ?? 200) / 1000,
                             timeout: Double(m["timeout_ms"] as? Int ?? 1500) / 1000)
             }
+            reply["events"] = AXEvents.shared.end()
             reply["ok"] = true
         case "ax_selection":
             reply["text"] = AXActions.selection()

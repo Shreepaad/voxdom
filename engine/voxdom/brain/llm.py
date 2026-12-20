@@ -5,6 +5,7 @@ every model (LLM, STT, TTS) submits work to it.
 """
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import copy
 import os
@@ -23,6 +24,8 @@ class MLXWorker:
 
     def __init__(self):
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
+        self._urgent: collections.deque = collections.deque()
+        self._urgent_lock = threading.Lock()
 
     @classmethod
     def get(cls) -> "MLXWorker":
@@ -32,6 +35,30 @@ class MLXWorker:
 
     def submit(self, fn, *args, **kw) -> concurrent.futures.Future:
         return self.pool.submit(fn, *args, **kw)
+
+    def submit_urgent(self, fn, *args, **kw) -> concurrent.futures.Future:
+        """Run ahead of long work already on the thread: long jobs call yield_now() between
+        chunks, which runs these first. The final transcription waited up to 6 s behind the
+        screen read-ahead that starts when the key is pressed."""
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        with self._urgent_lock:
+            self._urgent.append((fn, args, kw, fut))
+        self.pool.submit(self.yield_now)   # if the thread is idle, run it right away
+        return fut
+
+    def yield_now(self) -> None:
+        """Run waiting urgent jobs. Call only on the MLX thread, between chunks of long work."""
+        while True:
+            with self._urgent_lock:
+                if not self._urgent:
+                    return
+                fn, args, kw, fut = self._urgent.popleft()
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                fut.set_result(fn(*args, **kw))
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
 
 
 def clone_cache(cache: list) -> list:
@@ -161,7 +188,7 @@ class LLM:
 
     # ---------------------------------------------------------------- saved states
 
-    MAX_CKPTS = 3
+    MAX_CKPTS = 5   # two per step now: after the screen's top and after the whole screen
 
     def _start(self, toks: list[int]):
         """The longest saved state whose tokens are the start of `toks`."""
@@ -179,15 +206,21 @@ class LLM:
         for i in range(start, end, step):
             self.model(mx.array(toks[i:min(i + step, end)])[None], cache=cache)
             mx.eval([c.state for c in cache])
+            MLXWorker.get().yield_now()   # let a waiting transcription go first (~0.6 s per chunk)
 
-    def _to_checkpoint(self, cache, toks: list[int], pos: int, text: str, marker: str | None) -> int:
-        """Read up to just before `marker` (the line after the screen) and save the state there.
-        Returns the new position (unchanged if there is no usable marker)."""
+    def _to_checkpoint(self, cache, toks: list[int], pos: int, text: str, marker) -> int:
+        """Read up to each checkpoint and save the state there. `marker` is the text just after
+        the point (the line after the screen), or a function giving the points' offsets in
+        `text` (also the end of the screen's unchanging top: app, menus, shortcuts).
+        Returns the new position (unchanged if there is no usable point)."""
         if not marker:
             return pos
-        i = text.rfind(marker)
-        if i <= 0:
-            return pos
+        points = marker(text) if callable(marker) else [text.rfind(marker)]
+        for i in sorted(p for p in points if p and p > 0):
+            pos = self._save_at(cache, toks, pos, text, i)
+        return pos
+
+    def _save_at(self, cache, toks: list[int], pos: int, text: str, i: int) -> int:
         head = self.encode(text[:i])
         n = len(head)
         if not (pos < n < len(toks)) or toks[:n] != head:

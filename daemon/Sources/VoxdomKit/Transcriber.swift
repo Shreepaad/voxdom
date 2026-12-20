@@ -1,0 +1,131 @@
+import FluidAudio
+import Foundation
+import os
+
+/// Speech to text with Parakeet TDT v3 on the Neural Engine (FluidAudio / Core ML).
+///
+/// It used to run in the engine on the GPU (MLX), where it shared one queue with the language
+/// model: the final transcript waited behind the screen read-ahead (3.6 s and 5.9 s in real
+/// use) and ran 4x slower whenever the GPU was busy. On the Neural Engine it takes ~40 ms
+/// whatever the GPU is doing (bench/stt/RESULTS.md).
+public actor Transcriber {
+    public static let shared = Transcriber()
+
+    private var asr: AsrManager?
+    private var layers = 0
+    private let readyFlag = OSAllocatedUnfairLock(initialState: false)
+
+    /// Safe to check from any thread.
+    public nonisolated var isReady: Bool { readyFlag.withLock { $0 } }
+
+    /// Loads the model (downloads it once, ~470 MB, to ~/Library/Application Support/FluidAudio;
+    /// later loads are offline) and warms it. Returns the seconds it took.
+    public func load() async throws -> TimeInterval {
+        let t0 = Date()
+        let models = try await AsrModels.downloadAndLoad(version: .v3)
+        let m = AsrManager(config: .default)
+        try await m.loadModels(models)
+        asr = m
+        layers = await m.decoderLayerCount
+        _ = await run(SpeechGate.tone(seconds: 1))   // first call compiles for the chip
+        readyFlag.withLock { $0 = true }
+        return Date().timeIntervalSince(t0)
+    }
+
+    /// 16 kHz mono samples in [-1, 1]. Returns "" unless someone actually spoke.
+    public func transcribe(_ samples: [Float]) async -> String {
+        guard samples.count >= 1600, SpeechGate.hasSpeech(samples) else { return "" }
+        let text = await run(samples)
+        return SpeechGate.isFiller(text) ? "" : text
+    }
+
+    private func run(_ samples: [Float]) async -> String {
+        guard let asr else { return "" }
+        var audio = samples
+        let need = ASRConstants.minimumRequiredSamples(forSampleRate: 16000)
+        if audio.count < need { audio += [Float](repeating: 0, count: need - audio.count) }
+        var state = TdtDecoderState.make(decoderLayers: layers)
+        // .english keeps the multilingual model to Latin letters (it once wrote English as Cyrillic).
+        guard let r = try? await asr.transcribe(audio, decoderState: &state, language: .english) else { return "" }
+        return r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// What was recorded while the key is held, and the latest live transcript of it.
+public final class Recording: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var partial: (count: Int, text: String)?
+
+    public init() {}
+
+    public func reset() { lock.withLock { samples.removeAll(keepingCapacity: true); partial = nil } }
+
+    /// PCM16 little-endian mono 16 kHz, as AudioIn delivers it.
+    public func append(pcm16 data: Data) {
+        let n = data.count / 2
+        var f = [Float](repeating: 0, count: n)
+        data.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: Int16.self)
+            for i in 0..<n { f[i] = Float(Int16(littleEndian: p[i])) / 32768 }
+        }
+        lock.withLock { samples += f }
+    }
+
+    public func snapshot() -> [Float] { lock.withLock { samples } }
+    public func setPartial(count: Int, text: String) { lock.withLock { partial = (count, text) } }
+    public func latestPartial() -> (count: Int, text: String)? { lock.withLock { partial } }
+}
+
+/// Cheap checks around the model, the same ones the engine used (voxdom/speech/stt.py).
+public enum SpeechGate {
+    static let speechRMS: Float = 0.012      // ~ -38 dBFS: quieter than this is room noise
+    static let minSpeechSeconds: Float = 0.15
+
+    /// Enough 30 ms frames clearly above the noise floor.
+    public static func hasSpeech(_ a: [Float]) -> Bool {
+        let win = 480
+        let n = a.count / win
+        guard n > 0 else { return false }
+        var rms = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            var s: Float = 0
+            for j in (i * win)..<((i + 1) * win) { s += a[j] * a[j] }
+            rms[i] = (s / Float(win)).squareRoot()
+        }
+        let floor = rms.sorted()[Int(Float(n - 1) * 0.2)]
+        let voiced = rms.filter { $0 > max(speechRMS, floor * 3) }.count
+        return Float(voiced * win) / 16000 >= minSpeechSeconds
+    }
+
+    /// True if nothing but silence came after sample `start`, so a live transcript is final.
+    public static func onlySilenceAfter(_ a: [Float], start: Int) -> Bool {
+        guard start < a.count else { return true }
+        let tail = a[start...]
+        if tail.count < 1600 { return true }   // < 0.1 s of new audio
+        func rms<C: Collection>(_ x: C) -> Float where C.Element == Float {
+            x.isEmpty ? 0 : (x.reduce(0) { $0 + $1 * $1 } / Float(x.count)).squareRoot()
+        }
+        let win = 800   // loudest 50 ms window in the tail, against the speech level
+        var peak: Float = 0
+        var i = tail.startIndex
+        while i + win <= tail.endIndex {
+            peak = max(peak, rms(a[i..<(i + win)]))
+            i += win
+        }
+        return peak < max(0.012, 0.2 * rms(a[..<start]))
+    }
+
+    // Never include yes/no words: "okay" or "yeah" can be the answer to a confirmation.
+    static let filler: Set<String> = ["", "you", "thank you", "thanks for watching", "bye", "um", "uh", "hmm",
+                                      "mm", "and", "so", "the", "a", "oh"]
+
+    /// A cough or breath transcribed as a filler word is not a command.
+    public static func isFiller(_ text: String) -> Bool {
+        filler.contains(text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .!?,")))
+    }
+
+    static func tone(seconds: Double) -> [Float] {
+        (0..<Int(16000 * seconds)).map { 0.05 * sin(2 * .pi * 220 * Float($0) / 16000) }
+    }
+}

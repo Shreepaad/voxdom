@@ -45,9 +45,10 @@ PY
 install_app() {
   echo "==> app → $APP_DEST"
   cd "$ROOT/daemon"
-  swift build -c release --product voxdomd
+  # --disable-keychain: packages are public; never ask for your GitHub login
+  swift build -c release --disable-keychain --product voxdomd
   local bin stage identity
-  bin="$(swift build -c release --show-bin-path)"
+  bin="$(swift build -c release --disable-keychain --show-bin-path)"
   stage="$ROOT/daemon/.build/Voxdom.app"
   rm -rf "$stage"
   mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"

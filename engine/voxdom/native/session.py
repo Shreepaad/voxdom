@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..browser.tree import Element
@@ -18,6 +18,7 @@ class NativeTree:
     elements: dict[int, Element]
     url: str = ""
     title: str = ""
+    timings: dict = field(default_factory=dict)   # where the daemon's read time went (ms)
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -73,6 +74,12 @@ class NativeSession:
         self.link = link
         self.pid = pid
         self.tree: NativeTree | None = None
+        self._events: list[str] = []
+
+    def take_events(self) -> list[str]:
+        """What the app reported since the last call (accessibility notifications)."""
+        out, self._events = self._events[:12], []
+        return out
 
     # Actions after which a different app is probably in front.
     SWITCHES_APP = {"open_app", "navigate", "new_tab", "quit_app"}
@@ -84,6 +91,7 @@ class NativeSession:
         els = {int(k): _element(v) for k, v in r.get("elements", {}).items()}
         self.tree = NativeTree(r.get("app", ""), r.get("window", ""), r.get("lines", []), els,
                                title=r.get("window", ""))
+        self.tree.timings = {k: round(v, 1) for k, v in (r.get("timings") or {}).items()}
         if r.get("pid"):
             self.pid = r["pid"]
         return self.tree
@@ -137,7 +145,9 @@ class NativeSession:
     async def settle(self, kind: str = "full") -> None:
         quiet, cap = self.SETTLE.get(kind, self.SETTLE["full"])
         try:
-            await self.link.request("ax_settle", quiet_ms=quiet, timeout_ms=cap, pid=self.pid, timeout=cap / 1000 + 1.5)
+            r = await self.link.request("ax_settle", quiet_ms=quiet, timeout_ms=cap, pid=self.pid,
+                                        timeout=cap / 1000 + 1.5)
+            self._events += [e for e in r.get("events") or [] if e not in self._events]
         except (asyncio.TimeoutError, ConnectionError):
             await asyncio.sleep(0.3)
 

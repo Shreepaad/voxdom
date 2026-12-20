@@ -15,3 +15,7 @@ logs/
 engine/tests/fixtures/private/
 bench/out/
 build/
+
+# speech test builds
+bench/stt/neural-engine/.build/
+bench/stt/apple_speech

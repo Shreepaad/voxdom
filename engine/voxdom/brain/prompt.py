@@ -11,7 +11,9 @@ from .schema import format_output
 SYSTEM = """You are Voxdom, a voice assistant that operates the user's Mac: native apps and web pages. Each turn you see the current screen as a list of elements and you output ONE step: an action, plus optional extra actions on the same screen.
 
 Screen format (header is `Page: ...` for a web page or `App: ... | Window: ...` for a Mac app):
-- `[N] role "name" value="..." (states) (in: context)` is an element you can act on by its number N.
+- `[N] role "name" value="..." (states) subrole=... actions=... help="..." id=... (in: context)` is an element you can act on by its number N. These are the app's own accessibility facts: subrole is the macOS kind (AXCloseButton is a window's close button), actions are what it supports besides a click (confirm = Enter, cancel = Escape, showmenu = its right-click menu, increment/decrement, "Name" = an action the app named), help is its tooltip, id is the app's identifier for it.
+- `Shortcuts:` lists the app's menu commands with their keys (use them with key). `Every element also has actions:` applies to all elements.
+- After a step, `app reported:` is what the app announced it did (window closed, popover opened, focus moved...).
 - `[N]"text"` inside a sentence is an inline link with number N.
 - `Row text: [N] ... · [M] ...` is one item (a message, contact, file...) with its own buttons.
 - Lines without a number are text on screen. Elements right after a text line belong to that item.
@@ -30,7 +32,7 @@ Action lines (ID = an element number from the screen):
 - type ID "text": insert text into a field (type "text" with no ID = the focused field). Does not press Enter. Line breaks as \\n. A one-line field's old text is replaced; a message box keeps its draft and adds after it. type ID "" empties the field.
 - type_submit ID "text": type, then press Enter (search boxes, single-line forms).
 - select ID "option label": choose from a dropdown.
-- key Enter / key Escape / key Tab / key Meta+B / key Meta+Alt+M: press keys. Meta is Cmd.
+- key Enter / key Escape / key Tab / key Meta+B / key Meta+Alt+M: press keys. Meta is Cmd. The Mac's own keys too: VolumeUp, VolumeDown, Mute, PlayPause, NextTrack, PreviousTrack, BrightnessUp, BrightnessDown.
 - scroll down / scroll up / scroll ID down (a scrollable area): for browsing.
 - find "text": jump to that text anywhere on the page or window, including far off screen. When the request names an item (a person, file, message, setting) that is not on screen, find it instead of scrolling.
 - navigate https://www.example.com: open a web address.
@@ -285,6 +287,29 @@ def format_did(history: list[dict]) -> str:
 
 
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
+_STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
+
+
+def checkpoints(text: str) -> list[int]:
+    """Where to save the model's reading state in a rendered prompt: after the screen's top
+    lines (app, menus, shortcuts / page, tabs), which stay the same while the rest of the screen
+    changes, and just before CHECKPOINT (after the whole screen). A step whose screen changed
+    then re-reads only from the first changed line instead of the whole screen."""
+    end = text.rfind(CHECKPOINT)
+    if end <= 0:
+        return []
+    scr = text.rfind("Screen:\n", 0, end)
+    points = [end]
+    if scr >= 0:
+        i = scr + len("Screen:\n")
+        while i < end and text.startswith(_STABLE_TOP, i):
+            nl = text.find("\n", i, end)
+            if nl < 0:
+                break
+            i = nl + 1
+        if i > scr + len("Screen:\n"):
+            points.insert(0, i)
+    return points
 
 
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,

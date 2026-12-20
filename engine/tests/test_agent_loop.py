@@ -442,13 +442,6 @@ def test_scrolling_back_and_forth_is_stopped():
     assert env.done[-1]["tool"] == "click"
 
 
-def test_media_buttons_say_what_they_mean():
-    from voxdom.brain.agent import media_hints
-    t = media_hints('[14] button "Pause (k)"\n[11] button "Mute (m)"\n[12] button "Unmute (m)"\n[3] button "Play"')
-    assert "playing now" in t and "sound is on now" in t and "muted now" in t
-    assert t.endswith('[3] button "Play"')   # "Play" is too common (games, music apps) to guess
-
-
 def test_a_toggle_is_not_clicked_again_when_its_label_flips():
     # Real-site run (YouTube): the video was playing; "Pause (k)" was read as "paused" and the
     # button clicked 6 times. Its name flips Pause <-> Play, so the name-based check missed it.
@@ -471,3 +464,33 @@ def test_a_second_line_of_thinking_is_cut_and_the_action_follows():
     assert env.done[0]["element_id"] == 5
     assert llm.prefixes[1].startswith("why: the fungus link opens the article\n")
     assert res.steps[0]["reasoning_cut"]
+
+
+def test_an_app_without_a_window_gets_one_back():
+    # Real run: "close button" closed the Messages window; with "(no window)" nothing could be
+    # clicked and the command failed. The window is brought back before the model is asked.
+    lost = NativeTree("Messages", "", ['App: Messages | Window: ""', "Menus: Messages, File", "(no window)"], {})
+    back = NativeTree("Messages", "Omar", ['App: Messages | Window: "Omar"', '[6] textfield "Message" value="" (focused)'],
+                      {6: el(6, "textfield", "Message")})
+    def act(env, a):
+        if a["tool"] == "open_app":
+            env.tree = back
+    env = FakeEnv(lost, act)
+    async def yes(reason):
+        return True
+    res, llm = run(['type_submit 6 "hello"\n', "why: sent\ndone\n"], env, request="message omar hello", confirm=yes)
+    assert env.done[0] == {"tool": "open_app", "text": "Messages", "element_id": None}
+    assert env.done[1]["tool"] == "type_submit" and "(no window)" not in llm.prompts[0]
+
+
+def test_what_the_app_reported_reaches_the_model():
+    # Real run: "close button" closed the Messages window and the model only saw "(no window)".
+    # The app's own notifications are passed on as they are.
+    a = NativeTree("Messages", "Omar", ['App: Messages | Window: "Omar"', '[22] button "close button" subrole=AXCloseButton'],
+                   {22: el(22, "button", "close button")})
+    class Env(FakeEnv):
+        def take_events(self):
+            return ['window "Omar Reyes" closed'] if self.done else []
+    env = Env(a)
+    res, llm = run(["click 22\n", "why: x\ndone\n"], env)
+    assert 'app reported: window "Omar Reyes" closed' in llm.prompts[1]
