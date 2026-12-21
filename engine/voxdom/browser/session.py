@@ -47,7 +47,7 @@ class BrowserSession:
         targets = await self.browser.page_targets()
         if len(targets) > 1:
             tabs = " · ".join(f'{i + 1}. {t["title"][:30]}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
-                              for i, t in enumerate(targets[:8]))
+                              for i, t in enumerate(targets))
             self.tree.lines.insert(1, f"Tabs: {tabs}")
         return self.tree
 

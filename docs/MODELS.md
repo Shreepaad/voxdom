@@ -8,7 +8,8 @@ Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 
 |---|---|---|---|
 | Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, MLX) | Hugging Face cache, see below | ~20 GB |
 | Qwen3.5-4B 4-bit (`mlx-community/Qwen3.5-4B-4bit`) | vision (screenshots), loaded on first use | Hugging Face cache | ~2.5 GB |
-| Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | spoken replies (GPU, MLX) | Hugging Face cache | ~0.3 GB |
+| Kokoro-82M, Core ML (FluidAudio, legacy chain) | spoken replies, **Neural Engine**, in the app | `~/.cache/fluidaudio/Models/kokoro-82m-coreml/ANE` (+ `…/Models/kokoro`, 15 MB) | 128 MB |
+| Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | old voice path (GPU). Only with `VOXDOM_TTS_ENGINE=mlx` and `bench/tts` | Hugging Face cache | ~0.3 GB |
 | Parakeet TDT 0.6B v3, Core ML (FluidAudio) | speech to text, **Neural Engine**, in the app | `~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3` | 469 MB |
 | Parakeet TDT 0.6B v3, MLX (`mlx-community/parakeet-tdt-0.6b-v3`) | old speech path (GPU). Only with `VOXDOM_STT_ENGINE=mlx` and the speech tests (`bench/stt`) | Hugging Face cache | 2.3 GB |
 
@@ -18,8 +19,8 @@ links; the weights themselves are in the shared store `~/.cache/huggingface/hub/
 `models--…` folder plus its blobs.
 
 Deleted after testing (no longer on disk): Agents-A1, Qwen4 (and its SSD lookup table),
-Parakeet v2 (MLX), earlier Ollama models. Results: `bench/model-comparison-2026-12-18.md`,
-`bench/stt/RESULTS.md`.
+Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Results: `bench/model-comparison-2026-12-18.md`,
+`bench/stt/RESULTS.md`, `bench/tts/RESULTS.md`.
 
 ## Other files
 
@@ -32,7 +33,7 @@ Parakeet v2 (MLX), earlier Ollama models. Results: `bench/model-comparison-2026-
 | Everyday debug browser profile (`scripts/chrome-debug.sh`) | `~/.voxdom/chrome-profile` | not created yet |
 | The app | `~/Applications/Voxdom.app` | — |
 | Swift packages (FluidAudio source, build) | `daemon/.build` (git-ignored) | — |
-| Speech test clips and results | `bench/stt` (in the repo) | 4 MB |
+| Speech and voice tests | `bench/stt`, `bench/tts` (clips, audio and raw outputs git-ignored) | 4 MB |
 | Qwen4 experiment (git worktree, branch `qwen4-mlx-vlm`) | `~/Documents/voxdom-qwen4` | — |
 
 Offline: the engine runs with `HF_HUB_OFFLINE=1`. FluidAudio downloads its model only if it

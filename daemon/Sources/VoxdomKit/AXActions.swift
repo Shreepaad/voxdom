@@ -91,6 +91,15 @@ public final class AXActions {
                       ["http", "https"].contains(url.scheme ?? "") else {
                     return ActionResult(false, "bad URL \"\(text)\": write it as navigate https://www.example.com")
                 }
+                // In the browser you're using, not always the default one ("open Chrome", then
+                // "go to YouTube" opened Brave).
+                if let pid, let app = NSRunningApplication(processIdentifier: pid), let appURL = app.bundleURL,
+                   NSWorkspace.shared.urlsForApplications(toOpen: url).contains(where: { $0.standardizedFileURL == appURL.standardizedFileURL }) {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
+                    return ActionResult(true, "opened \(url.absoluteString) in \(app.localizedName ?? "the browser")")
+                }
                 NSWorkspace.shared.open(url)
                 return ActionResult(true, "opened \(url.absoluteString)")
             case "click_point":
@@ -115,7 +124,7 @@ public final class AXActions {
         return el
     }
 
-    func activateTarget(_ pid: pid_t?) {
+    public func activateTarget(_ pid: pid_t?) {
         guard let pid = pid ?? scraper.last?.pid, let app = NSRunningApplication(processIdentifier: pid),
               !app.isActive else { return }
         app.activate()
@@ -129,6 +138,7 @@ public final class AXActions {
 
     func click(_ el: AXUIElement, count: Int) throws -> ActionResult {
         let role = AX.string(el, kAXRoleAttribute) ?? ""
+        if role == kAXWindowRole { return raise(el) }
         if count == 1 {
             let actions = AX.actions(el)
             if actions.contains(kAXPressAction) && AX.perform(el, kAXPressAction) == .success {
@@ -149,12 +159,65 @@ public final class AXActions {
         return ActionResult(true, "clicked at (\(Int(p.x)),\(Int(p.y)))")
     }
 
-    func focus(_ el: AXUIElement) {
-        activateTarget(AX.pid(el))
-        if AX.set(el, kAXFocusedAttribute, kCFBooleanTrue) != .success, let p = center(el) {
-            Input.click(at: p)
+    /// Brings another window of the app forward, like clicking it.
+    func raise(_ win: AXUIElement) -> ActionResult {
+        if (AX.attr(win, kAXMinimizedAttribute) as? NSNumber)?.boolValue == true {
+            AX.set(win, kAXMinimizedAttribute, kCFBooleanFalse)
         }
+        activateTarget(AX.pid(win))
+        let raised = AX.perform(win, kAXRaiseAction) == .success
+        let main = AX.set(win, kAXMainAttribute, kCFBooleanTrue) == .success
+        return ActionResult(raised || main, raised || main ? "brought the window to the front" : "the window didn't come forward")
+    }
+
+    /// Puts the keyboard focus in `el`. Returns nil when it's there (or the app doesn't say),
+    /// else a description of the text field that has it instead. Asking for focus isn't enough:
+    /// Messages' search box accepted it but the cursor stayed in the message box, so
+    /// "Pri Yanta" was typed there twice and Enter sent it.
+    @discardableResult
+    func focus(_ el: AXUIElement) -> String? {
+        activateTarget(AX.pid(el))
+        let asked = AX.set(el, kAXFocusedAttribute, kCFBooleanTrue) == .success
         usleep(60_000)
+        if asked, focusElsewhere(el) == nil { return nil }
+        if let p = center(el) {
+            Input.click(at: p)
+            usleep(120_000)
+        }
+        return focusElsewhere(el)
+    }
+
+    /// The other text field holding the keyboard focus instead of `el`, if the app reports one.
+    /// Focus on `el` itself, inside it or around it counts as `el` (a search field's inner editor).
+    func focusElsewhere(_ el: AXUIElement) -> String? {
+        let app = AXUIElementCreateApplication(AX.pid(el))
+        guard let f = AX.element(app, kAXFocusedUIElementAttribute) else { return nil }
+        if related(f, el) { return nil }
+        let role = AX.string(f, kAXRoleAttribute) ?? ""
+        guard ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) else { return nil }
+        let name = AX.string(f, kAXDescriptionAttribute) ?? AX.string(f, kAXTitleAttribute)
+            ?? AX.string(f, kAXPlaceholderValueAttribute) ?? ""
+        return "\(AXScraper.shortRole(role))" + (name.isEmpty ? "" : " \"\(name.clipped(40))\"")
+    }
+
+    func related(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
+        if CFEqual(a, b) { return true }
+        for (x, y) in [(a, b), (b, a)] {
+            var p = AX.element(x, kAXParentAttribute)
+            var hops = 0
+            while let cur = p, hops < 6 {
+                if CFEqual(cur, y) { return true }
+                p = AX.element(cur, kAXParentAttribute)
+                hops += 1
+            }
+        }
+        return false
+    }
+
+    func focusFailure(_ el: AXUIElement, _ other: String) -> ActionResult {
+        let name = AX.string(el, kAXDescriptionAttribute) ?? AX.string(el, kAXTitleAttribute) ?? "the field"
+        return ActionResult(false, "nothing typed: couldn't put the cursor in \"\(name.clipped(40))\"; "
+                            + "it stayed in \(other), so the text would have gone there")
     }
 
     func typeText(_ el: AXUIElement?, _ text: String, clear: Bool, submit: Bool) throws -> ActionResult {
@@ -170,14 +233,14 @@ public final class AXActions {
             let current = (AX.valueText(AX.attr(el, kAXValueAttribute)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let wasFocused = (AX.attr(el, kAXFocusedAttribute) as? Bool) ?? false
             if !clear, !text.isEmpty, Self.alreadyHas(current, text) {
-                focus(el)
+                if let other = focus(el) { return focusFailure(el, other) }
                 if submit {
                     try Input.combo("Enter")
                     return ActionResult(true, "the text was already in the field, so it was not typed again; pressed Enter" + afterSubmit(el))
                 }
                 return ActionResult(true, "not typed: the field already contains this text")
             }
-            focus(el)
+            if let other = focus(el) { return focusFailure(el, other) }
             if !clear, !text.isEmpty, !current.isEmpty {
                 if ["AXTextField", "AXComboBox", "AXSearchField"].contains(role) {
                     clear = true   // one-line field (search box, address bar): the new text replaces the old

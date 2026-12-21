@@ -123,8 +123,48 @@ public struct FrontApp {
         return FrontApp(pid: app.processIdentifier, name: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "")
     }
 
+    /// The apps running with a Dock icon, as macOS names them.
+    public static func running() -> [String] {
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            .compactMap(\.localizedName).sorted()
+    }
+
     public static func of(pid: pid_t) -> FrontApp? {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
         return FrontApp(pid: pid, name: app.localizedName ?? "", bundle: app.bundleIdentifier ?? "")
+    }
+}
+
+/// Which app to read after an action. A command stays on the app it is working in, so switching
+/// to another app yourself while it thinks doesn't redirect it. But an action can put another app
+/// in front (a link that opens Zoom): then that one is the screen now.
+public struct FrontFollow {
+    var started = Date()
+    var frontAtAction: pid_t?
+
+    public init() {}
+
+    /// A new command begins.
+    public mutating func reset() { self = FrontFollow() }
+
+    public mutating func actionBegins(front: pid_t? = FrontApp.current()?.pid) { frontAtAction = front }
+
+    /// Its result has been read: an app that comes to the front from here on was put there by you.
+    public mutating func actionOver() { frontAtAction = nil }
+
+    /// `launched`: when the app in front was started (one opened by the command can take seconds
+    /// to appear, longer than the wait after the action).
+    public func target(pinned: pid_t, front: pid_t?, launched: Date?) -> pid_t {
+        guard let front, front != pinned, let before = frontAtAction else { return pinned }
+        if front != before { return front }
+        if let launched, launched > started { return front }
+        return pinned
+    }
+
+    public func target(pinned: pid_t) -> pid_t {
+        let front = FrontApp.current()?.pid
+        return target(pinned: pinned, front: front,
+                      launched: front.flatMap { NSRunningApplication(processIdentifier: $0)?.launchDate })
     }
 }

@@ -1,0 +1,107 @@
+"""The browser extension, end to end, in a real headless Brave (or Chrome).
+
+Opt-in: VOXDOM_EXT_TEST=1 uv run pytest tests/test_extension_live.py
+Starts its own headless browser with a throwaway profile and a copy of the extension pointed
+at a test port, so it never touches your browser or a running Voxdom. The same tab is read
+both through the extension and through a debug port: the model must see exactly the same page.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from voxdom.browser import actions as A
+from voxdom.browser.cdp import Browser
+from voxdom.browser.extension import ExtensionHub
+from voxdom.browser.session import BrowserSession
+
+pytestmark = pytest.mark.skipif(not os.environ.get("VOXDOM_EXT_TEST"), reason="set VOXDOM_EXT_TEST=1")
+
+REPO = Path(__file__).resolve().parents[2]
+BROWSERS = {
+    "brave": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+}
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def setup(tmp_path):
+    ext_port, cdp_port, site_port = _free_port(), _free_port(), _free_port()
+    ext = tmp_path / "extension"
+    shutil.copytree(REPO / "extension", ext)
+    js = (ext / "background.js").read_text()
+    (ext / "background.js").write_text(re.sub(r"const PORT = \d+;", f"const PORT = {ext_port};", js))
+    site = subprocess.Popen(["python3", "-m", "http.server", str(site_port), "-d", str(REPO / "eval/sites"),
+                             "--bind", "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    exe = BROWSERS[os.environ.get("VOXDOM_EXT_BROWSER", "brave")]
+    browser = subprocess.Popen([
+        exe, "--headless=new", f"--user-data-dir={tmp_path / 'profile'}", f"--load-extension={ext}",
+        f"--disable-extensions-except={ext}", f"--remote-debugging-port={cdp_port}",
+        "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
+        "--window-size=1280,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    yield ext_port, cdp_port, f"http://127.0.0.1:{site_port}"
+    browser.terminate()
+    site.terminate()
+    browser.wait(10)
+    site.wait(10)
+
+
+async def _run(ext_port, cdp_port, site):
+    hub = ExtensionHub()
+    await hub.start(ext_port)
+    ext = await hub.wait_for_browser(30)
+    web = BrowserSession(ext)
+    page = await web.refresh_page()
+    await A.navigate(page, site + "/form.html")
+    await asyncio.sleep(0.4)
+    via_ext = await web.snapshot()
+
+    direct = BrowserSession(await Browser.connect(cdp_port))
+    # The same tab through the debug port.
+    targets = await direct.browser.page_targets()
+    t = next(t for t in targets if t["url"].endswith("/form.html"))
+    direct.page = await direct.browser.attach(t)
+    from voxdom.browser.tree import snapshot
+    via_port = await snapshot(direct.page)
+
+    # Use it: type into a field, pick an option, press a button.
+    first = next(e for e in via_ext.elements.values() if e.name == "First name")
+    r1 = await web.execute({"tool": "type", "element_id": first.id, "text": "Ada"})
+    country = next(e for e in via_ext.elements.values() if e.name == "Country")
+    r2 = await web.execute({"tool": "select", "element_id": country.id, "text": "India"})
+    value = await page.evaluate("document.querySelector('input').value")
+    chosen = await page.evaluate("[...document.querySelectorAll('select')].map(s => s.value).join(',')")
+    tabs_before = len(await ext.page_targets())
+    await web.execute({"tool": "new_tab", "element_id": None, "text": site + "/inbox.html"})
+    await asyncio.sleep(0.5)
+    inbox = await web.snapshot()
+    tabs_after = len(await ext.page_targets())
+    await direct.close()
+    return via_ext, via_port, (r1, r2, value, chosen), (tabs_before, tabs_after, inbox)
+
+
+def test_extension_reads_and_acts_like_the_debug_port(setup):
+    via_ext, via_port, acted, tabs = asyncio.run(_run(*setup))
+    assert via_ext.text() == via_port.text()          # the model sees the same page either way
+    assert "First name" in via_ext.text() and len(via_ext.elements) > 5
+    r1, r2, value, chosen = acted
+    assert r1.ok and value == "Ada", (r1, value)
+    assert r2.ok and ("in" in chosen.lower().split(",") or "india" in chosen.lower()), (r2, chosen)
+    print(f"\n{len(via_ext.elements)} elements, {len(via_ext.text())} chars, identical both ways; chose {chosen}")
+    before, after, inbox = tabs
+    assert after == before + 1 and "Reply" in inbox.text()

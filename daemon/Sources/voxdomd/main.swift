@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import os
 import ServiceManagement
 import VoxdomKit
 
@@ -17,9 +18,15 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Live transcription while the key is held: needs 0.6 s of audio, refreshed every 0.3 s.
     static let liveInterval: UInt64 = 300_000_000
     let speaker = AudioOut()
+    /// Phrases being synthesized, in order; bumping `sayGeneration` drops the ones not yet played.
+    var sayTail: Task<Void, Never>?
+    /// Phrases sent by the engine and not yet handed to the speaker (main thread only).
+    var sayPending = 0
+    let sayGeneration = OSAllocatedUnfairLock(initialState: 0)
     let scraper = AXScraper()
     lazy var actions = AXActions(scraper: scraper)
     let axQueue = DispatchQueue(label: "voxdom.ax")
+    var follow = FrontFollow()   // axQueue only
     var statusItem: NSStatusItem!
     var engineProc: Process?
     var quitting = false
@@ -74,17 +81,30 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkey.onConfirmKey = { [weak self] ok in self?.link.send(["type": "confirm", "ok": ok]) }
         hotkey.onEscape = { [weak self] in
             guard let self, self.busy || self.speaker.isPlaying else { return }
-            self.speaker.stop()
+            self.stopSaying()
             self.link.send(["type": "cancel"])
         }
+        hud.setPart("Language model", .loading)
+        hud.setPart("Speech recognition", .loading)
+        hud.setPart("Voice", .loading)
+        hud.onConfirm = { [weak self] ok in self?.link.send(["type": "confirm", "ok": ok]) }
         mic.onChunk = { [weak self] d in self?.recording.append(pcm16: d) }
         Task.detached { [weak self] in
             do {
                 let s = try await Transcriber.shared.load()
                 NSLog("voxdom: speech model ready in %.1fs (Neural Engine)", s)
+                self?.hud.setPart("Speech recognition", .ready)
             } catch {
                 NSLog("voxdom: speech model failed to load: %@", "\(error)")
-                DispatchQueue.main.async { self?.hud.set(.error, line: "Speech model failed to load") }
+                self?.hud.setPart("Speech recognition", .failed)
+            }
+            do {
+                let s = try await Voice.shared.load()
+                NSLog("voxdom: voice ready in %.1fs (Neural Engine)", s)
+                self?.hud.setPart("Voice", .ready)
+            } catch {
+                NSLog("voxdom: voice failed to load: %@", "\(error)")   // replies still show on the HUD
+                self?.hud.setPart("Voice", .failed)
             }
         }
         mic.onLevel = { [weak self] l in self?.hud.setLevel(l) }
@@ -93,8 +113,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.hud.setMicLive(true)
         }
         speaker.onIdle = { [weak self] in
-            guard let self else { return }
-            self.hud.set(.idle)  // finished reading out: let the card fade after a moment
+            DispatchQueue.main.async {
+                guard let self, self.sayPending == 0 else { return }   // more phrases on the way
+                self.hud.setSpeaking(false)   // finished reading out: the card can fade
+            }
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)),
@@ -106,17 +128,18 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // A restarted engine starts with the inspector off: tell it again.
             DispatchQueue.main.async { if self.inspector.isOpen { self.link.send(["type": "inspector", "on": true]) } }
             self.updateStatus("Engine connected")
-            self.hud.set(.idle, line: "Ready: hold Right Option to talk")
+            self.hud.setPart("Language model", .ready)
         }
         link.onDisconnect = { [weak self] in
             guard let self else { return }
             self.updateStatus("Engine disconnected")
+            self.hud.setPart("Language model", .loading)
             // If the engine we were talking to wasn't ours (or died), start our own.
             if self.config.autostartEngine { self.superviseEngine() }
         }
         link.start()
         if config.autostartEngine { superviseEngine() }
-        hud.set(.idle, line: trusted ? "Starting…" : "Needs Accessibility permission")
+        if !trusted { hud.set(.idle, line: "Needs Accessibility permission") }
     }
 
     @objc func appActivated(_ note: Notification) {
@@ -146,13 +169,14 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Push to talk
 
     func pttDown() {
-        guard link.connected else { hud.set(.error, line: "Engine not running"); return }
-        guard Transcriber.shared.isReady else { hud.set(.error, line: "Speech model still loading…"); return }
+        // Still starting: show what's loading instead of an error.
+        guard link.connected, Transcriber.shared.isReady else { hud.keepVisible(); return }
         hud.begin()
         recording.reset()
         // Mic first: every millisecond before it runs is speech that gets cut off.
         do { try mic.start() } catch { hud.set(.error, line: "Mic error: \(error.localizedDescription)"); return }
-        speaker.stop()
+        stopSaying()
+        axQueue.async { self.follow.reset() }
         link.send(["type": "ptt_down", "context": context(contextApp(skipTerminals: false))])
         hud.set(.listening)
         startLiveTranscription()
@@ -209,6 +233,41 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Speaking
+
+    /// Synthesize on the Neural Engine and play, in the order the engine sent the phrases.
+    /// The next phrase is synthesized while this one plays. Main thread only.
+    func say(_ text: String) {
+        let gen = sayGeneration.withLock { $0 }
+        let prev = sayTail
+        sayPending += 1
+        hud.setSpeaking(true)
+        sayTail = Task.detached { [weak self] in
+            await prev?.value
+            guard let self else { return }
+            let samples = self.sayGeneration.withLock({ $0 }) == gen ? await Voice.shared.synth(text) : []
+            let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+            DispatchQueue.main.async {
+                self.sayPending = max(0, self.sayPending - 1)
+                guard !data.isEmpty, self.sayGeneration.withLock({ $0 }) == gen else {
+                    if self.sayPending == 0 && !self.speaker.isPlaying { self.hud.setSpeaking(false) }
+                    return
+                }
+                self.currentRate = Voice.sampleRate
+                if self.hud.model.line.isEmpty { self.hud.setLine(text) }
+                self.hud.keepVisible()
+                self.speaker.play(data, sampleRate: Voice.sampleRate)
+            }
+        }
+    }
+
+    /// Stop talking now: what's playing, and every phrase not yet played.
+    func stopSaying() {
+        sayGeneration.withLock { $0 += 1 }
+        speaker.stop()
+        hud.setSpeaking(false)
+    }
+
     // MARK: - Engine messages
 
     func onFrame(_ f: EngineLink.Frame) {
@@ -260,7 +319,8 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             currentRate = (m["sample_rate"] as? Double) ?? 24000
             if let t = m["text"] as? String, hud.model.line.isEmpty { hud.setLine(t) }
             hud.keepVisible()
-        case "audio_stop": speaker.stop()
+        case "audio_stop": stopSaying()
+        case "say": DispatchQueue.main.async { self.say(m["text"] as? String ?? "") }
         case "agent_done":
             let status = m["status"] as? String ?? ""
             let speech = m["speech"] as? String ?? ""
@@ -327,25 +387,39 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let req = m["request"] as? String ?? ""
         let pid = (m["pid"] as? NSNumber).map { pid_t($0.int32Value) }
         var reply: [String: Any] = ["type": "reply", "id": id]
-        guard AX.isTrusted() || req == "frontmost" else {
+        guard AX.isTrusted() || ["frontmost", "task_app"].contains(req) else {
             reply["error"] = "Accessibility permission not granted to Voxdom"
             link.send(reply)
             return
         }
         switch req {
         case "frontmost":
+            follow.reset()
             reply["context"] = context(contextApp(skipTerminals: true))
+        case "task_app":   // the only place that decides which app a command is in (see FrontFollow)
+            let front = FrontApp.current()?.pid
+            let task = pid.map { follow.target(pinned: $0) } ?? front ?? contextApp(skipTerminals: true)?.pid
+            if let task { reply["pid"] = Int(task) }
+            reply["front"] = Int(front ?? 0)
         case "ax_snapshot":
             do {
                 let wantFront = (m["front"] as? Bool) == true
                 let target = pid ?? (wantFront ? FrontApp.current()?.pid : nil) ?? contextApp(skipTerminals: true)?.pid
-                reply.merge(try scraper.snapshot(pid: target).json()) { $1 }
+                let page = (m["skip_url"] as? String).map { (url: $0, title: m["skip_title"] as? String ?? "") }
+                reply.merge(try scraper.snapshot(pid: target, skipPage: page).json()) { $1 }
+                reply["apps"] = FrontApp.running()
             } catch { reply["error"] = "\(error)" }
         case "ax_action":
+            follow.actionBegins()
             // Record what the app reports while the action runs and settles (see ax_settle).
             if let p = pid ?? scraper.last?.pid { AXEvents.shared.begin(pid: p, refs: scraper.last?.refs ?? [:]) }
             let r = actions.execute(m["action"] as? [String: Any] ?? [:], pid: pid)
             reply.merge(r.json) { $1 }
+            reply["front"] = Int(FrontApp.current()?.pid ?? 0)
+        case "action_begins":   // an action done through the browser extension
+            follow.actionBegins()
+        case "action_over":
+            follow.actionOver()
         case "ax_settle":
             if let p = pid ?? scraper.last?.pid {
                 Settle.wait(pid: p, quiet: Double(m["quiet_ms"] as? Int ?? 200) / 1000,
@@ -356,6 +430,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "ax_selection":
             reply["text"] = AXActions.selection()
         case "ax_replace_selection":
+            if pid != nil { actions.activateTarget(pid) }   // the selection is in the task's app
             reply.merge(AXActions.replaceSelection(m["text"] as? String ?? "").json) { $1 }
         case "activate_app":
             let name = m["name"] as? String ?? ""
@@ -484,6 +559,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func typeCommand() {
         guard link.connected else { hud.set(.error, line: "Engine not running"); return }
         let ctx = context(contextApp(skipTerminals: false))   // the app you were in, before this window
+        axQueue.async { self.follow.reset() }
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()

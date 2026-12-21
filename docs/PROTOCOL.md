@@ -43,8 +43,11 @@ daemon answers with `{"type":"reply","id":..., ...}`.
 
 | request | reply |
 |---|---|
-| `ax_snapshot {pid?}` | `{lines:[...], elements:{id:{id,role,name,value,states,context,bounds,sensitive}}, app, window}` |
+| `task_app {pid?}` | `{pid, front}`: the app the command is in, and the app in front. A command stays in its app; only its own action moves it |
+| `ax_snapshot {pid?, skip_url?, skip_title?}` | `skip_*`: leave out the page the extension reads. `{apps:[running apps], lines:[...], elements:{id:{id,role,name,value,states,context,bounds,sensitive}}, app, window}` |
 | `ax_action {action}` | `{ok, detail}`. Tools: click, double_click, type, type_submit, key, scroll, select, menu_search, back, open_app, navigate |
+| `action_begins` | `{ok}`: an action starts outside the daemon (through the extension) |
+| `action_over` | `{}`: its result was read; an app coming forward after this is the user's doing |
 | `ax_settle {timeout_ms}` | `{ok}` once the focused app's UI is quiet (AXObserver) |
 | `ax_selection` | `{text}` selected text in the focused element |
 | `ax_replace_selection {text}` | `{ok, detail}` |

@@ -16,6 +16,9 @@ engine/tests/fixtures/private/
 bench/out/
 build/
 
-# speech test builds
-bench/stt/neural-engine/.build/
+# Swift builds anywhere (bench tools too), and bench audio / raw outputs (kept on disk, rebuildable)
+.build/
+bench/*/clips/
+bench/*/wav/
+bench/*/out/
 bench/stt/apple_speech

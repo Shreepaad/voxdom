@@ -24,8 +24,9 @@ class FakeLLM:
         self.prompts = []
 
     def stream(self, messages, max_tokens=200, temperature=0.0, use_prefix=True, on_text=None, stop=None,
-               prefix="", checkpoint_before=None):
+               prefix="", checkpoint_before=None, first_words=()):
         self.prompts.append(messages[-1]["content"])
+        self.first_words = getattr(self, "first_words", []) + [first_words]
         self.prefixes = getattr(self, "prefixes", []) + [prefix]
         out = self.outputs.pop(0)
         if prefix and out.startswith(prefix):
@@ -68,10 +69,10 @@ class FakeEnv:
         return ""
 
 
-def run(outputs, env, request="do it", look=None, memory=None, confirm=None):
+def run(outputs, env, request="do it", look=None, memory=None, confirm=None, emit=None):
     llm = FakeLLM(outputs)
     agent = Agent(llm, worker=Worker())
-    res = asyncio.run(agent.run(request, env, look=look, memory=memory, confirm=confirm))
+    res = asyncio.run(agent.run(request, env, look=look, memory=memory, confirm=confirm, emit=emit))
     return res, llm
 
 
@@ -320,6 +321,8 @@ def test_runaway_reasoning_is_cut_and_the_action_follows():
     res, llm = run(["click 1\n", ramble, "click 3\n", "why: x\ndone\n"], env, request="open grace hopper 1")
     second = res.steps[1]
     assert second["reasoning_cut"] and second["raw"].startswith(" The user wants a table.")
+    # The retry after the cut must begin with an action, not more explanation.
+    assert "click" in llm.first_words[2] and llm.first_words[1] == ()
     assert llm.prefixes[2].endswith(".\n") and len(llm.prefixes[2]) <= 330
     assert [a["element_id"] for a in env.done] == [1, 3]
 

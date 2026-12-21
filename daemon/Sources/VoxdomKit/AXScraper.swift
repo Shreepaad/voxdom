@@ -95,7 +95,12 @@ public final class AXScraper {
     /// Apps we have already asked to build their accessibility tree (Electron/Chromium).
     var enhanced: Set<pid_t> = []
 
-    public func snapshot(pid requested: pid_t? = nil) throws -> AXSnapshot {
+    /// The page the browser extension is reading: its web area is left out here, so what remains is
+    /// the browser's own window (tabs, address bar, menus, pop-ups).
+    var skipPage: (url: String, title: String)?
+
+    public func snapshot(pid requested: pid_t? = nil, skipPage: (url: String, title: String)? = nil) throws -> AXSnapshot {
+        self.skipPage = skipPage
         let snap = try scrape(pid: requested)
         // The first time an Electron app (VS Code, Spotify, Slack...) is asked for its tree it
         // builds it asynchronously and the first read comes back nearly empty: wait and read again.
@@ -162,6 +167,7 @@ public final class AXScraper {
             header.append("(no window)")
         }
         w.flush(0)
+        w.otherWindows(AX.elements(appEl, kAXWindowsAttribute), front: window)
         w.assignContexts()
         let common = AXScraper.commonActions(Array(snap.elements.values))
         if !common.isEmpty {
@@ -187,6 +193,12 @@ public final class AXScraper {
         snap.timings["total_ms"] = snap.ms
         last = snap
         return snap
+    }
+
+    /// Same address (ignoring the #part) or same title.
+    static func samePage(_ url: String, _ title: String, _ page: (url: String, title: String)) -> Bool {
+        let base = { (s: String) in String(s.prefix { $0 != "#" }) }
+        return (!url.isEmpty && base(url) == base(page.url)) || (!title.isEmpty && title == page.title)
     }
 
     /// Background (non-dock) processes showing a dialog-sized window right now.
@@ -344,6 +356,9 @@ public final class AXScraper {
             if AXScraper.skipRoles.contains(n.role) { return }
             let vis = visible(n.frame, clip)
 
+            if n.role == "AXWebArea", let page = scraper.skipPage,
+               AXScraper.samePage(AX.valueText(AX.attr(el, kAXURLAttribute)) ?? "", n.name, page) { return }
+
             if n.role == "AXStaticText" {
                 if !inWidget, vis != false, let s = AX.valueText(n.value) ?? (n.name.isEmpty ? nil : n.name), !s.isEmpty {
                     textBuf.append(s)
@@ -367,6 +382,7 @@ public final class AXScraper {
                 let id = snap.elements.count + 1
                 var label = n.name.isEmpty ? (n.role == "AXStaticText" ? (AX.valueText(n.value) ?? "") : firstText(n.children)) : n.name
                 if label.isEmpty { label = n.help }
+                if label.isEmpty { label = otherLabel(n) }
                 var states: [String] = []
                 if n.focused { states.append("focused"); focusedId = id }
                 if !n.enabled { states.append("disabled") }
@@ -407,7 +423,7 @@ public final class AXScraper {
                 if secure { short = "passwordfield" }
                 var label = n.name
                 if n.role == "AXRow" || label.isEmpty { label = label.isEmpty ? firstText(n.children) : label }
-                if label.isEmpty && n.role == "AXButton" { label = n.roleDesc }
+                if label.isEmpty { label = otherLabel(n) }
                 if n.role == "AXRow" && label.isEmpty {
                     for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: inWidget, ctx: ctx) }
                     return
@@ -487,6 +503,42 @@ public final class AXScraper {
             if isSection, let last = lines.last, last.hasSuffix(":") { lines.removeLast() }
         }
 
+        /// A control with no title, description or text of its own: the label it points to, its
+        /// icon's description, or a role description that says more than the role ("close button").
+        /// Otherwise it stays without a name. (It used to be named "button": the model took
+        /// Messages' nameless emoji button for Send.)
+        func otherLabel(_ n: Node) -> String {
+            if let t = AX.element(n.el, kAXTitleUIElementAttribute) {
+                let s = AX.valueText(AX.attr(t, kAXValueAttribute)) ?? AX.string(t, kAXTitleAttribute) ?? ""
+                if !s.isEmpty { return s }
+            }
+            for c in n.children {
+                let m = AX.multi(c, [kAXRoleAttribute, kAXDescriptionAttribute])
+                if m[kAXRoleAttribute] as? String == kAXImageRole, let d = m[kAXDescriptionAttribute] as? String, !d.isEmpty { return d }
+            }
+            let plain = NSAccessibility.Role(rawValue: n.role).description(with: nil) ?? ""
+            return n.roleDesc.lowercased() == plain.lowercased() ? "" : n.roleDesc
+        }
+
+        /// The app's windows behind the one being read, numbered: clicking one brings it forward.
+        mutating func otherWindows(_ windows: [AXUIElement], front: AXUIElement?) {
+            var listed = false
+            for win in windows where front.map({ !CFEqual($0, win) }) ?? true {
+                let m = AX.multi(win, [kAXRoleAttribute, kAXTitleAttribute, kAXMinimizedAttribute])
+                let title = m[kAXTitleAttribute] as? String ?? ""
+                guard m[kAXRoleAttribute] as? String == kAXWindowRole, !title.isEmpty else { continue }
+                if !listed { lines.append("this app's other windows (not in front):"); listed = true }
+                let id = snap.elements.count + 1
+                let minimized = (m[kAXMinimizedAttribute] as? NSNumber)?.boolValue ?? false
+                let info = AXElementInfo(id: id, role: "window", name: title.clipped(80), value: nil,
+                                         states: minimized ? ["minimized"] : [], context: nil, bounds: nil,
+                                         sensitive: false, options: nil)
+                snap.elements[id] = info
+                snap.refs[id] = win
+                lines.append("  " + Self.fmt(info))
+            }
+        }
+
         /// Concatenated text under some nodes (for unlabeled rows and context labels).
         func firstText(_ els: [AXUIElement], budget: Int = 60) -> String {
             var out: [String] = []
@@ -548,7 +600,7 @@ public final class AXScraper {
         }
 
         static func fmt(_ e: AXElementInfo) -> String {
-            var s = "[\(e.id)] \(e.role) \"\(e.name)\""
+            var s = "[\(e.id)] \(e.role) " + (e.name.isEmpty ? "(no label)" : "\"\(e.name)\"")
             if let v = e.value, !v.isEmpty || e.role.hasSuffix("field") || e.role == "textarea" { s += " value=\"\(v)\"" }
             if !e.states.isEmpty { s += " (" + e.states.joined(separator: ", ") + ")" }
             if let sr = e.subrole { s += " subrole=\(sr)" }

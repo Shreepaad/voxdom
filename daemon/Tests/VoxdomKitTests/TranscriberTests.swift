@@ -45,3 +45,25 @@ final class SpeechGateTests: XCTestCase {
         XCTAssertEqual(silent, "")
     }
 }
+
+final class VoiceTests: XCTestCase {
+    /// Real models: the voice says it, the transcriber must hear it back. VOXDOM_SPEECH_TEST=1.
+    func testVoiceRoundTripsThroughTheTranscriber() async throws {
+        guard ProcessInfo.processInfo.environment["VOXDOM_SPEECH_TEST"] != nil else { throw XCTSkip("set VOXDOM_SPEECH_TEST=1") }
+        _ = try await Voice.shared.load()
+        _ = try await Transcriber.shared.load()
+        let t = Date()
+        let audio = await Voice.shared.synth("I've turned the volume up to forty percent.")
+        let ms = Date().timeIntervalSince(t) * 1000
+        XCTAssertGreaterThan(audio.count, Int(Voice.sampleRate))   // over a second of speech
+        // 24 kHz -> 16 kHz for the transcriber (linear interpolation).
+        let n = audio.count * 2 / 3
+        let resampled = (0..<n).map { i -> Float in
+            let x = Double(i) * 1.5, j = Int(x), f = Float(x - Double(j))
+            return j + 1 < audio.count ? audio[j] * (1 - f) + audio[j + 1] * f : audio[j]
+        }
+        let heard = await Transcriber.shared.transcribe([Float](repeating: 0, count: 8000) + resampled)
+        print("voice \(Int(ms)) ms, heard: \(heard)")
+        XCTAssertTrue(heard.lowercased().contains("volume"), heard)
+    }
+}

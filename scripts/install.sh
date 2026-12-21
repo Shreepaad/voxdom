@@ -93,3 +93,5 @@ if $was_running || [ "$WHAT" != "engine" ]; then
   open "$APP_DEST"
 fi
 echo "done. Logs: $HOME_DIR/logs/engine.log"
+echo "Browser pages: install the extension once per browser (brave://extensions or chrome://extensions,"
+echo "  Developer mode on, Load unpacked: $(cd "$(dirname "$0")/.." && pwd)/extension)"

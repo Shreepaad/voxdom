@@ -18,6 +18,7 @@ from ..brain.agent import Agent
 from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
 from ..browser.cdp import CDPError
+from ..browser.extension import ExtensionHub
 from ..browser.session import BrowserSession
 from ..native.session import DaemonLink, NativeSession
 from ..speech.tts import ClauseChunker
@@ -62,6 +63,7 @@ class Engine:
         self.link: DaemonLink | None = None
         self.clients: set[Conn] = set()
         self.browser: BrowserSession | None = None
+        self.extensions = ExtensionHub()   # the browser extension, in your everyday browser
         self.task: asyncio.Task | None = None
         self.confirm_fut: asyncio.Future | None = None
         # push-to-talk state
@@ -88,15 +90,18 @@ class Engine:
         await self.agent.warm()
         log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
         if self.speech_enabled:
-            from ..speech.tts import TTS
             if os.environ.get("VOXDOM_STT_ENGINE") == "mlx":
                 # Old path: Parakeet on the GPU here. By default the daemon transcribes on the
                 # Neural Engine and sends the text, so the GPU is left to the model.
                 from ..speech.stt import STT
                 self.stt = STT()
                 await self._mlx(self.stt.warm)
-            self.tts = await self._mlx(TTS)
-            await self._mlx(self.tts.warm)
+            if os.environ.get("VOXDOM_TTS_ENGINE") == "mlx":
+                # Old path: Kokoro on the GPU here. By default the daemon speaks on the Neural
+                # Engine: the engine sends it each phrase as text.
+                from ..speech.tts import TTS
+                self.tts = await self._mlx(TTS)
+                await self._mlx(self.tts.warm)
             log.info("speech ready")
         if self.vision_enabled:
             from ..vision.vlm import Vision
@@ -114,6 +119,10 @@ class Engine:
             SOCKET_PATH.unlink()
         server = await asyncio.start_unix_server(self._handle, path=str(SOCKET_PATH))
         os.chmod(SOCKET_PATH, 0o600)
+        try:
+            await self.extensions.start()
+        except OSError as e:
+            log.warning("browser extension port unavailable: %s", e)
         asyncio.ensure_future(self._speaker())
         log.info("listening on %s", SOCKET_PATH)
         async with server:
@@ -127,7 +136,7 @@ class Engine:
             hello = json.loads(payload) if ftype == JSON else {}
             role = hello.get("role", "cli")
             await self.ready.wait()
-            await conn.send({"type": "hello_ok", "model": self.model_id, "speech": self.tts is not None})
+            await conn.send({"type": "hello_ok", "model": self.model_id, "speech": self.speech_enabled})
             if role == "daemon":
                 if self.daemon is not None:
                     await self.daemon.close()
@@ -208,7 +217,7 @@ class Engine:
             if b is not None:
                 return b
         if self.link is not None and target != "browser":
-            return NativeSession(self.link, context.get("pid"))
+            return NativeSession(self.link, context.get("pid"), hub=self.extensions)
         b = await self._browser()
         if b is not None:
             return b
@@ -518,7 +527,13 @@ class Engine:
         """Synthesize queued phrases and stream audio to the daemon."""
         while True:
             text = await self.say_q.get()
-            if self.tts is None or self.daemon is None:
+            if self.daemon is None or not self.speech_enabled:
+                continue
+            if self.tts is None:
+                # The daemon synthesizes (Neural Engine) and plays it, in order.
+                self.utterance += 1
+                self.speaking_utt = self.utterance
+                await self.daemon.send({"type": "say", "utterance": self.utterance, "text": text})
                 continue
             try:
                 audio: np.ndarray = await self._mlx(self.tts.synth, text)

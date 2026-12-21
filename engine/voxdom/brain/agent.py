@@ -15,11 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
-from ..safety.guard import Guard
+from ..safety.guard import Guard, Verdict
 from . import prompt, sites
 from .llm import LLM, MLXWorker
 from .screenview import ScreenView
 from .schema import BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS
+from .soundalike import sounds_like
 from .stream import StreamParser
 
 LOG_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "logs"
@@ -108,6 +109,10 @@ class Agent:
         self._view = ScreenView()                   # whole screen, or earlier screen + changes
         self._sent: dict[str, int] = {}             # text already sent this command -> step
         self._typed: str | None = None
+        self._typed_step = 0
+        self._unsent = False                        # typed text was still in its field after sending it
+        self._held: str | None = None               # why this done / ask_user isn't accepted yet
+        self._held_before: set[str] = set()         # each is held back once per command
         self._request = request
         # The words the user said: this request and, for follow-ups, the earlier ones.
         self._request_words = request + " " + " ".join(re.findall(r'^- "([^"]*)"', memory or "", re.M))
@@ -155,12 +160,15 @@ class Agent:
                         note = change or "no visible change on screen"
                         # Several actions ran in one step: the change belongs to all of them together.
                         last_h["result"] += f"; this step's actions together: {note}" if together else f"; {note}"
-                    if not change and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
+                    left = self._check_sent(last_h, tree)
+                    if left:
+                        last_h["result"] += "; " + left
+                    if not change and "not clicked:" not in last_h["result"] and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                    changes)
+                                    changes, sounds_like(request, _names(tree)))
                 prep_ms = (time.perf_counter() - t_snap) * 1000 - snap_ms
                 if self.inspect:
                     _emit(emit, {"type": "inspect_step", "step": step + 1, "request": request,
@@ -169,6 +177,8 @@ class Agent:
                                  "prompt": msgs[-1]["content"], "elements": len(getattr(tree, "elements", {}) or {}),
                                  "page_wait_ms": page_wait_ms})
 
+                if step > 0 and hasattr(env, "action_over"):
+                    await _safe(env.action_over())
                 out, stats, final, act_task, speech = await self._generate(
                     msgs, tree, env, emit, confirm, step, spoke_ack)
                 if not _valid(final) and act_task is None:
@@ -203,11 +213,12 @@ class Agent:
                             "gen_ms": round(stats.total_ms), "gen_tokens": stats.gen_tokens,
                             "speculative": bool(stats.marks.get("speculative")),
                             "stopped_early": bool(stats.marks.get("stopped_early")),
+                            "wait_ms": round(stats.marks.get("wait_ms", 0)),
                             "read": getattr(tree, "timings", None) or None,
                             "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
                             "changes_only": changes is not None, "page_wait_ms": page_wait_ms,
                             "raw": out, "status": status, "detail": detail, "then": batch,
-                            "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None)}
+                            "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None) or getattr(tree, "front_app", None)}
                 step_rec["screen_parts"] = screen_parts(tree.text())
                 if TRACE_SCREENS:
                     step_rec["screen"] = tree.text()
@@ -224,6 +235,12 @@ class Agent:
                 if step == 0 and speech and tool not in TERMINAL:
                     spoke_ack = True
 
+                if self._held:
+                    history.append({"action": {k: final.get(k) for k in ("thought", "tool", "element_id", "text")},
+                                    "target": None, "detail": self._held, "screen": hash(tree.text()),
+                                    "result": f"not accepted: {self._held}", "changes_noted": True})
+                    step_rec["status"], step_rec["detail"] = "held", self._held
+                    continue
                 if tool in ("done", "answer", "ask_user"):
                     say = final.get("speech", "")
                     if tool in ("answer", "ask_user") and (final.get("text") or "").strip():
@@ -254,18 +271,21 @@ class Agent:
                         break
 
                 self._last_ok = final if status == "ok" else None
-                target = _describe(tree, self._view.real_id(tree, final.get("element_id")))
+                real = self._view.real_id(tree, final.get("element_id"))
+                target = _describe(tree, real)
+                acted_on = tree.find(real) if real is not None and hasattr(tree, "find") else None
                 main = {k: final.get(k) for k in ("thought", "tool", "element_id", "text")}
                 res = "ok" if status == "ok" else f"{status}: {detail}"
                 if then_note and not batch:
                     res += f" ({then_note})"
                 history.append({"action": main, "target": target, "detail": detail,
+                                "role": acted_on.role if acted_on else None,
                                 "screen": hash(tree.text()), "result": res})
                 for b in batch:
                     r = "ok" if b["status"] == "ok" else f'{b["status"]}: {b["detail"]}'
                     if b is batch[-1] and then_note:
                         r += f" ({then_note})"
-                    history.append({"action": b["action"], "target": b.get("target"),
+                    history.append({"action": b["action"], "target": b.get("target"), "role": b.get("role"),
                                     "detail": b["detail"], "screen": hash(tree.text()), "result": r, "batched": True})
                     if b["status"] == "cancelled":
                         status = "cancelled"
@@ -329,19 +349,87 @@ class Agent:
     def _note_sent(self, h: dict, step: int) -> None:
         """Remember text that went out (typed + Enter, or + a Send button), so it isn't sent twice."""
         a, detail = h["action"], h.get("detail") or ""
-        if "still in the field" in detail:
-            return
         if a["tool"] == "type_submit" or (a["tool"] == "type" and a.get("submit")):
-            if _norm(a.get("text")):
+            if _norm(a.get("text")) and "still in the field" not in detail:
                 self._sent.setdefault(_norm(a.get("text")), step)
+            self._typed = None
         elif a["tool"] == "type" and _norm(a.get("text")):
-            self._typed = _norm(a.get("text"))
-            return
-        elif self._typed and ((a["tool"] == "key" and (a.get("text") or "").lower() in ("enter", "return"))
-                              or (a["tool"] == "click" and re.search(r"\bsend|submit|post|reply\b",
-                                                                     (h.get("target") or "") + " " + (a.get("text") or ""), re.I))):
-            self._sent.setdefault(self._typed, step)
-        self._typed = None
+            self._typed, self._typed_step, self._unsent = _norm(a.get("text")), step, False
+
+    def _check_sent(self, h: dict, tree) -> str:
+        """After typing, did the next click or Enter send it? Told by the text itself (it left its
+        field), not by the button's name: Messages' emoji button was clicked as "Send" and taken
+        for sent. Returns what to tell the model when it's still there."""
+        a, text = h["action"], self._typed
+        pressed = a["tool"] == "key" and _is_submit_key(a)
+        clicked = a["tool"] == "click" and h.get("role") == "button"
+        if not text or not h["result"].startswith("ok") or not (pressed or clicked):
+            return ""
+        field = _field_with(tree, text)
+        if field is not None:
+            self._unsent = pressed   # a button may have had another purpose (a form's checkbox)
+            return f'the typed text is still in the {field.role}' + (f' "{field.name[:40]}"' if field.name else "")
+        # Enter empties a field by sending. A click may have cancelled instead: then the text
+        # isn't anywhere on screen.
+        if pressed or text in _norm(tree.text()):
+            self._sent.setdefault(text, self._typed_step)
+        self._typed, self._unsent = None, False
+        return ""
+
+    async def _finished(self, msgs) -> bool:
+        """Ask the model the plain question before accepting "done". While planning the next step it
+        often claims success ("the game is playing itself"); asked only this, it sees the screen
+        doesn't show it. Once per command: after that its answer stands."""
+        if "check" in self._held_before or not self._history_ref or not hasattr(self.llm, "yes"):
+            return True
+        ok = SURELY_NOT <= await asyncio.wrap_future(self.worker.submit(
+            self.llm.yes, prompt.finished_question(msgs), checkpoint_before=prompt.checkpoints))
+        if not ok:
+            self._held_before.add("check")
+        return ok
+
+    def _hold(self, action: dict, tree) -> str | None:
+        """A reason not to finish yet, from what happened on screen. Each kind is given once: the
+        model may know better (a draft that should stay a draft)."""
+        tool, why, kind = action["tool"], None, ""
+        hist = [h for h in self._history_ref if h["action"]["tool"] not in TERMINAL]
+        if tool == "done":
+            field = _field_with(tree, self._typed) if self._unsent and self._typed else None
+            if field is not None:
+                kind, why = "unsent", f'the typed text is still in the {field.role}, so it was not sent'
+            elif hist and not any(h["result"].startswith(("ok", "repeat")) for h in hist):
+                kind, why = "failed", "every step so far failed, so nothing was done"
+        elif tool == "ask_user" and any(h["result"].startswith("error") and h["action"].get("element_id") is None
+                                        and h["action"]["tool"] in BY_TEXT | {"find"} for h in hist):
+            # It looked for something, didn't find it, and gives up: point at what's left to try.
+            typed_in = {h.get("target") for h in hist if h["action"]["tool"] in ("type", "type_submit")}
+            fields = [e for e in getattr(tree, "elements", {}).values()
+                      if e.role in _SEARCH_ROLES and _describe(tree, e.id) not in typed_in]
+            if fields:
+                shown = self._view.to_model.get(fields[0].id, fields[0].id)
+                kind, why = "look", f"not looked everywhere yet: [{shown}] {fields[0].role} on this screen can search for it"
+            elif _MORE.search(tree.text()) and not any(h["action"]["tool"] == "scroll" for h in hist):
+                kind, why = "look", "not looked everywhere yet: this screen goes on when scrolled"
+        if why is None or kind in self._held_before:
+            return None
+        self._held_before.add(kind)
+        return why
+
+    def _other_app(self, action: dict, tree) -> tuple[str, str] | None:
+        """Quitting an app the user didn't name: ("error", why) if they named another running one
+        ("quit Chrome" quit Brave), ("confirm", why) if they named none."""
+        front = getattr(tree, "front_app", "") or ""
+        wanted = (action.get("text") or "").strip() or front
+        apps = list(getattr(tree, "apps", None) or [])
+        name = max(apps, key=lambda a: _named(a, wanted), default=wanted)
+        name = name if _named(name, wanted) else wanted
+        for said in (self._request, self._request_words):   # this request, else the ones before it
+            best = max(apps, key=lambda a: _named(a, said), default=name)
+            if _named(best, said) > _named(name, said):
+                return "error", f'not done: the user said "{self._request}", which names {best}, not {name}'
+            if _named(name, said):
+                return None
+        return "confirm", f"quit {name}"
 
     def _ambiguous(self, action: dict, el, tree) -> str | None:
         """'message Grace' with Grace Hopper 1..12 on screen: picking one is a guess. Say which
@@ -362,7 +450,7 @@ class Agent:
             return None
         self._amb_warned.add(key)
         shown = ", ".join(f'"{r[:40]}"' for r in [el.context] + rivals[:4])
-        more = bool(re.search(r"more (interactive )?elements (below|above|outside)", tree.text()))
+        more = bool(_MORE.search(tree.text()))
         return (f'not done: "{" ".join(sorted(named))}" matches {len(rivals) + 1} items on screen ({shown}'
                 f'{", …" if len(rivals) > 4 else ""})'
                 + (", and the list goes on off screen, so there may be more" if more else "")
@@ -400,7 +488,8 @@ class Agent:
 
     # ------------------------------------------------------------------ one model call
 
-    async def _generate(self, msgs, tree, env, emit, confirm, step, spoke_ack, prefix: str | None = None):
+    async def _generate(self, msgs, tree, env, emit, confirm, step, spoke_ack, prefix: str | None = None,
+                        action_next: bool = False):
         """One model call. The first action starts as soon as it is written; generation stops
         as soon as everything needed is written (on silent steps, right after the actions)."""
         loop = asyncio.get_running_loop()
@@ -420,8 +509,13 @@ class Agent:
         extra_kw = {"doubts": True} if self.inspect else {}
         if self.inspect:
             _emit(emit, {"type": "inspect_text", "step": step + 1, "text": prefix, "start": not forced})
+        t_sub = time.perf_counter()
+        # The HUD says "Reading the screen" until the first word comes out: on a new or big
+        # screen that's most of the wait, and the user saw only "Thinking".
+        _emit(emit, {"type": "state", "state": "reading", "step": step + 1})
         fut = asyncio.wrap_future(self.worker.submit(
             self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix,
+            **({"first_words": _ACTION_WORDS} if action_next else {}),
             checkpoint_before=prompt.checkpoints, **extra_kw))
         fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(q.put_nowait, None))
 
@@ -433,10 +527,15 @@ class Agent:
         speak = False
         first_line, first_done, rambling = prefix, False, False
         rest, rest_checked = "", False
+        wrote = False
+        self._held, ending = None, False
         while True:
             piece = await q.get()
             if piece is None:
                 break
+            if not wrote:
+                wrote = True
+                _emit(emit, {"type": "state", "state": "thinking", "step": step + 1})
             if self.inspect and not rambling:
                 _emit(emit, {"type": "inspect_text", "step": step + 1, "text": piece})
             if rambling:
@@ -478,7 +577,12 @@ class Agent:
                     # Speak the acknowledgement of the first step and any final reply.
                     speak = (step == 0 and not spoke_ack) or tool in ("answer", "ask_user") or \
                             (tool == "done" and step > 1)
-                    if tool in ("answer", "ask_user") and (val.get("text") or "").strip():
+                    if tool in ("done", "ask_user"):
+                        self._held = self._hold(val, tree)
+                    ending = tool == "done" and not self._held   # say it once it's checked
+                    if self._held:
+                        speak = False
+                    elif tool in ("answer", "ask_user") and (val.get("text") or "").strip():
                         # The answer/question written on the action line is the real content
                         # (the say: line after it is often just "Summarized it."): speak that.
                         _emit(emit, {"type": "speech_delta", "text": val["text"].strip()})
@@ -492,20 +596,29 @@ class Agent:
                 elif kind == "speech":
                     if not line_spoken:
                         speech_parts.append(val)
-                    if speak:
+                    if speak and not ending:
                         _emit(emit, {"type": "speech_delta", "text": val})
             if parser.complete or (parser.speech_started and parser.action is not None and not speak) \
                     or parser.n_actions > MAX_THEN + 1:
                 stop_evt.set()
         out, stats = await fut
+        # Time spent waiting for the model before this step could start: the read-ahead of the
+        # screen (started at key-down) still running. Was invisible: "Are you there?" took 8.3 s
+        # with 0.5 s of model time because Activity Monitor's screen was being read.
+        stats.marks["wait_ms"] = max(0.0, (time.perf_counter() - t_sub) * 1000 - stats.total_ms)
         if rambling:
             cut = first_line if len(first_line) <= WHY_MAX else _cut_reasoning(first_line)
             out2, stats2, final, act_task, speech = await self._generate(
-                msgs, tree, env, emit, confirm, step, spoke_ack, prefix=cut + "\n")
+                msgs, tree, env, emit, confirm, step, spoke_ack, prefix=cut + "\n", action_next=True)
             stats2.total_ms += stats.total_ms
             stats2.first_token_ms += stats.total_ms
             stats2.marks["reasoning_cut"] = True
             return cut[len(prefix):] + "\n" + out2, stats2, final, act_task, speech
+        if ending:
+            if not await self._finished(msgs):
+                self._held, speak = "the screen doesn't show that everything in the request has happened", False
+            elif speak:
+                _emit(emit, {"type": "speech_delta", "text": "".join(speech_parts)})
         if speak or line_spoken:
             _emit(emit, {"type": "speech_end"})
         return out, stats, (parser.final() if out else None), act_task, \
@@ -538,7 +651,8 @@ class Agent:
             _emit(emit, {"type": "action_planned", "action": a, "step": None,
                          "target": _target_name(tree, a.get("element_id"))})
             status, detail = await self._act(a, tree, env, emit, confirm)
-            done.append({"action": a, "status": status, "detail": detail, "target": _describe(tree, a.get("element_id"))})
+            el = tree.find(a["element_id"]) if a.get("element_id") is not None else None
+            done.append({"action": a, "status": status, "detail": detail, "role": el.role if el else None, "target": _describe(tree, a.get("element_id"))})
             if status != "ok":
                 return done, f"stopped; {left - 1} extra action(s) not run" if left > 1 else ""
             if a["tool"] == "type_submit" or _is_submit_key(a):
@@ -610,6 +724,11 @@ class Agent:
                              "request still isn't done, so it isn't working. Do something different (another " \
                              "element, the page's own search box, find, look) or ask_user"
 
+        if tool == "click" and el is not None and not el.name and self._typed and "unnamed" not in self._held_before:
+            self._held_before.add("unnamed")
+            return "repeat", f"not clicked: [{shown_id}] has no label, so nothing says it sends the text you typed. " \
+                            "Use key Enter, or look to see what it is"
+
         if tool in ("search", "create"):
             url = sites.search_url(action.get("text") or "") if tool == "search" else \
                 sites.new_url(action.get("text") or "")
@@ -658,6 +777,12 @@ class Agent:
             verdict = self.guard.check(action, tree)
         if verdict.blocked:
             return "blocked", verdict.reason
+        if tool == "quit_app":
+            other = self._other_app(action, tree)
+            if other and other[0] == "error":
+                return other
+            if other:
+                verdict = Verdict(needs_confirmation=True, reason=other[1])
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
             _emit(emit, {"type": "confirm_request", "reason": verdict.reason, "rect": rect})
@@ -696,7 +821,16 @@ class Agent:
         return ("ok" if ok else "error"), detail
 
 
+# "done" is held only when the model is this sure it isn't. Measured at every step of the 41 eval
+# tasks: 1 of 29 finished tasks held, 10 of 34 unfinished steps caught, the same anywhere from
+# 0.01 to 0.1. At 0.5 it held 8 finished ones and made the model redo (and undo) one of them.
+SURELY_NOT = 0.1
+
 WHY_MAX = 320  # characters of reasoning before it is cut (normal: median 75, 95% under 230)
+# What the line after a cut-short reasoning must start with. Asking again in words didn't work:
+# the model kept explaining ("The user wants to close AI tabs... I will first check...") until the
+# command failed with "I got confused".
+_ACTION_WORDS = tuple(sorted(TOOLS))
 _ACTION_START = re.compile(r"^\s*(%s)\b(?!:\s*$)" % "|".join(sorted(TOOLS, key=len, reverse=True)))
 
 
@@ -854,6 +988,32 @@ async def _wait_for_page(env, tree):
             break
         prev = text
     return tree
+
+
+_MORE = re.compile(r"more (interactive )?elements (below|above|outside)")
+_SEARCH_ROLES = {"searchfield", "searchbox"}
+
+
+def _names(tree) -> list[str]:
+    return [e.name for e in getattr(tree, "elements", {}).values() if e.name] + _unnumbered_lines(tree)
+
+
+def _named(app: str, said: str) -> float:
+    """How much of an app's name was said: "quit chrome" says half of "Google Chrome"."""
+    w = re.findall(r"\w+", re.sub(r"['’]", "", said.lower()))
+    heard = {*w, *(a + b for a, b in zip(w, w[1:]))}   # "what's app"
+    name = re.findall(r"\w+", app.lower())
+    return sum(x in heard for x in name) / len(name) if name else 0.0
+
+
+def _field_with(tree, text: str):
+    """The field that holds this typed text (fields show long text shortened with …)."""
+    for e in getattr(tree, "elements", {}).values():
+        v = _norm(e.value)
+        core = v.strip("… ")
+        if v and (text in v or ("…" in v and core and core in text)):
+            return e
+    return None
 
 
 def _norm(text) -> str:

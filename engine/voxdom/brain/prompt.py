@@ -286,6 +286,12 @@ def format_did(history: list[dict]) -> str:
     return "; ".join(out[-8:])
 
 
+def finished_question(msgs: list[dict]) -> list[dict]:
+    """The same prompt, asking only whether the request is done (see Agent._finished)."""
+    return msgs[:-1] + [dict(msgs[-1], content=msgs[-1]["content"] + "\nBefore finishing, look at the screen: has "
+                             "everything in the request visibly happened? Answer yes or no.")]
+
+
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
@@ -313,7 +319,8 @@ def checkpoints(text: str) -> list[int]:
 
 
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,
-                 extra: str | None = None, memory: str | None = None, changes: str | None = None) -> str:
+                 extra: str | None = None, memory: str | None = None, changes: str | None = None,
+                 heard: list[tuple[str, str]] = ()) -> str:
     parts = ["Earlier in this conversation (oldest first):", memory, ""] if memory else []
     parts += ["Screen:", screen]
     if selection:
@@ -330,11 +337,14 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
                      "screen now (element numbers above are still valid):\n"
                      + changes if changes else "Screen now: the same as the Screen above.")
     parts.append(f"Request: {request}")
+    # After the request, so the screen read while the user talks can still be used.
+    parts += [f'(speech recognition heard "{h}", which sounds like "{n}" on this screen)' for h, n in heard]
     return "\n".join(parts)
 
 
 def build(request: str, screen: str, history: list[dict], selection: str | None = None,
-          extra: str | None = None, memory: str | None = None, changes: str | None = None) -> list[dict]:
+          extra: str | None = None, memory: str | None = None, changes: str | None = None,
+          heard: list[tuple[str, str]] = ()) -> list[dict]:
     return system_messages() + [{"role": "user", "content": user_message(request, screen, history, selection, extra,
-                                                                         memory, changes)}]
+                                                                         memory, changes, heard)}]
 

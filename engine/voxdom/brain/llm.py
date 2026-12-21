@@ -250,13 +250,43 @@ class LLM:
         return {"text": dec(r.token), "p": round(p, 3),
                 "alts": [{"text": dec(i), "p": round(q, 3)} for q, i in alts if q >= 0.01]}
 
+    def _starts_with(self, words: tuple[str, ...]):
+        """A logits processor that only lets the first generated token begin one of `words`."""
+        if not words:
+            return None
+        import mlx.core as mx
+        cache = self.__dict__.setdefault("_first_ids", {})
+        if words not in cache:
+            ids = {self.tokenizer.encode(w, add_special_tokens=False)[0] for w in words}
+            cache[words] = mx.array(sorted(ids))
+        ids = cache[words]
+        calls = [0]
+
+        def first_only(_tokens, logits):
+            calls[0] += 1
+            if calls[0] > 1:
+                return logits
+            allowed = mx.full(logits.shape, -mx.inf, dtype=logits.dtype)
+            allowed[..., ids] = 0
+            return logits + allowed
+        return [first_only]
+
+    def yes(self, messages: list[dict], checkpoint_before=None) -> float:
+        """How likely the answer to a yes/no question is yes, for a prompt that was just read
+        (~0.2 s: one token)."""
+        out, st = self.stream(messages, max_tokens=1, first_words=("yes", "no"), checkpoint_before=checkpoint_before)
+        p = st.marks.get("first_p", 1.0)
+        return p if out.strip().lower() == "yes" else 1 - p
+
     def stream(self, messages: list[dict], max_tokens: int = 200,
                temperature: float = 0.0, use_prefix: bool = True,
                on_text: Callable[[str], None] | None = None,
                stop: Callable[[], bool] | None = None, prefix: str = "",
-               checkpoint_before: str | None = None, doubts: bool = False) -> tuple[str, GenStats]:
+               checkpoint_before: str | None = None, doubts: bool = False,
+               first_words: tuple[str, ...] = ()) -> tuple[str, GenStats]:
         """Generate synchronously (call from the MLX thread). `on_text` gets each new piece.
-        `prefix` is text the answer must start with (part of the prompt, not returned)."""
+        `prefix` is text the answer must start with (part of the prompt, not returned).
+        `first_words`: the answer must start with one of these (its first token is restricted)."""
         from mlx_lm import stream_generate
         from mlx_lm.models.cache import make_prompt_cache
         from mlx_lm.sample_utils import make_sampler
@@ -287,10 +317,14 @@ class LLM:
             unsure: list[dict] = []
             for r in stream_generate(self.model, self.tokenizer, prompt=suffix, max_tokens=max_tokens,
                                      sampler=make_sampler(temp=temperature),
+                                     logits_processors=self._starts_with(first_words),
                                      prompt_cache=cache):
                 if first:
                     st.first_token_ms = (time.perf_counter() - t0) * 1000
                     st.prefill_ms = st.first_token_ms
+                    if first_words:
+                        import mlx.core as mx
+                        st.marks["first_p"] = float(mx.exp(r.logprobs[r.token]).item())
                     first = False
                 if doubts and r.logprobs is not None and len(unsure) < self.MAX_DOUBTS:
                     d = self._doubt(r)
