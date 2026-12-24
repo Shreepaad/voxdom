@@ -67,7 +67,7 @@ async def cmd_eval(args) -> int:
     from .brain.agent import Agent
     from .brain.notes import Notes
     from .brain.memory import Memory
-    from .brain.llm import DEFAULT_MODEL, LLM, MLXWorker
+    from .brain.llm import DEFAULT_MODEL, MLXWorker, load_llm
     from .browser import actions as A
     from .browser.session import BrowserSession
 
@@ -86,7 +86,7 @@ async def cmd_eval(args) -> int:
     else:
         worker = MLXWorker.get()
         model = args.model or DEFAULT_MODEL
-        llm = await asyncio.wrap_future(worker.submit(LLM, model))
+        llm = await asyncio.wrap_future(worker.submit(load_llm, model))
         agent = Agent(llm, worker=worker)
         # Not the user's own: eval traces don't belong in their logs, nor their notes in an eval.
         home = ROOT / "bench" / "out" / "eval-home"

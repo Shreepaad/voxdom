@@ -16,7 +16,7 @@ import traceback
 
 from ..brain import dictation, prompt
 from ..brain.agent import Agent
-from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
+from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker, load_llm
 from ..brain.memory import Memory
 from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
@@ -97,10 +97,14 @@ class Engine:
 
     async def load(self) -> None:
         t0 = time.perf_counter()
-        self.llm = await self._mlx(LLM, self.model_id)
+        try:
+            self.llm = await self._mlx(load_llm, self.model_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: %s; running the model with MLX instead", type(e).__name__, e)
+            self.llm = await self._mlx(LLM, self.model_id)
         self.agent = Agent(self.llm, worker=self.worker)
         await self.agent.warm()
-        log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
+        log.info("LLM %s (%s) ready in %.1fs", self.model_id, type(self.llm).__name__, time.perf_counter() - t0)
         if self.vision_enabled:
             from ..vision.vlm import Vision
             self.vision = Vision(self.worker)  # loads lazily on first use

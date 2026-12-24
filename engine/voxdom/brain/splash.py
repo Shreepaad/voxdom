@@ -1,0 +1,257 @@
+"""The same LLM interface as llm.py, with Splash (github.com/incoai/splash) running the model.
+
+Optional: scripts/get-splash.sh downloads it, then "llm": "splash" in ~/.voxdom/config.json (or
+VOXDOM_LLM=splash) turns it on. Splash is a separate program that Voxdom starts and stops. It
+listens on a socket file only this user can open, and keeps nothing on disk.
+
+Splash keeps the state of the model at the end of every prompt it was sent, so what llm.py does
+with saved states is done here by sending the start of a prompt on its own first."""
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import math
+import os
+import select
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from .llm import DEFAULT_MODEL, LLM, GenStats, _stopped
+
+log = logging.getLogger("voxdom.splash")
+HOME = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom"))
+DIR = Path(os.environ.get("VOXDOM_SPLASH", Path.home() / ".voxdom" / "splash"))
+VERSION = "1.9.1"
+START_S, ANSWER_S = 180, 120
+OPTIONS = ["--language-only", "--offline", "--no-webui", "--idle-release", "off", "--max-context", "64K",
+           "--max-memory", "28G",
+           "--max-cache-disk", "0",   # what was on your screen never goes to the disk
+           # Exact numbers for what was read. With the default (8 bits) some answers changed: it typed
+           # an email before the compose window was open.
+           "--kv-format", "bf16", "--cached-states", "exact"]
+
+
+class _Conn(http.client.HTTPConnection):
+    def __init__(self, path: Path):
+        super().__init__("localhost", timeout=ANSWER_S)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.path))
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+class SplashLLM(LLM):
+    MAX_HEADS = 12
+
+    def __init__(self, model_id: str = DEFAULT_MODEL):
+        from mlx_lm.utils import _download, load_tokenizer
+        self.model_id = model_id
+        self.files = Path(_download(model_id))
+        self.tokenizer = load_tokenizer(self.files)
+        self.socket = DIR / f"{os.getpid()}.sock"
+        self.proc: subprocess.Popen | None = None
+        self._heads: list[list[int]] = []   # starts of prompts Splash was sent on their own, newest first
+        self._lock = threading.Lock()
+        self._start_server()
+
+    # ---------------------------------------------------------------- the program
+
+    def _start_server(self) -> None:
+        app = DIR / f"splash-{VERSION}-arm64-macos26"
+        python, draft = app / "python" / "bin" / "python3", DIR / "draft"
+        if not python.exists() or not (draft / "model.safetensors").exists():
+            raise FileNotFoundError("Splash isn't downloaded: run scripts/get-splash.sh")
+        for old in DIR.glob("*.sock*"):   # left by a Voxdom that was killed
+            if not _alive(int(old.name.split(".")[0])):
+                old.unlink(missing_ok=True)
+        (DIR / "home").mkdir(exist_ok=True)
+        (HOME / "logs").mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, HOME=str(DIR / "home"), HF_HUB_OFFLINE="1", PYTHONPATH=str(app))
+        cmd = [str(python), "-s", "-P", str(Path(__file__).with_name("splash_addon.py")), "serve",
+               "--model", "voxdom/model", "--model-dir", str(self.files), "--draft-model", str(draft),
+               # The port only names its lock file: with a socket file nothing listens on it.
+               "--host", f"unix:{self.socket}", "--port", str(20000 + os.getpid() % 40000), *OPTIONS]
+        # Its log has counts and times, never what was asked or answered.
+        with open(HOME / "logs" / "splash.log", "w") as out:
+            self.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+        self._heads.clear()
+        end = time.monotonic() + START_S
+        while time.monotonic() < end and self.proc.poll() is None:
+            try:
+                c = _Conn(self.socket)
+                c.request("GET", "/ready")
+                if c.getresponse().status == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.25)
+        self.close()
+        raise RuntimeError("Splash didn't start (see logs/splash.log)")
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(20)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def _post(self, path: str, body: dict, stop=None):
+        """The connection and the answer once it starts. Closing the connection cancels the request."""
+        for again in (True, False):
+            c = _Conn(self.socket)
+            try:
+                c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                while not select.select([c.sock], [], [], 0.02)[0]:
+                    if _stopped(stop):
+                        c.close()
+                        raise _Cancelled
+                r = c.getresponse()
+            except (OSError, http.client.HTTPException):
+                c.close()
+                if not again or self.proc.poll() is None:
+                    raise
+                log.warning("Splash stopped by itself; starting it again")
+                self._start_server()
+                continue
+            if r.status != 200:
+                message = r.read(500)
+                c.close()
+                raise RuntimeError(f"Splash refused a request ({r.status}): {message!r}")
+            return c, r
+
+    def _score(self, toks: list[int], options: list[int], stop=None) -> tuple[list[float], int]:
+        """How likely each option is as the next token, compared to the others. Also (tokens reused)."""
+        c, r = self._post("/voxdom/score", {"prompt": toks, "options": options}, stop)
+        d = json.loads(r.read())
+        c.close()
+        top = max(d["logits"])
+        e = [math.exp(x - top) for x in d["logits"]]
+        return [x / sum(e) for x in e], d["cached_tokens"]
+
+    # ---------------------------------------------------------------- reading ahead
+
+    def _read(self, toks: list[int], stop=None) -> int:
+        """Have Splash read the start of a prompt and keep the state there. Returns the tokens read."""
+        if toks in self._heads:
+            return 0
+        _, cached = self._score(toks, [0, 1], stop)
+        self._heads.insert(0, toks)
+        del self._heads[self.MAX_HEADS:]
+        return len(toks) - cached
+
+    def _read_points(self, text: str, toks: list[int], marker, stop=None) -> int:
+        points = (marker(text) if callable(marker) else [text.rfind(marker)]) if marker else []
+        n = 0
+        for i in sorted(p for p in points if p and p > 0):
+            head = self.encode(text[:i])
+            if len(head) < len(toks) and toks[: len(head)] == head:   # tokens split cleanly there
+                n += self._read(head, stop)
+        return n
+
+    def warm_prefix(self, prefix_messages: list[dict]) -> int:
+        toks = self.encode(self._prefix_text(prefix_messages))
+        self._read(toks)
+        return len(toks)
+
+    def prefill_screen(self, messages: list[dict], checkpoint_before=None, stop=None) -> int:
+        full = self.render(messages)
+        text = full[: full[: full.index(self.SENTINEL)].rfind("\n") + 1]
+        if not text or _stopped(stop):
+            return 0
+        toks = self.encode(text)
+        with self._lock:
+            try:
+                return self._read_points(text, toks, checkpoint_before, stop) + self._read(toks, stop)
+            except _Cancelled:
+                return 0
+
+    # ---------------------------------------------------------------- generation
+
+    def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
+        yes, no = self.encode("yes")[0], self.encode("no")[0]
+        before, after = self.render(messages).split(slot)
+        with self._lock:
+            self._read(self.encode(before))
+            scores = [self._score(self.encode(before) + self.encode(" ".join(i.split()) + after), [yes, no])[0]
+                      for i in items]
+        return [y > n for y, n in scores]
+
+    def stream(self, messages: list[dict], max_tokens: int = 200, on_text=None, stop=None, prefix: str = "",
+               checkpoint_before=None, doubts: bool = False,
+               first_words: tuple[str, ...] = ()) -> tuple[str, GenStats]:
+        """See LLM.stream. `doubts` stays empty: Splash doesn't say how sure it was of each word."""
+        with self._lock:
+            st, t0, out = GenStats(), time.perf_counter(), []
+
+            def add(piece: str):
+                if not out:
+                    st.first_token_ms = (time.perf_counter() - t0) * 1000
+                    piece = piece.removeprefix(" ")   # as mlx-lm does
+                out.append(piece)
+                if on_text:
+                    on_text(piece)
+
+            text = self.render(messages) + prefix
+            toks = self.encode(text)
+            st.prompt_tokens = len(toks)
+            conn = None
+            try:
+                new = self._read_points(text, toks, checkpoint_before, stop)
+                if first_words:
+                    ids = sorted({self.encode(w)[0] for w in first_words})
+                    ps, cached = self._score(toks, ids, stop)
+                    st.marks["first_p"] = max(ps)
+                    first = ids[ps.index(max(ps))]
+                    st.cached_tokens, st.gen_tokens = cached - new, 1
+                    toks, max_tokens = toks + [first], max_tokens - 1
+                    add(self.tokenizer.decode([first]))
+                if max_tokens > 0:
+                    conn, r = self._post("/v1/completions", {
+                        "model": "voxdom/model", "prompt": toks, "max_tokens": max_tokens, "temperature": 0,
+                        "stream": True, "stream_options": {"include_usage": True}}, stop)
+                    for line in r:
+                        if not line.startswith(b"data: {"):
+                            continue
+                        d = json.loads(line[6:])
+                        if d.get("error"):
+                            raise RuntimeError(f"Splash: {d['error']}")
+                        if d.get("usage"):
+                            st.gen_tokens += d["usage"]["completion_tokens"]
+                            if not first_words:
+                                cached = (d["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                                st.cached_tokens = max(0, cached - new)
+                        for ch in d.get("choices") or []:
+                            if ch.get("text"):
+                                add(ch["text"])
+                        if _stopped(stop):
+                            raise _Cancelled
+            except _Cancelled:
+                st.marks["stopped_early"] = True
+                if not st.gen_tokens:
+                    st.gen_tokens = len(self.encode("".join(out)))
+            finally:
+                if conn is not None:
+                    conn.close()
+            st.total_ms = (time.perf_counter() - t0) * 1000
+            return "".join(out), st

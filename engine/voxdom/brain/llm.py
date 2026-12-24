@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import json
 import os
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 DEFAULT_MODEL = os.environ.get("VOXDOM_MODEL", "mlx-community/Qwen3.6-35B-A3B-4bit")
@@ -109,18 +111,20 @@ class LLM:
 
     # ---------------------------------------------------------------- prefix cache
 
-    def warm_prefix(self, prefix_messages: list[dict]) -> int:
-        """Prefill the static prefix once. Returns its token count."""
-        import mlx.core as mx
-        from mlx_lm.models.cache import make_prompt_cache
+    def _prefix_text(self, prefix_messages: list[dict]) -> str:
         # Render the prefix as it appears inside a full conversation (templates
         # treat the final assistant turn specially), then cut before the next user turn.
         sentinel = "\u2063VOXDOM_SENTINEL\u2063"
         full = self.render(prefix_messages + [{"role": "user", "content": sentinel}])
         head = full[: full.index(sentinel)]
         cut = head.rfind("<|im_end|>")
-        text = head[: cut + len("<|im_end|>\n")] if cut >= 0 else head
-        toks = self.encode(text)
+        return head[: cut + len("<|im_end|>\n")] if cut >= 0 else head
+
+    def warm_prefix(self, prefix_messages: list[dict]) -> int:
+        """Prefill the static prefix once. Returns its token count."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import make_prompt_cache
+        toks = self.encode(self._prefix_text(prefix_messages))
         cache = make_prompt_cache(self.model)
         step = 512
         for i in range(0, len(toks), step):
@@ -348,3 +352,21 @@ class LLM:
             if last is not None:
                 st.gen_tokens = last.generation_tokens
             return "".join(out), st
+
+
+def load_llm(model_id: str = DEFAULT_MODEL) -> LLM:
+    """The model, run by MLX in this process, or by Splash if VOXDOM_LLM or "llm" in config.json says so."""
+    if engine_name() != "splash":
+        return LLM(model_id)
+    from .splash import SplashLLM
+    return SplashLLM(model_id)
+
+
+def engine_name() -> str:
+    if name := os.environ.get("VOXDOM_LLM"):
+        return name
+    try:
+        config = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "config.json"
+        return json.loads(config.read_text()).get("llm") or "mlx"
+    except (OSError, ValueError, AttributeError):
+        return "mlx"

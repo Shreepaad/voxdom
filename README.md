@@ -77,6 +77,7 @@ cd ../daemon && swift build
 
 Environment variables:
 - `VOXDOM_MODEL` (default `mlx-community/Qwen3.6-35B-A3B-4bit`, ~21 GB; `mlx-community/Qwen3.5-4B-4bit` uses ~4 GB)
+- `VOXDOM_LLM=splash` (or `"llm": "splash"` in `~/.voxdom/config.json`): run the same model with [Splash](https://github.com/incoai/splash) instead of MLX. Optional and faster; get it first with `./scripts/get-splash.sh`. If it can't start, MLX is used.
 
 ## Privacy
 
