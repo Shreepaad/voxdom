@@ -43,7 +43,7 @@ On first launch, grant Voxdom these in **System Settings → Privacy & Security*
 
 The Voxdom menu-bar icon → **Permissions** shows what is currently granted.
 
-**Use:** hold **Right Option**, speak, release. **Esc** stops. When it asks to confirm a risky action (Send, Delete, Buy, or a terminal command that changes things), press **Return** or say "yes"; press **Esc** or say "no".
+**Use:** hold **Right Option**, speak, release. **Esc** stops. When it asks to confirm a risky action (Send, Delete, Buy, or a terminal command that changes things), press **Return** or say "yes"; press **Esc** or say "no". Saying something else ("no, send it to Omar instead") cancels it and does that. Hold **Shift + Right Option** to dictate: what you say is written at the cursor. "Remember that …" keeps something for next time.
 
 ### Browser mode (faster and richer for web pages)
 
@@ -63,7 +63,7 @@ uv run voxdom ask --local "reply to Priya"  # run the agent in-process (typed)
 uv run voxdom engine                        # run the engine server
 uv run voxdom ask "open the issues tab"     # send to a running engine
 uv run voxdom ask --app Notes "new note"    # native app (needs the daemon running)
-uv run voxdom eval                          # 30-task eval (needs debug Chrome + test server below)
+uv run voxdom eval                          # the local eval tasks (needs debug Chrome + test server below)
 python -m http.server 8765 -d ../eval/sites # test sites for the eval
 uv run pytest -q
 
@@ -75,12 +75,9 @@ cd ../daemon && swift build
 
 Environment variables:
 - `VOXDOM_MODEL` (default `mlx-community/Qwen3.6-35B-A3B-4bit`, ~21 GB; `mlx-community/Qwen3.5-4B-4bit` uses ~4 GB)
-- `VOXDOM_VOICE`: Kokoro voice, default `af_heart`
-- `VOXDOM_STT`: speech-to-text model, default `mlx-community/parakeet-tdt-0.6b-v3`
-- `VOXDOM_TRACE_SCREENS=1`: also log the screen the model saw at each step (in `~/.voxdom/logs`)
 
 ## Privacy
 
 - **Models:** run locally. The engine runs with `HF_HUB_OFFLINE=1`.
-- **Logs:** request traces are stored in `~/.voxdom/logs`. Password field values are never read or logged.
+- **Logs:** request traces (what you asked, the actions, timings) are stored in `~/.voxdom/logs`; page text and answers about it are not saved. Password field values are never read or logged.
 - **Debug Chrome:** its DevTools port listens on 127.0.0.1 only, but any local process can control that browser while it runs.

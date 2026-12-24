@@ -24,6 +24,7 @@ public final class AXSnapshot {
     public let pid: pid_t
     public let app: String
     public let window: String
+    public var url = ""   // the web page shown in the window, if any
     public var lines: [String] = []
     public var elements: [Int: AXElementInfo] = [:]
     public var refs: [Int: AXUIElement] = [:]
@@ -44,7 +45,7 @@ public final class AXSnapshot {
         for (k, v) in elements {
             if let d = try? enc.encode(v), let o = try? JSONSerialization.jsonObject(with: d) { els[String(k)] = o }
         }
-        return ["pid": Int(pid), "app": app, "window": window, "lines": lines, "elements": els,
+        return ["pid": Int(pid), "app": app, "window": window, "url": url, "lines": lines, "elements": els,
                 "nodes": nodeCount, "ms": ms, "timings": timings]
     }
 }
@@ -59,6 +60,7 @@ public final class AXScraper {
     public var maxTextLines = 60
     public private(set) var last: AXSnapshot?
     var shortcutCache: [pid_t: (Date, [String])] = [:]
+    var allShortcutCache: [pid_t: (Date, [String])] = [:]
     /// Each element's AX action list, remembered between reads of the same app: asking the app
     /// costs one call per element (1-2 s on big screens) and the list doesn't change. Values,
     /// focus and states are still read fresh every time. Reset on app switch and every 30 s.
@@ -281,6 +283,8 @@ public final class AXScraper {
         var actionChecks = 0
         var actionSeconds: TimeInterval = 0
         var actionHits = 0
+        var inChoices = false   // inside a list to choose from (an open dropdown)
+        var inItems = false     // inside a list whose items are plain groups (Messages' conversations)
 
         /// AXUIElementCopyActionNames costs one call to the app per element: cap how many.
         mutating func actionNames(_ el: AXUIElement) -> [String] {
@@ -319,7 +323,9 @@ public final class AXScraper {
                 // Huge lists: only the rows the user can see.
                 let visible = AX.elements(el, kAXVisibleRowsAttribute)
                 if !visible.isEmpty {
-                    let rest = children.filter { c in AX.string(c, kAXRoleAttribute) != "AXRow" }
+                    let all = Set(AX.elements(el, kAXRowsAttribute))
+                    let rest = children.filter { c in all.isEmpty ? AX.string(c, kAXRoleAttribute) != "AXRow" : !all.contains(c) }
+                    offscreen += max(0, (all.isEmpty ? children.count - rest.count : all.count) - visible.count)
                     children = rest + visible
                 }
             }
@@ -356,10 +362,18 @@ public final class AXScraper {
             if AXScraper.skipRoles.contains(n.role) { return }
             let vis = visible(n.frame, clip)
 
-            if n.role == "AXWebArea", let page = scraper.skipPage,
-               AXScraper.samePage(AX.valueText(AX.attr(el, kAXURLAttribute)) ?? "", n.name, page) { return }
+            if n.role == "AXWebArea" {
+                let url = AX.valueText(AX.attr(el, kAXURLAttribute)) ?? ""
+                // The first is the page itself; those inside it are its frames.
+                if snap.url.isEmpty, !systemDialog, vis != false, url.hasPrefix("http") { snap.url = url }
+                if let page = scraper.skipPage, AXScraper.samePage(url, n.name, page) { return }
+            }
 
-            if n.role == "AXStaticText" {
+            // A dropdown's options come as plain text in Chromium browsers, with only "press" to tell
+            // them apart. (Not all text: anything inside a clickable area says it can be pressed.)
+            if n.role == "AXStaticText", inChoices, vis == false { offscreen += 1; return }
+            let isChoice = n.role == "AXStaticText" && inChoices && vis == true && AXScraper.isActionable(actionNames(el))
+            if n.role == "AXStaticText", !isChoice {
                 if !inWidget, vis != false, let s = AX.valueText(n.value) ?? (n.name.isEmpty ? nil : n.name), !s.isEmpty {
                     textBuf.append(s)
                 }
@@ -372,11 +386,11 @@ public final class AXScraper {
                 for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: true, ctx: ctx) }
                 return
             }
-            let maybe = (n.role == "AXGroup" || n.role == "AXImage" || n.role == "AXStaticText") && !inWidget && vis == true
+            let maybe = isChoice || ((n.role == "AXGroup" || n.role == "AXImage") && !inWidget && vis == true)
             let rawActs = maybe ? actionNames(el) : []
             if maybe, AXScraper.isActionable(rawActs) {
                 // Not a control by role, but it does something (a clickable group, an image with a
-                // menu, text that opens something): number it like any control.
+                // menu, an option in a list): number it like any control.
                 flush(indent)
                 guard snap.elements.count < scraper.maxElements else { dropped += 1; return }
                 let id = snap.elements.count + 1
@@ -388,7 +402,7 @@ public final class AXScraper {
                 if !n.enabled { states.append("disabled") }
                 if n.selected { states.append("selected") }
                 if let e = n.expanded { states.append(e ? "expanded" : "collapsed") }
-                var info = AXElementInfo(id: id, role: AXScraper.shortRole(n.role), name: label.clipped(80), value: nil,
+                var info = AXElementInfo(id: id, role: isChoice ? "option" : inItems && !label.isEmpty ? "row" : AXScraper.shortRole(n.role), name: label.clipped(80), value: nil,
                                          states: states, context: nil,
                                          bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
                                          sensitive: false, options: nil)
@@ -397,6 +411,10 @@ public final class AXScraper {
                 snap.refs[id] = el
                 pending.append((id, ctx.last))
                 lines.append(String(repeating: "  ", count: indent) + Self.fmt(info))
+                if isChoice { return }
+                let outer = (inChoices, inItems)
+                (inChoices, inItems) = (false, false)   // text inside a control is its label, not an option
+                defer { (inChoices, inItems) = outer }
                 for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: ctx + [el]) }
                 flush(indent + 1)
                 return
@@ -422,7 +440,7 @@ public final class AXScraper {
                 let secure = n.subrole == "AXSecureTextField"
                 if secure { short = "passwordfield" }
                 var label = n.name
-                if n.role == "AXRow" || label.isEmpty { label = label.isEmpty ? firstText(n.children) : label }
+                if n.role == "AXRow" || label.isEmpty { label = label.isEmpty ? (n.role == "AXRow" ? Self.rowText(n.children) : firstText(n.children)) : label }
                 if label.isEmpty { label = otherLabel(n) }
                 if n.role == "AXRow" && label.isEmpty {
                     for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: inWidget, ctx: ctx) }
@@ -457,7 +475,7 @@ public final class AXScraper {
                 }
                 if secure { states.append("password") }
                 if systemDialog { states.append("system-dialog") }
-                var info = AXElementInfo(id: id, role: short, name: label.clipped(80), value: value, states: states,
+                var info = AXElementInfo(id: id, role: short, name: label.clipped(n.role == "AXRow" ? Self.rowRoom : 80), value: value, states: states,
                                          context: nil, bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
                                          sensitive: secure, options: nil)
                 if n.role == "AXPopUpButton" { info.options = nil }
@@ -472,7 +490,11 @@ public final class AXScraper {
                     lines.append(contentsOf: visibleLines.map { pad + "| " + $0 })
                 }
                 // Look inside widgets only for nested widgets (e.g. buttons inside a row).
-                for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: ctx) }
+                let outer = (inChoices, inItems)
+                (inChoices, inItems) = (false, false)
+                defer { (inChoices, inItems) = outer }
+                let inner = n.role == "AXRow" ? ctx + [el] : ctx   // a row's buttons say which row they're in
+                for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: inner) }
                 flush(indent + 1)
                 return
             }
@@ -484,6 +506,13 @@ public final class AXScraper {
             var childClip = clip
             if ["AXScrollArea", "AXWindow", "AXSheet", "AXSplitGroup"].contains(n.role), let f = n.frame, f.width > 0 {
                 childClip = clip.map { $0.intersection(f) } ?? f
+            }
+            let outer = (inChoices, inItems)
+            defer { (inChoices, inItems) = outer }
+            if AXScraper.holdsItems(role: n.role, subrole: n.subrole) { inItems = true }
+            if n.role == "AXList", AXScraper.isChoiceList(subrole: n.subrole) {
+                inChoices = true   // its items' positions run on past its own scrolled box
+                if let f = n.frame, f.width > 0 { childClip = clip.map { $0.intersection(f) } ?? f }
             }
             var sub = indent
             var isSection = false
@@ -540,7 +569,13 @@ public final class AXScraper {
         }
 
         /// Concatenated text under some nodes (for unlabeled rows and context labels).
-        func firstText(_ els: [AXUIElement], budget: Int = 60) -> String {
+        func firstText(_ els: [AXUIElement], budget: Int = 60) -> String { Self.text(els, budget: budget) }
+
+        /// A row's name: room for more than who and when, so two mails from one sender differ.
+        static let rowRoom = 100
+        static func rowText(_ els: [AXUIElement]) -> String { text(els, budget: rowRoom) }
+
+        static func text(_ els: [AXUIElement], budget: Int) -> String {
             var out: [String] = []
             var stack = Array(els.reversed())
             var seen = 0

@@ -1,4 +1,4 @@
-from voxdom.speech.tts import ClauseChunker
+from voxdom.speech import ClauseChunker
 
 
 def test_sentence_split_streaming():

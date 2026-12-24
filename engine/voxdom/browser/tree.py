@@ -23,7 +23,6 @@ INTERACTIVE = {
     "treeitem", "ListBoxOption", "MenuItem", "PopUpButton", "ToggleButton", "textField",
     "DisclosureTriangle", "colorwell", "Date", "DateTime", "InputTime",
 }
-# Roles whose descendants are never shown separately (their name already says it).
 # Containers rendered as an indented header line.
 SECTIONS = {"dialog", "alertdialog", "menu", "menubar", "listbox", "toolbar", "tablist",
             "navigation", "form", "alert", "tree", "grid", "search"}
@@ -40,11 +39,15 @@ BLOCKS = {"paragraph", "listitem", "cell", "gridcell", "row", "columnheader", "r
 CLIPPERS = {"generic", "list", "grid", "listbox", "tree", "main", "region", "navigation",
             "complementary", "menu", "dialog", "table", "rowgroup", "document", "article"}
 CITATION = re.compile(r"^\[(\d+|[a-z]|note \d+|citation needed)\]$")
+_CLIPPED_AWAY = re.compile(r"rect\(0px,? 0px,? 0px,? 0px\)|.*\|inset\((50|100)%")
 SKIP = {"InlineTextBox", "ListMarker", "LineBreak"}
 STATE_PROPS = ("focused", "checked", "pressed", "expanded", "selected", "disabled", "required",
                "invalid", "readonly", "haspopup", "multiselectable")
 
 MAX_ELEMENTS = 150
+# What opens on top of the page often comes last in it: it's kept when the page alone fills the limit.
+IN_FRONT = {"dialog": 1, "alertdialog": 1, "menu": 2, "listbox": 2}
+MAX_IN_FRONT = 100   # of those, so an endless menu leaves some of the page
 MAX_TEXT_LINES = 70
 MAX_TEXT = 100
 MAX_NAME = 80
@@ -73,8 +76,6 @@ class TreeSnapshot:
     lines: list[str]
     elements: dict[int, Element]
     timings: dict[str, float] = field(default_factory=dict)
-    above: int = 0
-    below: int = 0
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -117,7 +118,8 @@ async def fetch_raw(page: Page) -> dict:
 
     ax_task = asyncio.gather(*(ax_for(f) for f in frame_ids))
     snap_task = page.send("DOMSnapshot.captureSnapshot", {
-        "computedStyles": ["visibility", "opacity"], "includeDOMRects": True})
+        "computedStyles": ["visibility", "opacity", "overflow-x", "overflow-y", "clip", "clip-path"],
+        "includeDOMRects": True})
     ax_frames, snap = await asyncio.gather(ax_task, snap_task)
     t1 = time.perf_counter()
     info = await page.evaluate("[location.href, document.title]")
@@ -145,7 +147,6 @@ class DomIndex:
     def __init__(self, snap: dict, scroll_x: float, scroll_y: float, dpr: float = 1.0):
         self.strings = snap["strings"]
         self.info: dict[int, dict] = {}
-        self.frame_offsets: dict[str, tuple[float, float]] = {}
         docs = snap["documents"]
         s = self.strings
         # Document offsets: a child document is placed at its <iframe>'s box.
@@ -165,20 +166,22 @@ class DomIndex:
                 if b and dpr != 1.0:
                     b = [v / dpr for v in b]
                 st = styles_by_node.get(ni)
-                hidden = False
+                hidden, cuts, closed = False, True, False
                 if st:
                     vals = [s[x] if x >= 0 else "" for x in st]
                     hidden = (len(vals) > 0 and vals[0] == "hidden") or (len(vals) > 1 and vals[1] == "0")
+                    if len(vals) > 5:
+                        cuts = vals[2:4] != ["visible", "visible"]   # what sticks out of it isn't shown
+                        # Laid out at full size but nothing of it is drawn: a closed dropdown's list.
+                        closed = bool(b and b[2] > 4 and b[3] > 4 and _CLIPPED_AWAY.match(f"{vals[4]}|{vals[5]}"))
                 self.info[bid] = {
                     "bounds": [b[0] + ox - scroll_x, b[1] + oy - scroll_y, b[2], b[3]] if b else None,
                     "attrs": attrs, "clickable": ni in clickable, "hidden": hidden,
+                    "cuts": cuts, "closed": closed,
                     "tag": s[nodes["nodeName"][ni]],
                 }
                 if ni in content_doc and b:
                     doc_offset[content_doc[ni]] = (b[0] + ox, b[1] + oy)
-            fid = s[d["frameId"]] if d.get("frameId", -1) >= 0 else None
-            if fid:
-                self.frame_offsets[fid] = doc_offset.get(di, (0.0, 0.0))
 
     def get(self, bid: int | None) -> dict | None:
         return self.info.get(bid) if bid is not None else None
@@ -203,7 +206,8 @@ def _intersects(b, vp) -> bool:
     return w > 0 and h > 0 and x < vp[2] and y < vp[3] and x + w > 0 and y + h > 0
 
 
-def build(raw: dict, target_id: str = "") -> TreeSnapshot:
+def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeSnapshot:
+    """`keep`: nodes that get their number whatever comes before them (see the end)."""
     m = raw["metrics"]["cssVisualViewport"]
     vp = (0.0, 0.0, float(m["clientWidth"]), float(m["clientHeight"]))
     lv, clv = raw["metrics"].get("layoutViewport", {}), raw["metrics"].get("cssLayoutViewport", {})
@@ -234,8 +238,10 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
     elements: dict[int, Element] = {}
     pending_ctx: list[tuple[Element, dict | None]] = []
     text_buf: list[str | Element] = []   # plain text segments and inline links
-    counts = {"text": 0, "above": 0, "below": 0, "dropped": 0}
+    counts = {"text": 0, "above": 0, "below": 0, "dropped": 0, "kept": 0}
     focused_id: list[int] = []
+    front = 0   # inside something of IN_FRONT
+    seen: list[tuple[int, str]] = []   # (how far in front, node) of everything that asked for a number
 
     def flush(indent: int):
         if not text_buf:
@@ -243,7 +249,7 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         segs = list(text_buf)
         text_buf.clear()
         has_links = any(isinstance(x, Element) for x in segs)
-        if counts["text"] >= MAX_TEXT_LINES:
+        if counts["text"] >= MAX_TEXT_LINES * (2 if front else 1):
             for x in segs:
                 if isinstance(x, Element):
                     lines.append("  " * indent + _fmt(x))
@@ -264,6 +270,18 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         lines.append("  " * indent + " ".join(o for o in out if o))
         counts["text"] += 1
 
+    def closed(node: dict) -> bool:
+        return bool((dom.get(node.get("backendDOMNodeId")) or {}).get("closed"))
+
+    def in_clickable_list(node: dict) -> bool:
+        """A list that takes the clicks for its items: the choices of a home-made dropdown."""
+        for _ in range(3):
+            node = nodes.get(f"{node['_frame']}:{node.get('parentId')}")
+            if node is None or not node.get("ignored"):
+                break
+        return node is not None and node.get("role", {}).get("value") == "list" \
+            and bool((dom.get(node.get("backendDOMNodeId")) or {}).get("clickable"))
+
     def first_text(node: dict, budget: int = 60) -> str:
         out: list[str] = []
         stack = [node]
@@ -271,6 +289,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         while stack and seen < 80 and sum(len(x) for x in out) < budget:
             n = stack.pop()
             seen += 1
+            if closed(n):
+                continue
             r = n.get("role", {}).get("value")
             if r == "StaticText" and not n.get("ignored"):
                 nm = (n.get("name") or {}).get("value", "").strip()
@@ -285,7 +305,7 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         return _clip(" ".join(out), budget)
 
     def has_interactive_desc(node: dict) -> bool:
-        for k in _descendants(node, nodes, limit=300):
+        for k in _descendants(node, nodes, limit=300, skip=closed):
             n = nodes.get(k) or {}
             if not n.get("ignored") and n.get("role", {}).get("value") in INTERACTIVE:
                 return True
@@ -306,7 +326,7 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         if not info or not info["bounds"]:
             return None, info
         b = info["bounds"]
-        if role in ("checkbox", "radio", "switch"):
+        if role in ("checkbox", "radio", "switch") or (info["tag"] == "INPUT" and info["attrs"].get("type") in ("checkbox", "radio")):
             # Custom-styled inputs are often visually hidden behind their label;
             # treat them as visible when they sit inside the viewport.
             x, y = b[0], b[1]
@@ -322,13 +342,26 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
             elif info["bounds"][1] + info["bounds"][3] <= clip[1]:
                 counts["above"] += n
 
+    def sorted_way(node: dict) -> str | None:
+        """How a table is sorted now, told on the column's heading."""
+        for _ in range(4):
+            if node is None:
+                return None
+            way = ((dom.get(node.get("backendDOMNodeId")) or {}).get("attrs") or {}).get("aria-sort")
+            if way or node.get("role", {}).get("value") == "columnheader":
+                return way if way in ("ascending", "descending") else None
+            node = nodes.get(f"{node['_frame']}:{node.get('parentId')}")
+        return None
+
     def make_element(node: dict, role: str, label: str, info: dict | None) -> Element | None:
-        if len(elements) >= MAX_ELEMENTS:
+        seen.append((0 if _prop(node, "focused") else front or 9, node["_key"]))
+        kept = keep or set()
+        room = MAX_ELEMENTS if node["_key"] in kept else MAX_ELEMENTS - len(kept) + counts["kept"]
+        counts["kept"] += node["_key"] in kept
+        if len(elements) >= room:
             counts["dropped"] += 1
             return None
         eid = len(elements) + 1
-        while eid in elements:
-            eid += 1
         attrs = (info or {}).get("attrs", {})
         sensitive = attrs.get("type") == "password" or attrs.get("autocomplete", "").startswith("cc-")
         value = (node.get("value") or {}).get("value")
@@ -336,10 +369,15 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         if sensitive:
             value = "••••" if value else ""
         states = []
+        if way := sorted_way(node):
+            states.append(f"sorted {way}")
         for p in STATE_PROPS:
             v = _prop(node, p)
             if v in (None, False, "false", ""):
                 continue
+            if p == "selected" and role == "option" and info and info["tag"] != "OPTION" \
+                    and attrs.get("aria-selected") != "true":
+                p = "highlighted"   # only where the arrow keys are; the browser calls that selected too
             states.append(p if v in (True, "true") else f"{p}={v}")
             if p == "focused":
                 focused_id.append(eid)
@@ -357,11 +395,17 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         return el
 
     def walk(key: str, indent: int, clip, in_widget: bool, ctx: list[dict]):
+        nonlocal front
         node = nodes.get(key)
         if node is None:
             return
         role = (node.get("role") or {}).get("value", "")
         if role in SKIP:
+            return
+        if not front and role in IN_FRONT and not node.get("ignored"):
+            front = IN_FRONT[role]
+            walk(key, indent, clip, in_widget, ctx)
+            front = 0
             return
         bid = node.get("backendDOMNodeId")
         if bid is not None and bid in iframe_to_frame:
@@ -374,6 +418,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         vis, info = visibility(node, role, clip)
         children = [f"{node['_frame']}:{c}" for c in node.get("childIds", [])]
 
+        if closed(node):
+            return
         if ignored:
             for c in children:
                 walk(c, indent, clip, in_widget, ctx)
@@ -381,7 +427,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
 
         # Scroll containers clip their descendants.
         child_clip = clip
-        if info and info["bounds"] and info["tag"] not in ("HTML", "BODY") and role in CLIPPERS:
+        if info and info["bounds"] and info["tag"] not in ("HTML", "BODY") and role in CLIPPERS \
+                and info["cuts"]:
             b = info["bounds"]
             cc = (max(clip[0], b[0]), max(clip[1], b[1]),
                   min(clip[2], b[0] + b[2]), min(clip[3], b[1] + b[3]))
@@ -395,19 +442,33 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
 
         clickable_generic = (
             role in ("generic", "image", "img", "listitem", "row", "cell", "gridcell")
-            and not in_widget and info is not None and info["clickable"] and info["bounds"] is not None
+            and not in_widget and info is not None and info["bounds"] is not None
+            and (info["clickable"] or (role == "listitem" and in_clickable_list(node)))
             and info["bounds"][2] * info["bounds"][3] < 0.25 * vp[2] * vp[3]
             and not has_interactive_desc(node)
         )
 
+        # Something you can tab to but that says nothing about itself: a home-made slider's handle.
+        handle = role in ("generic", "none", "group") and vis and not in_widget \
+            and info["attrs"].get("tabindex") == "0" and info["bounds"][2] * info["bounds"][3] < 2500 \
+            and not name and not first_text(node) and not has_interactive_desc(node)
+        if handle:
+            el = make_element(node, "handle", " ".join(re.findall(r"[a-z]{4,}", info["attrs"].get("class", "").lower())[:3]), info)
+            if el is not None:
+                flush(indent)
+                lines.append("  " * indent + _fmt(el))
+            return
+
         if role in INTERACTIVE or clickable_generic:
-            if role == "MenuListOption" or (role == "option" and in_widget):
-                return
+            if role == "MenuListOption" or (role == "option" and in_widget and vis is None):
+                return   # the browser's own dropdown: its choices are in options=[...]
             if vis is False:
                 count_offscreen(info, clip)
                 return
             label = name if not clickable_generic else (name or first_text(node))
             if clickable_generic and not label:
+                for c in children:   # a slider's track: its handle is inside
+                    walk(c, indent, child_clip, in_widget, ctx)
                 return
             if role == "link" and CITATION.match(label):
                 return
@@ -415,6 +476,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
                 return  # ")" or "(" left over from a link split around other links
             el = make_element(node, "clickable" if clickable_generic else role, label, info)
             if el is None:
+                for c in children:   # a list that's open inside it can still be kept
+                    walk(c, indent, child_clip, True, ctx)
                 return
             pending_ctx.append((el, ctx[-1] if ctx else None))
             if role == "link" and not in_widget and is_inline(node) and not has_interactive_desc(node):
@@ -453,7 +516,8 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
                 lines.append("  " * indent + f'image "{_clip(name, MAX_NAME)}"')
             return
 
-        new_ctx = ctx + [node] if role in CONTEXT_ROLES else ctx
+        # A named box too ("Video Player"), and the page's own header: both can have a "Settings".
+        new_ctx = ctx + [node] if role in CONTEXT_ROLES or role == "banner" or (name and role == "generic") else ctx
         sub_indent = indent
         is_section = role in SECTIONS and vis is not False and not in_widget
         if is_section:
@@ -463,10 +527,17 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         block = role in BLOCKS
         if block:
             flush(indent)
+        # What a list has scrolled out of its own box is said right there, with how to get to it.
+        inner = role in ("list", "listbox", "menu", "tree") and child_clip != clip
+        first, below = len(elements) + 1, counts["below"]
         for c in children:
             walk(c, sub_indent, child_clip, in_widget, new_ctx)
         if block or is_section:
             flush(sub_indent)
+        if inner and counts["below"] > below and len(elements) >= first:
+            lines.append("  " * sub_indent + f"--- {counts['below'] - below} more elements below in this list: "
+                         f"find, or scroll [{first}] down ---")
+            counts["below"] = below
         if is_section and lines and lines[-1].endswith(":"):
             lines.pop()  # empty section
 
@@ -474,6 +545,10 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
     if main_root:
         walk(main_root, 0, vp, False, [])
     flush(0)
+    if counts["dropped"] and keep is None:
+        keep = {k for rank, k in sorted(seen, key=lambda s: s[0])[:MAX_IN_FRONT] if rank < 9}
+        if keep:
+            return build(raw, target_id, keep)
 
     _assign_context(pending_ctx, first_text)
     # Re-render element lines now that contexts are known.
@@ -500,12 +575,10 @@ def build(raw: dict, target_id: str = "") -> TreeSnapshot:
         footer.append(f"--- {counts['below']} more interactive elements below (scroll down) ---")
     if counts["dropped"]:
         footer.append(f"--- {counts['dropped']} more elements omitted (too many) ---")
-    snap = TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements)
-    snap.above, snap.below = counts["above"], counts["below"]
-    return snap
+    return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements)
 
 
-def _descendants(node: dict, nodes: dict[str, dict], limit: int = 2000):
+def _descendants(node: dict, nodes: dict[str, dict], limit: int = 2000, skip=lambda n: False):
     stack = [f"{node['_frame']}:{c}" for c in reversed(node.get("childIds", []))]
     seen = 0
     while stack and seen < limit:
@@ -513,7 +586,7 @@ def _descendants(node: dict, nodes: dict[str, dict], limit: int = 2000):
         seen += 1
         yield k
         n = nodes.get(k)
-        if n:
+        if n and not skip(n):
             stack.extend(f"{n['_frame']}:{c}" for c in reversed(n.get("childIds", [])))
 
 
@@ -530,7 +603,7 @@ def _assign_context(pending: list[tuple[Element, dict | None]], first_text) -> N
                 continue
             label = ((ctx.get("name") or {}).get("value") or "").strip()
             if not label or label == el.name:
-                label = first_text(ctx)
+                label = "page header" if ctx["role"]["value"] == "banner" else first_text(ctx)
             if label and not _same_text(label, el.name):
                 el.context = _clip(label, 30)
 

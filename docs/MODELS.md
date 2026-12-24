@@ -1,6 +1,6 @@
 # What's downloaded, and where
 
-Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 2026-12-19.
+Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 2026-12-21.
 
 ## Models
 
@@ -9,16 +9,17 @@ Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 
 | Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, MLX) | Hugging Face cache, see below | ~20 GB |
 | Qwen3.5-4B 4-bit (`mlx-community/Qwen3.5-4B-4bit`) | vision (screenshots), loaded on first use | Hugging Face cache | ~2.5 GB |
 | Kokoro-82M, Core ML (FluidAudio, legacy chain) | spoken replies, **Neural Engine**, in the app | `~/.cache/fluidaudio/Models/kokoro-82m-coreml/ANE` (+ `…/Models/kokoro`, 15 MB) | 128 MB |
-| Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | old voice path (GPU). Only with `VOXDOM_TTS_ENGINE=mlx` and `bench/tts` | Hugging Face cache | ~0.3 GB |
+| Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | **not used any more** (old GPU voice path, removed 2026-12-21); safe to delete | Hugging Face cache | ~0.3 GB |
 | Parakeet TDT 0.6B v3, Core ML (FluidAudio) | speech to text, **Neural Engine**, in the app | `~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3` | 469 MB |
-| Parakeet TDT 0.6B v3, MLX (`mlx-community/parakeet-tdt-0.6b-v3`) | old speech path (GPU). Only with `VOXDOM_STT_ENGINE=mlx` and the speech tests (`bench/stt`) | Hugging Face cache | 2.3 GB |
+| Parakeet TDT 0.6B v3, MLX (`mlx-community/parakeet-tdt-0.6b-v3`) | **not used any more** (old GPU speech path, removed 2026-12-21); safe to delete | Hugging Face cache | 2.3 GB |
 
 Hugging Face cache: `~/.cache/huggingface/hub`. The `models--…` folders hold small files and
-links; the weights themselves are in the shared store `~/.cache/huggingface/hub/blobs` (22 GB,
-25 GB for the whole cache). Delete a model with `huggingface-cli delete-cache`, or remove its
-`models--…` folder plus its blobs.
+links; the weights themselves are in the shared store `~/.cache/huggingface/hub/blobs` (about
+27 GB). Delete a model with
+`hf cache rm model/<name>` (removing only its `models--…` folder leaves the weights behind).
 
-Deleted after testing (no longer on disk): Agents-A1, Qwen4 (and its SSD lookup table),
+Deleted after testing (no longer on disk): Nex-N2.5-mini, Holo4, Ornith 1.5, Nemotron 3.5 Lightning, GLM-4.7-Flash, Muse Glimmer 1.5
+(`bench/model-comparison-2026-12-21.md`), Agents-A1, Qwen4 (and its SSD lookup table),
 Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Results: `bench/model-comparison-2026-12-18.md`,
 `bench/stt/RESULTS.md`, `bench/tts/RESULTS.md`.
 

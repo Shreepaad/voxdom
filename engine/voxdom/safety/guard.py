@@ -2,17 +2,24 @@
 safe; this code does, before every action."""
 from __future__ import annotations
 
+import logging
 import re
+import traceback
 from dataclasses import dataclass
+
+log = logging.getLogger("voxdom.guard")
 
 RISKY_WORDS = [
     "send", "delete", "remove", "discard", "trash", "merge", "publish", "share", "purchase",
-    "buy", "pay", "checkout", "place order", "submit order", "unsubscribe", "sign out", "log out",
+    "buy", "pay", "checkout", "place order", "submit", "apply now", "unsubscribe", "sign out", "log out",
     "erase", "empty", "deactivate", "close account", "transfer", "confirm payment",
-    "force quit", "permanently", "revoke", "post", "tweet", "reply all", "forward", "accept",
-    "decline", "cancel subscription", "uninstall", "reset", "format", "overwrite",
+    "force quit", "permanently", "revoke", "post", "tweet", "reply all", "accept",
+    "decline", "cancel subscription", "uninstall", "reset", "overwrite",
 ]
-_RISKY = re.compile(r"\b(" + "|".join(re.escape(w) for w in RISKY_WORDS) + r")\b", re.I)
+_RISKY = re.compile(r"\b(" + "|".join(re.escape(w) for w in RISKY_WORDS) + r")\b(?<!submit(?= search))", re.I)
+# Things that are mostly someone's words (a search result, a mail, a chat), not a command.
+_TITLE_ROLES = {"link", "row", "cell", "option", "treeitem", "listitem", "image", ""}
+TITLE_WORDS = 5   # up to this many words it may still be a command ("Delete my account")
 _COMPOSE = re.compile(r"\b(i?message|compose|reply|comment|body|chat|post|tweet|write|email)\b", re.I)
 # In these apps and sites, Enter in a text field usually sends something to another person.
 MESSAGING_APPS = {"Messages", "Slack", "WhatsApp", "Discord", "Telegram", "Signal", "Microsoft Teams", "Mail",
@@ -28,6 +35,11 @@ _SAFE_CMD = re.compile(
     r"grep|rg|history|clear|cd|env|printenv|man|"
     r"git\s+(status|log|diff|show|branch|remote(\s+-v)?)|"
     r"(python3?|node|npm|uv|brew|swift|cargo)\s+(--version|-V|list|ls|outdated))\b[^;&|<>`$()]*$")
+MANY_LINKS = 8   # opening more than this many at once needs a yes
+# Links that do something just by being opened: a whole part of the address says so ("/logout",
+# "?action=delete"), not a word of a title in it ("/how-to-delete-a-page").
+_ACTING_URL = re.compile(r"[/?&=](unsubscribe|opt[-_]?out|log[-_]?out|sign[-_]?out|delete|remove|deactivate|checkout|"
+                         r"purchase|revoke)(?=$|[/?&=.#])", re.I)
 _SUBMIT_KEYS = {"enter", "return", "meta+enter", "cmd+enter", "ctrl+enter", "meta+return", "cmd+return"}
 
 
@@ -39,11 +51,30 @@ class Verdict:
 
 
 class Guard:
-    def __init__(self, extra_words: list[str] | None = None, disabled_words: list[str] | None = None):
-        words = [w for w in RISKY_WORDS + (extra_words or []) if w not in set(disabled_words or [])]
-        self.risky = re.compile(r"\b(" + "|".join(re.escape(w) for w in words) + r")\b", re.I) if words else _RISKY
+    def check_each(self, do: str, button: str | None, items: list[str], urls: list[str] = ()) -> Verdict:
+        """`each`: one action on several items of a list, asked about once. `items` are their texts."""
+        n = len(items)
+        what = "open" if do == "open" else f'click "{_plain(button or "", 80)}" for'
+        asks = _acting_links(urls) or n > MANY_LINKS or \
+            (do != "open" and (n > 1 or self.check({"tool": "click", "text": button or ""}).needs_confirmation))
+        return Verdict(needs_confirmation=bool(asks), reason=f"{what} {n} item{'s' * (n != 1)}: {_named(items)}")
+
+    def covers(self, button: str, el) -> bool:
+        """`each` found this control for the button you agreed to. False: it does something else that
+        needs its own yes ("Archive and Delete" for "Archive", a button in a macOS prompt)."""
+        if "system-dialog" in (el.states or []):
+            return False
+        same = " ".join(el.name.lower().split()) == " ".join(button.lower().split())
+        return same or not _risky_label(el.name, el.role)
 
     def check(self, action: dict, tree=None) -> Verdict:
+        try:
+            return self._check(action, tree)
+        except Exception as e:  # noqa: BLE001 - what can't be judged isn't done
+            log.error("safety check failed: %s\n%s", type(e).__name__, "".join(traceback.format_tb(e.__traceback__)))
+            return Verdict(blocked=True, reason="couldn't check whether this is safe")
+
+    def _check(self, action: dict, tree) -> Verdict:
         tool = action.get("tool")
         el = None
         if tree is not None and action.get("element_id") is not None:
@@ -81,24 +112,43 @@ class Guard:
         if tool in ("type", "type_submit") and el is not None and el.sensitive:
             return Verdict(blocked=True, reason="typing into a password or payment field")
 
-        if tool in ("click", "double_click", "select") and el is not None:
-            label = f"{el.name} {el.context or ''}" if tool != "select" else el.name
-            m = self.risky.search(el.name) or (self.risky.search(label) if el.role == "clickable" else None)
-            if m:
-                return Verdict(needs_confirmation=True, reason=f'{tool.replace("_", " ")} "{el.name}"')
+        if tool in ("click", "double_click", "select"):
+            text = (action.get("text") or "").strip()
+            by_text = el is None and tool != "select" and text   # click "Delete": found by its text
+            if by_text:
+                el = _showing(text, tree)
+            name, role = (el.name, el.role) if el is not None else (text, "")
+            if _risky_label(name, role) or (by_text and _risky_label(text, "")) \
+                    or (role == "clickable" and tool != "select" and _RISKY.search(el.context or "")):
+                return Verdict(needs_confirmation=True, reason=f'{tool.replace("_", " ")} "{_plain(name, 80)}"')
+
+        if tool == "open_tabs":
+            links = [e for i in action.get("ids") or [] if (e := tree.find(i) if tree is not None else None)]
+            names, urls = [e.name for e in links], action.get("urls") or []
+            n = max(len(names), len(urls))
+            if n > MANY_LINKS or any(_risky_label(e.name, "link") for e in links) or _acting_links(urls):
+                return Verdict(needs_confirmation=True, reason=f"open {n} link{'s' * (n != 1)}: {_named(names or urls)}")
+
+        if tool == "close_tabs" and len(names := action.get("names") or []) > 1:
+            return Verdict(needs_confirmation=True, reason=f"close {len(names)} tabs: {_named(names)}")
+
+        does = action.get("does") or ""   # what the app's menus say these keys do
+        if tool == "key" and _RISKY.search(does) and not does.lower().startswith(("undo", "redo")):
+            return Verdict(needs_confirmation=True, reason=f'press {action.get("text")} ("{does}")')
 
         if tool == "vision_click":
             desc = action.get("text") or ""
-            if self.risky.search(desc):
+            if _RISKY.search(desc):
                 return Verdict(needs_confirmation=True, reason=f'click "{desc}"')
 
         if tool == "menu_search":
             cmd = action.get("text") or ""
-            if self.risky.search(cmd):
+            if _RISKY.search(cmd):
                 return Verdict(needs_confirmation=True, reason=f'run menu command "{cmd}"')
 
         submits = (tool == "key" and (action.get("keys") or action.get("text") or "").lower().replace(" ", "")
-                   in _SUBMIT_KEYS) or (tool == "type" and action.get("submit")) or tool == "type_submit"
+                   in _SUBMIT_KEYS) or (tool == "type" and action.get("submit")) or tool == "type_submit" \
+            or (tool == "type" and "\n" in (action.get("text") or "") and app in MESSAGING_APPS)   # a line break is Enter
         if submits:
             target = el
             if target is None and tree is not None:
@@ -113,14 +163,54 @@ class Guard:
         return Verdict()
 
 
+def _plain(text: str, room: int = 40) -> str:
+    """Page text inside a question: on one line and without quotes, so it can't pass for the question itself."""
+    t = "".join(" " if c.isspace() else c for c in text if c.isspace() or (c.isprintable() and c not in '"“”'))
+    t = " ".join(t.split())
+    return t if len(t) <= room else t[:room - 1] + "…"
+
+
+def _named(names: list[str]) -> str:
+    return ", ".join(f'"{_plain(n)}"' for n in names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
+def _acting_links(urls) -> bool:
+    return any(_ACTING_URL.search(u.split("://", 1)[-1]) for u in urls)
+
+
+def _risky_label(name: str, role: str) -> bool:
+    """Is this a command with a risky word. A long link or list row is a title: "10 best laptops to buy"."""
+    m = _RISKY.search(name)
+    if m is None or role not in _TITLE_ROLES:
+        return m is not None
+    return len(name.split()) <= TITLE_WORDS and (m.start() == 0 or m.end() == len(name.rstrip()))
+
+
+def _showing(text: str, tree):
+    """The element a click by text most likely lands on: the shortest name containing the text."""
+    want = text.lower()
+    return min((e for e in getattr(tree, "elements", {}).values() if want in e.name.lower()),
+               key=lambda e: len(e.name), default=None)
+
+
+def shortcut_command(combo: str, shortcuts: list[str]) -> str:
+    """What a key combination does, from the app's own menus: "Meta+Shift+D" -> "Send"."""
+    def norm(c: str) -> frozenset:
+        same = {"cmd": "meta", "command": "meta", "option": "alt", "opt": "alt", "control": "ctrl", "delete": "backspace"}
+        return frozenset(same.get(p, p) for p in c.lower().replace(" ", "").split("+"))
+    split = [s.rsplit(" ", 1) for s in shortcuts if " " in s]
+    return " / ".join(name for name, keys in split if norm(keys) == norm(combo))
+
+
 _DECLINE = re.compile(r"^\s*(cancel|don.?t allow|deny|not now|later|no|close|dismiss|ask later|remind me later)\s*$", re.I)
 
 
 def _send_reason(where: str, tree, action: dict, target) -> str:
     """'send "hello" to Omar Reyes in Messages': who and what, so a wrong chat is caught."""
     text = action.get("text") if action.get("tool") in ("type", "type_submit") else (target.value if target else None)
-    title = (getattr(tree, "window", "") or getattr(tree, "title", "") or "").strip()
-    who = "" if not title or title.lower() in (where.lower(), "messages", "inbox") else title.split(" - ")[0][:40]
+    window = getattr(tree, "window", "")   # a page read together with its browser window has a tree here
+    title = ((window if isinstance(window, str) else "") or getattr(tree, "title", "") or "").strip()
+    who = "" if not title or title.lower() in (where.lower(), "messages", "inbox") else _plain(title.split(" - ")[0])
     what = f' "{text[:60]}{"…" if len(text) > 60 else ""}"' if text else " this"
     return f"send{what}" + (f" to {who}" if who else "") + f" in {where}"
 

@@ -14,6 +14,12 @@ public enum AX {
         return err == .success ? v : nil
     }
 
+    /// What the app answers when asked about the element (.invalidUIElement: it's gone).
+    static func error(_ el: AXUIElement) -> AXError {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v)
+    }
+
     public static func string(_ el: AXUIElement, _ name: String) -> String? {
         attr(el, name) as? String
     }

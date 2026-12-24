@@ -1,0 +1,26 @@
+# Home-made dropdowns on real pages: the choices only exist once the list is open.
+- id: dd-single
+  category: dropdown
+  url: https://select2.org/getting-started/basic-usage/
+  request: In the single select box, choose Hawaii
+  check: "[...document.querySelectorAll('select')].some(s=>!s.multiple&&s.selectedOptions[0]&&s.selectedOptions[0].text==='Hawaii')"
+- id: dd-multi
+  category: dropdown
+  url: https://select2.org/getting-started/basic-usage/
+  request: In the multi-select box, pick Alaska and Nevada
+  check: "[...document.querySelectorAll('select')].some(s=>s.multiple&&['Alaska','Nevada'].every(n=>[...s.selectedOptions].some(o=>o.text===n)))"
+- id: dd-country
+  category: dropdown
+  url: https://harvesthq.github.io/chosen/
+  request: Under Standard Select, in the "Choose a Country..." dropdown, pick Canada
+  check: "[...document.querySelectorAll('select')].some(s=>!s.multiple&&s.value==='Canada')"
+- id: dd-open-then-pick
+  category: dropdown
+  url: https://harvesthq.github.io/chosen/
+  requests: ["Open the Choose a Country dropdown under Standard Select", "Now select Iceland"]
+  check: "[...document.querySelectorAll('select')].some(s=>!s.multiple&&s.value==='Iceland')"
+- id: dd-grouped
+  category: dropdown
+  url: https://harvesthq.github.io/chosen/
+  request: Set your favorite football team to the Dallas Cowboys
+  check: "[...document.querySelectorAll('select')].some(s=>s.value==='Dallas Cowboys')"

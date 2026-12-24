@@ -39,6 +39,8 @@ public final class HUDModel: ObservableObject {
     /// When this request started, and when it finished (for the timer in the header).
     @Published public var startedAt: Date?
     @Published public var finishedAt: Date?
+    /// What's said is written at the cursor instead of done as a command.
+    @Published public var dictating = false
     /// Offscreen previews can't draw the system glass.
     var preview = false
     public init() {}
@@ -66,7 +68,7 @@ public final class HUDModel: ObservableObject {
         case .idle:
             if parts.contains(where: { $0.state == .failed }) { return "Something didn't load" }
             return starting ? "Starting Voxdom" : (parts.isEmpty ? "Voxdom" : "Ready")
-        case .listening: return micLive ? "Listening" : "Starting mic…"
+        case .listening: return micLive ? (dictating ? "Dictating" : "Listening") : "Starting mic…"
         case .transcribing: return "Got it"
         case .reading: return "Reading the screen"
         case .thinking: return "Thinking"
@@ -493,6 +495,28 @@ final class CardHostingView<Content: View>: NSHostingView<Content> {
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 }
 
+/// Lets the mouse through the card while Voxdom uses it, so the card never catches Voxdom's own click.
+/// Yours reach it again `delay` after the last event: macOS delivers them a moment after they're sent.
+final class ClickThrough {
+    private let delay: TimeInterval
+    private let set: (Bool) -> Void
+    private var turn = 0   // main thread only
+
+    init(delay: TimeInterval = 0.1, set: @escaping (Bool) -> Void) { self.delay = delay; self.set = set }
+
+    /// From any thread. With true, it's in effect when this returns.
+    func callAsFunction(_ on: Bool) {
+        let apply = { [self] in
+            turn += 1
+            if on { set(true); return }
+            let mine = turn
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in if turn == mine { set(false) } }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.sync(execute: apply) }
+        if on { usleep(10_000) }   // the window server hears of it on its own time
+    }
+}
+
 /// Non-activating floating panel: never steals focus from the app being controlled.
 /// It's sized to the card, so it only covers what you see, and you can move it.
 public final class HUD {
@@ -531,6 +555,16 @@ public final class HUD {
             self?.place()
         }
         panel.contentView = host
+        let through = ClickThrough { [weak self] on in
+            guard let self else { return }
+            self.panel.ignoresMouseEvents = on
+            // The pointer may have left meanwhile without the card being told: it would never fade.
+            if !on, self.model.hovering, !self.panel.frame.contains(NSEvent.mouseLocation) {
+                self.model.hovering = false
+                self.updateHide()
+            }
+        }
+        Input.onMouse = { through($0) }
         panel.isMovableByWindowBackground = true
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
             guard let self, !self.moving else { return }
@@ -558,8 +592,9 @@ public final class HUD {
     }
 
     /// Start of a new request: clear the previous one's text.
-    public func begin() {
+    public func begin(dictating: Bool = false) {
         DispatchQueue.main.async { [self] in
+            model.dictating = dictating
             model.micLive = false
             model.heard = ""
             model.heardLive = false

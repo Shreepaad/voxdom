@@ -1,11 +1,10 @@
 """Local LLM on MLX with a cached static prefix and speculative screen prefill.
 
 All MLX work must happen on one thread; `MLXWorker` owns that thread and
-every model (LLM, STT, TTS) submits work to it.
+every model (LLM, vision) submits work to it.
 """
 from __future__ import annotations
 
-import collections
 import concurrent.futures
 import copy
 import os
@@ -24,8 +23,6 @@ class MLXWorker:
 
     def __init__(self):
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
-        self._urgent: collections.deque = collections.deque()
-        self._urgent_lock = threading.Lock()
 
     @classmethod
     def get(cls) -> "MLXWorker":
@@ -35,30 +32,6 @@ class MLXWorker:
 
     def submit(self, fn, *args, **kw) -> concurrent.futures.Future:
         return self.pool.submit(fn, *args, **kw)
-
-    def submit_urgent(self, fn, *args, **kw) -> concurrent.futures.Future:
-        """Run ahead of long work already on the thread: long jobs call yield_now() between
-        chunks, which runs these first. The final transcription waited up to 6 s behind the
-        screen read-ahead that starts when the key is pressed."""
-        fut: concurrent.futures.Future = concurrent.futures.Future()
-        with self._urgent_lock:
-            self._urgent.append((fn, args, kw, fut))
-        self.pool.submit(self.yield_now)   # if the thread is idle, run it right away
-        return fut
-
-    def yield_now(self) -> None:
-        """Run waiting urgent jobs. Call only on the MLX thread, between chunks of long work."""
-        while True:
-            with self._urgent_lock:
-                if not self._urgent:
-                    return
-                fn, args, kw, fut = self._urgent.popleft()
-            if not fut.set_running_or_notify_cancel():
-                continue
-            try:
-                fut.set_result(fn(*args, **kw))
-            except BaseException as e:  # noqa: BLE001
-                fut.set_exception(e)
 
 
 def clone_cache(cache: list) -> list:
@@ -93,21 +66,22 @@ def clone_cache(cache: list) -> list:
 class GenStats:
     prompt_tokens: int = 0
     cached_tokens: int = 0
-    prefill_ms: float = 0.0
     first_token_ms: float = 0.0
     total_ms: float = 0.0
     gen_tokens: int = 0
-    decode_tps: float = 0.0
     marks: dict = field(default_factory=dict)
+
+
+def _stopped(stop) -> bool:
+    """`stop`: an event, or a function that says so."""
+    return stop is not None and bool(stop.is_set() if hasattr(stop, "is_set") else stop())
 
 
 class LLM:
     def __init__(self, model_id: str = DEFAULT_MODEL):
         import mlx_lm
         self.model_id = model_id
-        t0 = time.perf_counter()
         self.model, self.tokenizer = mlx_lm.load(model_id)
-        self.load_s = time.perf_counter() - t0
         self._prefix_tokens: list[int] = []
         self._prefix_cache = None
         self._spec_tokens: list[int] = []
@@ -119,13 +93,13 @@ class LLM:
 
     # ---------------------------------------------------------------- templating
 
-    def render(self, messages: list[dict], add_generation_prompt: bool = True) -> str:
-        kw = dict(tokenize=False, add_generation_prompt=add_generation_prompt)
+    def render(self, messages: list[dict]) -> str:
+        kw = dict(tokenize=False, add_generation_prompt=True)
         try:
             text = self.tokenizer.apply_chat_template(messages, enable_thinking=False, **kw)
         except TypeError:
             text = self.tokenizer.apply_chat_template(messages, **kw)
-        if add_generation_prompt and text.rstrip().endswith("<think>"):
+        if text.rstrip().endswith("<think>"):
             # Templates that always open a reasoning block: close it, so the answer starts now.
             text = text.rstrip() + "\n</think>\n\n"
         return text
@@ -158,13 +132,14 @@ class LLM:
 
     SENTINEL = "\u2063VOXDOM_REQUEST\u2063"
 
-    def prefill_screen(self, messages: list[dict], checkpoint_before: str | None = None) -> int:
+    def prefill_screen(self, messages: list[dict], checkpoint_before: str | None = None, stop=None) -> int:
         """Speculative prefill while the user is still talking (or while the app settles).
 
         `messages` is the real prompt with the request replaced by SENTINEL. Everything
         up to the line holding the request (system prompt, screen, selection) is
         prefilled now; when the request arrives only its few tokens remain.
-        Returns the number of tokens added (0 if it couldn't be used).
+        Returns the number of tokens added (0 if it couldn't be used). `stop`: an event that ends it
+        early, when nobody needs it any more; what was read until then is kept.
         """
         full = self.render(messages)
         head = full[: full.index(self.SENTINEL)]
@@ -177,14 +152,15 @@ class LLM:
         with self._lock:
             if self._prefix_cache is None or toks[: len(pre)] != pre or len(toks) <= len(pre):
                 return 0
-            if toks == self._spec_tokens:
+            if toks == self._spec_tokens or _stopped(stop):
                 return 0  # same screen as last time: already cached
             start_toks, start_cache = self._start(toks)
             cache = clone_cache(start_cache)
-            pos = self._to_checkpoint(cache, toks, len(start_toks), text, checkpoint_before)
-            self._advance(cache, toks, pos, len(toks))
-            self._spec_tokens, self._spec_cache = toks, cache
-            return len(toks) - len(start_toks)
+            pos = self._to_checkpoint(cache, toks, len(start_toks), text, checkpoint_before, stop)
+            pos = self._advance(cache, toks, pos, len(toks), stop)
+            if pos > len(start_toks):
+                self._spec_tokens, self._spec_cache = toks[:pos], cache
+            return pos - len(start_toks)
 
     # ---------------------------------------------------------------- saved states
 
@@ -200,15 +176,18 @@ class LLM:
                 best_t, best_c = t, c
         return best_t, best_c
 
-    def _advance(self, cache, toks: list[int], start: int, end: int) -> None:
+    def _advance(self, cache, toks: list[int], start: int, end: int, stop=None) -> int:
+        """Read tokens start..end into the cache. Returns how far it got: `end`, unless stopped."""
         import mlx.core as mx
         step = 512
         for i in range(start, end, step):
+            if _stopped(stop):
+                return i
             self.model(mx.array(toks[i:min(i + step, end)])[None], cache=cache)
             mx.eval([c.state for c in cache])
-            MLXWorker.get().yield_now()   # let a waiting transcription go first (~0.6 s per chunk)
+        return max(start, end)
 
-    def _to_checkpoint(self, cache, toks: list[int], pos: int, text: str, marker) -> int:
+    def _to_checkpoint(self, cache, toks: list[int], pos: int, text: str, marker, stop=None) -> int:
         """Read up to each checkpoint and save the state there. `marker` is the text just after
         the point (the line after the screen), or a function giving the points' offsets in
         `text` (also the end of the screen's unchanging top: app, menus, shortcuts).
@@ -217,15 +196,17 @@ class LLM:
             return pos
         points = marker(text) if callable(marker) else [text.rfind(marker)]
         for i in sorted(p for p in points if p and p > 0):
-            pos = self._save_at(cache, toks, pos, text, i)
+            pos = self._save_at(cache, toks, pos, text, i, stop)
         return pos
 
-    def _save_at(self, cache, toks: list[int], pos: int, text: str, i: int) -> int:
+    def _save_at(self, cache, toks: list[int], pos: int, text: str, i: int, stop=None) -> int:
         head = self.encode(text[:i])
         n = len(head)
         if not (pos < n < len(toks)) or toks[:n] != head:
             return pos  # tokens don't split cleanly there
-        self._advance(cache, toks, pos, n)
+        pos = self._advance(cache, toks, pos, n, stop)
+        if pos < n:
+            return pos
         if not any(t == head for t, _ in self._ckpts):
             self._ckpts.insert(0, (head, clone_cache(cache)))
             del self._ckpts[self.MAX_CKPTS:]
@@ -278,8 +259,27 @@ class LLM:
         p = st.marks.get("first_p", 1.0)
         return p if out.strip().lower() == "yes" else 1 - p
 
+    def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
+        """The same yes/no question about each item (written where `slot` is in the last message).
+        What comes before the item is read once. Each is asked on its own: answered in one long
+        list, earlier answers swayed later ones, and asked to list the ones that fit by number,
+        the model knew which they were but wrote down wrong numbers."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import make_prompt_cache
+
+        yes, no = self.encode("yes")[0], self.encode("no")[0]
+        before, after = self.render(messages).split(slot)
+        out: list[bool] = []
+        with self._lock:
+            shared = make_prompt_cache(self.model)
+            self.model(mx.array([self.encode(before)]), cache=shared)
+            mx.eval([c.state for c in shared])
+            for item in items:
+                logits = self.model(mx.array([self.encode(" ".join(item.split()) + after)]), cache=clone_cache(shared))[0, -1]
+                out.append((logits[yes] > logits[no]).item())
+        return out
+
     def stream(self, messages: list[dict], max_tokens: int = 200,
-               temperature: float = 0.0, use_prefix: bool = True,
                on_text: Callable[[str], None] | None = None,
                stop: Callable[[], bool] | None = None, prefix: str = "",
                checkpoint_before: str | None = None, doubts: bool = False,
@@ -297,7 +297,7 @@ class LLM:
             text = self.render(messages) + prefix
             toks = self.encode(text)
             st.prompt_tokens = len(toks)
-            start_toks, start_cache = self._start(toks) if use_prefix else (None, None)
+            start_toks, start_cache = self._start(toks)
             if start_cache is not None:
                 cache = clone_cache(start_cache)
                 pos = st.cached_tokens = len(start_toks)
@@ -305,10 +305,13 @@ class LLM:
                     st.marks["speculative"] = True
                 elif start_toks is not self._prefix_tokens:
                     st.marks["checkpoint"] = True
-                pos = self._to_checkpoint(cache, toks, pos, text, checkpoint_before)
+                pos = self._to_checkpoint(cache, toks, pos, text, checkpoint_before, stop)
             else:
                 cache = make_prompt_cache(self.model)
                 pos = 0
+            if _stopped(stop):
+                st.marks["stopped_early"] = True
+                return "", st
             suffix = toks[pos:]
             out = []
             first = True
@@ -316,12 +319,11 @@ class LLM:
             n_chars = 0
             unsure: list[dict] = []
             for r in stream_generate(self.model, self.tokenizer, prompt=suffix, max_tokens=max_tokens,
-                                     sampler=make_sampler(temp=temperature),
+                                     sampler=make_sampler(temp=0.0),
                                      logits_processors=self._starts_with(first_words),
                                      prompt_cache=cache):
                 if first:
                     st.first_token_ms = (time.perf_counter() - t0) * 1000
-                    st.prefill_ms = st.first_token_ms
                     if first_words:
                         import mlx.core as mx
                         st.marks["first_p"] = float(mx.exp(r.logprobs[r.token]).item())
@@ -345,5 +347,4 @@ class LLM:
                 st.marks["doubts"] = unsure
             if last is not None:
                 st.gen_tokens = last.generation_tokens
-                st.decode_tps = last.generation_tps
             return "".join(out), st

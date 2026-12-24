@@ -71,9 +71,7 @@ class ScreenView:
         self.to_model: dict[int, int] = {}  # real element id -> number the model sees
         self.to_real: dict[int, int] = {}
         self.next_id = 1
-
-    def reset(self) -> None:
-        self.__init__()
+        self.names: dict[int, str] = {}   # what each number stood for, also after it left the screen
 
     def _numbering(self, tree) -> tuple[dict[int, int], int]:
         """Numbers for `tree`'s elements: same as in the previous tree where the element is
@@ -106,12 +104,14 @@ class ScreenView:
                 if commit:
                     self.tree, self.to_model, self.next_id = tree, m, nxt
                     self.to_real = {v: k for k, v in m.items()}
+                    self.names |= {n: tree.elements[i].name for i, n in m.items() if i in tree.elements}
                 return self.base_text, changes
         if commit:  # the whole screen, with its own numbers: it becomes the new base
             self.base_text, self.tree = text, tree
             self.to_model = {e.id: e.id for e in tree.elements.values()}
             self.to_real = dict(self.to_model)
             self.next_id = max(self.to_model, default=0) + 1
+            self.names |= {e.id: e.name for e in tree.elements.values()}
         return text, None
 
     def real_id(self, tree, model_id):

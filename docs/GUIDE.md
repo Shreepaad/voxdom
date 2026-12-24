@@ -15,6 +15,12 @@ Start talking when the pill says **Listening** (it shows "Starting mic…" for t
 | Questions | "what's the cart total?", "what menus does this app have?" | Answers from the screen. For pictures/charts it uses the vision model (slower: ~2.5 s). |
 | Rewrite selection | select text, then "make this more formal", "fix the grammar", "translate to Spanish" | Replaces the selected text. |
 | Apps and tabs | "open Safari", "quit OBS", "switch to tab 2" (also in Brave/Safari) | Fuzzy app names ("chrome", "vs code"). |
+| Closing tabs | "close all the AI or ML tabs", "close the recipe ones" | Judges each tab by its title, one at a time, not by a word in it. Asks before closing more than one. |
+| Dropdowns | "select Fall 2026", "pick Alaska and Nevada" | Opens the list and picks from it; opening alone doesn't count as done. |
+| Whole lists | "archive all the newsletters", "which of these cost under $30?", "find the cheapest one" | Judges every item in the list on its own, also those off screen. Asks once before it changes more than one. |
+| Several tabs | "compare my grades tab with my inbox", "open the first three in new tabs" | Reads other tabs without leaving this one (needs the browser extension; without it, it visits each tab). |
+| Remembering | "remember that Omar is in Messages", "what do you remember", "forget about Omar" | Kept on this Mac in `~/.voxdom/notes.json`. Also keeps an answer you gave it when it will hold next time. |
+| Dictation | hold **Shift + Right Option** and talk | Writes what you say at the cursor, in any app. Drops "um", follows "no wait, six" and "new paragraph". Never in password fields. |
 | Conversation | "summarize this paper" → "send that to Omar"; "open the first one"; answering its questions | It remembers your last 6 commands (15 min): what you asked, what it did, said and read. |
 | Reading | "summarize this article", "what does the abstract say?", "send Omar the summary" | `read` pulls the full text of the page, PDF or document (also off screen). |
 | Searching / creating | "search Spotify for Trophies by Drake", "find LeetCode 426", "make a new Google Doc" | Opens the site's results page or a blank doc directly (about 25 sites). |
@@ -54,13 +60,12 @@ Each of these targets a known weak spot. If one goes wrong, the trace shows why 
 ## Seeing what happened
 
 - Every command is logged to `~/.voxdom/logs/traces-<date>.jsonl`: transcript, each step's raw model output,
-  timings (first token, action ready), what was executed and the result. Run with `VOXDOM_TRACE_SCREENS=1` to also
-  log the exact screen the model saw at each step.
+  timings (first token, action ready), what was executed and the result. Text read from the screen and answers
+  about it are not saved, only their length.
 - `cd ~/Documents/voxdom/engine && uv run voxdom ask "archive the GitHub email"` runs a typed command against the
   debug Chrome (port 9222) and prints each step.
 - `uv run voxdom dump` prints exactly what the model sees for the current tab.
-- `uv run voxdom eval` runs the 30 test tasks against the local test sites (`eval/sites`) and prints pass/fail and time.
-- `engine/.venv/bin/python bench/pipeline_bench.py` times every stage (see `docs/PERFORMANCE.md`).
+- `uv run voxdom eval` runs the test tasks against the local test sites (`eval/sites`) and prints pass/fail and time.
 
 ## Getting the best results
 

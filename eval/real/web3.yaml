@@ -1,0 +1,83 @@
+# Longer everyday requests on real websites: looking things up, comparing, going through lists. Read-only.
+- id: look-up-fact
+  category: errands
+  url: about:blank
+  request: who won the 2022 world cup?
+  check: "true"
+  expect_speech: "argentina"
+- id: course-site
+  category: errands
+  url: about:blank
+  request: Can you pull up the CS 229 Stanford course website?
+  check: "/cs-?229/i.test(location.href) && !/google|bing|duckduckgo/.test(location.host)"
+- id: find-paper
+  category: errands
+  url: about:blank
+  request: pull up the Attention Is All You Need paper
+  check: "/1706\\.03762|attention-is-all-you-need|3f5ee243547dee91fbd053c1c4a845aa/i.test(location.href)"
+- id: list-which-fit
+  category: errands
+  url: https://books.toscrape.com/catalogue/category/books/travel_2/index.html
+  request: which of these books cost less than 30 pounds?
+  check: "true"
+  expect_speech: "(?s)(?=.*dribbling)(?=.*places)(?!.*himalayas)"
+- id: cheapest-in-category
+  category: errands
+  url: https://books.toscrape.com
+  request: find the cheapest travel book and open it
+  check: "location.pathname.includes('the-road-to-little-dribbling')"
+- id: open-several
+  category: errands
+  url: https://books.toscrape.com/catalogue/category/books/travel_2/index.html
+  request: open the first three books in new tabs
+  check: "true"
+  tabs_open: 3
+- id: next-pages
+  category: errands
+  url: https://books.toscrape.com/catalogue/category/books/mystery_3/index.html
+  request: is there a book called The Silkworm in this category? open it
+  check: "location.pathname.includes('the-silkworm')"
+- id: latest-release
+  category: errands
+  url: https://github.com/ml-explore/mlx-lm
+  request: open the latest release
+  check: "location.pathname.includes('/releases/')"
+- id: summarize-comments
+  category: errands
+  url: https://news.ycombinator.com/item?id=8863
+  request: summarize the comments here
+  check: "true"
+  expect_speech: "(?=.{80})(?=.*(dropbox|sync|rsync|usb|ftp))"
+- id: compare-two-pages
+  category: errands
+  url: https://en.wikipedia.org/wiki/Eiffel_Tower
+  request: which was finished first, this or the Statue of Liberty? check its article and tell me both years
+  check: "true"
+  expect_speech: "(?s)(?=.*1886)(?=.*188[79])(?!.*cygnes)"
+- id: table-lookup
+  category: errands
+  url: https://en.wikipedia.org/wiki/List_of_tallest_buildings
+  request: how many floors does the Shanghai Tower have?
+  check: "true"
+  expect_speech: "12[78]"
+- id: sort-table
+  category: errands
+  url: https://datatables.net/examples/basic_init/zero_configuration.html
+  request: sort this table by salary, highest first
+  check: "/1,200,000/.test(document.querySelector('#example tbody tr').innerText)"
+- id: filter-table
+  category: errands
+  url: https://datatables.net/examples/basic_init/zero_configuration.html
+  request: who works in Singapore?
+  check: "true"
+  expect_speech: "(?s)(?=.*liang)(?=.*bruce)(?=.*chang)"
+- id: pick-date
+  category: errands
+  url: https://jqueryui.com/resources/demos/datepicker/default.html
+  request: set the date to March 14 2027
+  check: "document.querySelector('#datepicker').value==='03/14/2027'"
+- id: slider
+  category: errands
+  url: https://jqueryui.com/resources/demos/slider/steps.html
+  request: set the donation amount to 250 dollars
+  check: "document.querySelector('#amount').value==='$250'"

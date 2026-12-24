@@ -5,14 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import actions as A
+from . import items
 from .cdp import Browser, Page
 from .tree import Element, TreeSnapshot, snapshot
 
 STATE_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "state"
+
+
+LOADED_JS = "document.readyState === 'complete' && location.href !== 'about:blank'"
+
+
+def _shares_a_word(a: str, b: str) -> bool:
+    words = lambda t: {w for w in re.findall(r"\w+", t.lower()) if len(w) > 3}
+    return not words(a) or bool(words(a) & words(b))
 
 
 class BrowserSession:
@@ -20,6 +30,9 @@ class BrowserSession:
         self.browser = browser
         self.page: Page | None = None
         self.tree: TreeSnapshot | None = None
+        self._tabs: list[dict] = []   # as numbered in the last "Tabs:" line
+        self.items_more = False   # the list goes on after what the last items() gave
+        self._links: dict[str, str] = {}   # list items' own links, to know one again when its text changed
 
     @classmethod
     async def connect(cls) -> "BrowserSession":
@@ -44,9 +57,9 @@ class BrowserSession:
             # does, and YouTube starts videos muted, so guessing from labels went wrong.
             self.tree.lines.insert(1, f"Media: {media}")
         # With several tabs open, list them so "switch to my GitHub tab" works.
-        targets = await self.browser.page_targets()
+        targets = self._tabs = await self.browser.page_targets()
         if len(targets) > 1:
-            tabs = " · ".join(f'{i + 1}. {t["title"][:30]}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
+            tabs = " · ".join(f'{i + 1}. {t["title"][:45]}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
                               for i, t in enumerate(targets))
             self.tree.lines.insert(1, f"Tabs: {tabs}")
         return self.tree
@@ -133,7 +146,7 @@ class BrowserSession:
             return await A.click(page, self.element(eid), double=True)
         if tool == "hover":
             if eid is None:
-                r = await page.evaluate(A.FIND_JS % json.dumps(text))
+                r = await page.evaluate(A.FIND_JS % (json.dumps(text), "true"))
                 if not r or not r.get("found"):
                     return A.ActionResult(False, f"{text!r} is not on this page")
                 await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": r["x"], "y": r["y"]})
@@ -143,7 +156,7 @@ class BrowserSession:
             return A.ActionResult(True, f"pointer over [{eid}]")
         if tool == "right_click":
             if eid is None:
-                r = await page.evaluate(A.FIND_JS % json.dumps(text))
+                r = await page.evaluate(A.FIND_JS % (json.dumps(text), "true"))
                 if not r or not r.get("found"):
                     return A.ActionResult(False, f"{text!r} is not on this page")
                 return await A.right_click_at(page, r["x"], r["y"])
@@ -161,6 +174,8 @@ class BrowserSession:
             return A.ActionResult(False, "quit_app works for desktop apps, not web pages; close the tab with key Meta+W")
         if tool in ("type", "type_submit"):
             el = self.element(eid) if eid is not None else None
+            if el is not None and el.role in ("slider", "handle"):
+                return await A.set_slider(page, el, text)
             submit = bool(action.get("submit")) or tool == "type_submit"
             clear = bool(action.get("clear")) or (el is not None and not text and not submit)  # type ID "" = empty it
             return await A.type_text(page, el, text, clear=clear, submit=submit)
@@ -175,6 +190,8 @@ class BrowserSession:
         if tool == "find":
             return await A.find(page, text)
         if tool == "navigate":
+            if action.get("new_tab"):
+                page = self.page = await self.browser.new_tab("about:blank")
             return await A.navigate(page, text)
         if tool == "back":
             return await A.go_back(page)
@@ -191,13 +208,45 @@ class BrowserSession:
             await self.browser.activate(self.page)
             return A.ActionResult(True, "opened new tab")
         if tool == "switch_tab":
-            targets = await self.browser.page_targets()
+            targets = self._tabs or await self.browser.page_targets()   # numbered as shown
             n = int(text or eid or 0) - 1
             if not 0 <= n < len(targets):
                 return A.ActionResult(False, f"no tab {n + 1}")
             self.page = await self.browser.attach(targets[n])
             await self.browser.activate(self.page)
             return A.ActionResult(True, f"switched to tab {n + 1}")
+        if tool == "close_tabs":
+            targets = self._tabs or await self.browser.page_targets()
+            for n in action["ids"]:
+                await self.browser.cdp.send("Target.closeTarget", {"targetId": targets[n - 1]["targetId"]})
+            await asyncio.sleep(0.2)
+            self.page = None
+            return A.ActionResult(True, f"closed {len(action['ids'])} tab(s)")
+        if tool == "open_tabs":
+            urls = action.get("urls") or [await A.link_href(page, self.element(i)) for i in action["ids"]]
+            urls = [u for u in urls if u and u.startswith(("http://", "https://"))]
+            have = {t["url"].rstrip("/") for t in await self.browser.page_targets()}
+            if urls and not (urls := [u for u in dict.fromkeys(urls) if u.rstrip("/") not in have]):
+                return A.ActionResult(True, "not repeated: these are open in tabs already and it worked. If that completes "
+                                            "the request, use done; otherwise do the next part")
+            if not urls:
+                return A.ActionResult(False, "these aren't links")
+            new = [(await self.browser.cdp.send("Target.createTarget", {"url": u, "background": True}))["targetId"] for u in urls]
+            said = self.element(action["ids"][0]).name if len(urls) == 1 and not action.get("urls") else ""
+            # What they turned out to be: a link's text doesn't always say where it goes.
+            for _ in range(15):
+                titles = [t["title"] for t in await self.browser.page_targets() if t["targetId"] in new
+                          and t["title"] and t["title"] not in t["url"]]
+                if len(titles) == len(new):
+                    break
+                await asyncio.sleep(0.1)
+            return A.ActionResult(True, f"opened {len(urls)} new tab(s) behind this one"
+                                  + (": " + ", ".join(f'"{t[:60]}"' for t in titles[:8]) if titles else "")
+                                  + (f'. The link said "{said[:60]}" but this is a different page: search for that one if you need it'
+                                     if said and titles and not _shares_a_word(said, titles[0]) else ""))
+        if tool == "read_tabs":
+            tabs = self._find_tabs(action)
+            return A.ActionResult(bool(tabs), await self.read_tabs(tabs) if tabs else "no such tabs")
         if tool == "click_point":
             x, y = (float(v) for v in text.replace(" ", "").split(",")[:2])
             await A.mouse_click(page, x, y)
@@ -207,6 +256,38 @@ class BrowserSession:
             rc = await proc.wait()
             return A.ActionResult(rc == 0, f"opened {text}" if rc == 0 else f"no app named {text!r}")
         raise A.ActionError(f"unknown tool {tool!r}")
+
+    # ------------------------------------------------------------- other tabs, whole lists
+
+    TABS_CHARS = 12000   # of text from all the tabs read at once
+
+    def _find_tabs(self, action: dict) -> list[dict]:
+        """By number in the "Tabs:" line."""
+        return [self._tabs[i - 1] for i in action["ids"] if 0 < i <= len(self._tabs)]
+
+    async def read_tabs(self, tabs: list[dict]) -> str:
+        async def text(t: dict) -> str:
+            try:
+                page = await self.browser.attach(t)
+                for _ in range(40):   # just opened: blank at first, then only its beginning
+                    if await asyncio.wait_for(page.evaluate(LOADED_JS), 2) or t["url"] == "about:blank":
+                        break
+                    await asyncio.sleep(0.1)
+                r = await asyncio.wait_for(A.read(page), 4)
+                return r.detail
+            except Exception:  # noqa: BLE001
+                return "(couldn't be read from here: switch_tab to it, then read)"
+        texts = await asyncio.gather(*(text(t) for t in tabs))
+        room = self.TABS_CHARS // max(1, len(tabs))
+        return "\n\n".join(f'Tab "{t["title"][:60]}":\n{x[:room]}' for t, x in zip(tabs, texts))
+
+    async def items(self, whole: bool = False) -> list[dict]:
+        found, self.items_more = await items.items(self.page or await self.refresh_page(), whole)
+        self._links |= {x["text"]: x["href"] for x in found if x["href"]}
+        return found
+
+    async def click_in(self, item: str, button: str, allow=None) -> A.ActionResult:
+        return await items.click_in(self.page or await self.refresh_page(), item, button, self._links.get(item), allow)
 
     # ------------------------------------------------------------- Env protocol (agent)
 

@@ -65,6 +65,7 @@ async def _run(ext_port, cdp_port, site):
     hub = ExtensionHub()
     await hub.start(ext_port)
     ext = await hub.wait_for_browser(30)
+    assert not ext.outdated     # it says its version, and it's the one the engine expects
     web = BrowserSession(ext)
     page = await web.refresh_page()
     await A.navigate(page, site + "/form.html")
@@ -91,12 +92,29 @@ async def _run(ext_port, cdp_port, site):
     await asyncio.sleep(0.5)
     inbox = await web.snapshot()
     tabs_after = len(await ext.page_targets())
+    await web.execute({"tool": "navigate", "text": site + "/form.html", "new_tab": True})
+    form = await web.snapshot()
+    kept = [t["url"].rsplit("/", 1)[-1] for t in await ext.page_targets()]
+    # Whole lists, other tabs, and links opened behind this page.
+    await web.execute({"tool": "navigate", "text": site + "/inbox.html"})
+    await web.snapshot()
+    mails = await web.items()
+    archived = await web.click_in(next(m["text"] for m in mails if "GitHub" in m["text"]), "Archive")
+    await asyncio.sleep(0.3)
+    left = [m["text"][:6] for m in await web.items()]
+    tree = await web.snapshot()
+    here = tree.url
+    others = await web.execute({"tool": "read_tabs", "ids": [i + 1 for i, t in enumerate(web._tabs) if "form" in t["url"]]})
+    opened = await web.execute({"tool": "open_tabs", "urls": [site + "/shop.html", site + "/article.html"]})
+    again = await web.execute({"tool": "open_tabs", "urls": [site + "/shop.html"]})
+    await asyncio.sleep(0.5)
+    lists = (len(mails), archived, left, others.detail, opened, again, (await web.snapshot()).url == here, len(await ext.page_targets()))
     await direct.close()
-    return via_ext, via_port, (r1, r2, value, chosen), (tabs_before, tabs_after, inbox)
+    return via_ext, via_port, (r1, r2, value, chosen), (tabs_before, tabs_after, inbox), (form, kept), lists
 
 
 def test_extension_reads_and_acts_like_the_debug_port(setup):
-    via_ext, via_port, acted, tabs = asyncio.run(_run(*setup))
+    via_ext, via_port, acted, tabs, (form, kept), lists = asyncio.run(_run(*setup))
     assert via_ext.text() == via_port.text()          # the model sees the same page either way
     assert "First name" in via_ext.text() and len(via_ext.elements) > 5
     r1, r2, value, chosen = acted
@@ -105,3 +123,8 @@ def test_extension_reads_and_acts_like_the_debug_port(setup):
     print(f"\n{len(via_ext.elements)} elements, {len(via_ext.text())} chars, identical both ways; chose {chosen}")
     before, after, inbox = tabs
     assert after == before + 1 and "Reply" in inbox.text()
+    assert "First name" in form.text() and sorted(kept) == ["form.html", "form.html", "inbox.html"]   # nothing replaced
+    n, archived, left, others, opened, again, stayed, n_tabs = lists
+    assert n == 3 and archived.ok and left == ["Alex K", "Priya "], (n, archived, left)
+    assert "First name" in others
+    assert opened.ok and '"' in opened.detail and again.detail.startswith("not repeated") and stayed and n_tabs == 5, (opened, again, stayed, n_tabs)

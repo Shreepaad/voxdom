@@ -1,6 +1,10 @@
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
+
+os.environ["VOXDOM_HOME"] = tempfile.mkdtemp(prefix="voxdom-tests-")   # never the real notes, logs or socket
 
 from voxdom.browser.tree import build, load_raw
 

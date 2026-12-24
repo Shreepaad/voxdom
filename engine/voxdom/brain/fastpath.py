@@ -17,7 +17,7 @@ _FILLER_END = re.compile(r"(?:\s+(?:please|for me|thanks|thank you|now|again))+$
 _NOT_AN_APP = re.compile(
     r"\b(tab|tabs|link|links|email|emails|mail from|message from|page|file|files|folder|document|doc|issue|issues|"
     r"pull requests?|prs?|video|videos|menu|window|chat|thread|post|repo|repository|first|second|third|last|"
-    r"next|previous|new|one|this|that|it|settings for|reply|comments?|profile|account|cart|item)\b")
+    r"next|previous|new|one|all|every|everything|apps|app$|applications?|this|that|it|settings for|reply|comments?|profile|account|cart|item)\b")
 
 # (pattern, action or callable(match) -> action). Keys use Meta for Cmd.
 _Rule = Union[dict, Callable[[re.Match], Union[dict, None]]]
@@ -35,6 +35,12 @@ _RULES: list[tuple[re.Pattern, _Rule]] = [
     (re.compile(r"^(?:reopen|restore) (?:the )?(?:last |closed )+tab$"), {"tool": "key", "text": "Meta+Shift+T"}),
     (re.compile(r"^(?:reload|refresh)(?: (?:this|the) page| it)?$"), {"tool": "key", "text": "Meta+R"}),
     (re.compile(r"^minimi[sz]e(?: (?:this|the) window| it)?$"), {"tool": "key", "text": "Meta+M"}),
+    # macOS keeps these in every app's Window menu (Move & Resize › Left, Fill, Center).
+    (re.compile(r"^(?:put|move|snap|tile|place|send) (?:this|the|it)(?: window| app)? (?:to |on |onto |in )?(?:the )?"
+                r"(left|right|top|bottom)(?: half| side)?(?: of (?:the |my )?screen)?$"),
+     lambda m: {"tool": "menu_search", "text": f"Window Move & Resize {m.group(1).title()}"}),
+    (re.compile(r"^(?:maximi[sz]e|cent(?:er|re))(?: (?:this|the) window| it)?$"),
+     lambda m: {"tool": "menu_search", "text": "Window " + ("Fill" if m.group(0).startswith("max") else "Center")}),
     (re.compile(r"^(?:close|quit) (?:this|the) window$"), {"tool": "key", "text": "Meta+W"}),
     (re.compile(r"^undo(?: that| it)?$"), {"tool": "key", "text": "Meta+Z"}),
     (re.compile(r"^redo(?: that| it)?$"), {"tool": "key", "text": "Meta+Shift+Z"}),
@@ -51,6 +57,8 @@ _RULES: list[tuple[re.Pattern, _Rule]] = [
      lambda m: {"tool": "key", "text": {"space": "Space", "delete": "Backspace"}.get(m.group(1), m.group(1).capitalize())}),
     (re.compile(r"^(?:go to|open|navigate to|visit) ((?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|ai|edu|gov|co|app|me|tv|uk|us))$"),
      lambda m: {"tool": "navigate", "text": "https://" + m.group(1)}),
+    # The app in front, not one called "App...".
+    (re.compile(r"^(?:quit|close|exit) (?:out of )?(?:(?:this|that|the|current) )*app(?:lication)?$"), {"tool": "quit_app", "text": ""}),
     (re.compile(r"^(?:quit|close|exit) (?:out of )?(?:the )?([a-z0-9][a-z0-9 .+-]{1,30}?)(?: app| application)?$"),
      lambda m: None if _NOT_AN_APP.search(m.group(1)) else {"tool": "quit_app", "text": m.group(1).title()}),
     (re.compile(r"^(?:open|launch|start|switch to)(?: up)? (?:the )?([a-z0-9][a-z0-9 .+-]{1,30}?)(?: app)?$"),
@@ -71,7 +79,7 @@ def normalize(text: str) -> str:
 def match(text: str) -> dict | None:
     """An action for an instant command, or None to use the agent."""
     t = normalize(text)
-    if not t or len(t) > 40:
+    if not t or len(t) > 60:
         return None
     for pat, action in _RULES:
         m = pat.match(t)

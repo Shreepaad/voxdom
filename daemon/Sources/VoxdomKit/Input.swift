@@ -1,12 +1,29 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import os
+
+/// The user stopped what's running. An action is stopped by what was asked after its request
+/// arrived, so an old stop never reaches a new action.
+public enum Stop {
+    private static let count = OSAllocatedUnfairLock(initialState: 0)
+    private static var before = 0   // when the current request arrived (used where actions run)
+
+    public static func ask() { count.withLock { $0 += 1 } }
+    public static var asks: Int { count.withLock { $0 } }
+    public static func begin(_ asksThen: Int) { before = asksThen }
+    static var asked: Bool { asks != before }
+}
 
 /// Synthetic mouse and keyboard input through CoreGraphics events.
 public enum Input {
     static let source = CGEventSource(stateID: .hidSystemState)
 
+    /// Called with true before mouse events are sent and false after, however the action ends.
+    public static var onMouse: ((Bool) -> Void)?
+
     public static func click(at p: CGPoint, count: Int = 1, right: Bool = false) {
+        onMouse?(true); defer { onMouse?(false) }
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.post(tap: .cghidEventTap)
@@ -21,11 +38,13 @@ public enum Input {
     }
 
     public static func move(to p: CGPoint) {
+        onMouse?(true); defer { onMouse?(false) }
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
     }
 
     /// Press at one point, move in small steps, release at another (pieces, sliders, files).
     public static func drag(from a: CGPoint, to b: CGPoint, steps: Int = 12) {
+        onMouse?(true); defer { onMouse?(false) }
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
         CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(60_000)
@@ -40,17 +59,20 @@ public enum Input {
     }
 
     public static func scroll(at p: CGPoint, dy: Int32, dx: Int32 = 0) {
+        onMouse?(true); defer { onMouse?(false) }
         let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
         e?.location = p
         e?.post(tap: .cghidEventTap)
     }
 
     /// Type arbitrary Unicode text as keyboard events (works in nearly every app).
-    public static func type(_ text: String) {
+    /// Returns how much of it was typed (all, unless stopped).
+    @discardableResult
+    public static func type(_ text: String) -> Int {
         let utf16 = Array(text.utf16)
         var i = 0
-        while i < utf16.count {
-            let chunk = Array(utf16[i..<min(i + 16, utf16.count)])
+        while i < utf16.count, !Stop.asked {
+            let chunk = chunk(utf16, from: i)
             if chunk == [10] || chunk == [13] {
                 key(UInt16(kVK_Return), flags: [])
             } else {
@@ -61,9 +83,17 @@ public enum Input {
                 up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
                 up?.post(tap: .cghidEventTap)
             }
-            i += 16
+            i += chunk.count
             usleep(2000)
         }
+        return i
+    }
+
+    /// Up to 16 units per key event, never cutting an emoji (two units) in half.
+    static func chunk(_ utf16: [UInt16], from i: Int) -> [UInt16] {
+        var end = min(i + 16, utf16.count)
+        if end < utf16.count, UTF16.isLeadSurrogate(utf16[end - 1]) { end -= 1 }
+        return Array(utf16[i..<end])
     }
 
     public static func key(_ code: UInt16, flags: CGEventFlags) {
@@ -110,8 +140,8 @@ public enum Input {
             "mute": 7, "volumemute": 7, "unmute": 7,
             "brightnessup": 2, "brightnessdown": 3,
             "play": 16, "pause": 16, "playpause": 16,
-            "next": 17, "nexttrack": 17, "fastforward": 19,
-            "previous": 18, "prev": 18, "previoustrack": 18, "prevtrack": 18, "rewind": 20,
+            "next": 17, "nexttrack": 17, "tracknext": 17, "fastforward": 19,
+            "previous": 18, "prev": 18, "previoustrack": 18, "trackprevious": 18, "prevtrack": 18, "rewind": 20,
         ]
         return keys[n]
     }
@@ -155,18 +185,42 @@ public enum Input {
 
     /// Paste text through the clipboard, restoring the previous contents afterwards.
     public static func paste(_ text: String) {
-        let pb = NSPasteboard.general
-        let saved = pb.pasteboardItems?.compactMap { item -> NSPasteboardItem? in
-            let copy = NSPasteboardItem()
-            for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t) } }
-            return copy
-        } ?? []
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+        let count = lend(.general, text)
         key(UInt16(kVK_ANSI_V), flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { giveBack(.general, count) }
+    }
+
+    private static let lendLock = NSLock()
+    /// The clipboard's own contents while it carries pasted text, and the change count that text gave it.
+    private static var lent: (items: [NSPasteboardItem], count: Int)?
+
+    /// Puts text on the clipboard, keeping what was there. A second paste before the first is
+    /// given back keeps the original contents, not the first paste's text.
+    static func lend(_ pb: NSPasteboard, _ text: String) -> Int {
+        lendLock.withLock {
+            var saved = lent?.items ?? []
+            if lent?.count != pb.changeCount {
+                saved = pb.pasteboardItems?.map { item in
+                    let copy = NSPasteboardItem()
+                    for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t) } }
+                    return copy
+                } ?? []
+            }
             pb.clearContents()
-            if !saved.isEmpty { pb.writeObjects(saved) }
+            pb.setString(text, forType: .string)
+            lent = (saved, pb.changeCount)
+            return pb.changeCount
+        }
+    }
+
+    /// Unless a later paste is using it, or something else was copied since.
+    static func giveBack(_ pb: NSPasteboard, _ count: Int) {
+        lendLock.withLock {
+            guard let l = lent, l.count == count else { return }
+            lent = nil
+            guard pb.changeCount == count else { return }
+            pb.clearContents()
+            if !l.items.isEmpty { pb.writeObjects(l.items) }
         }
     }
 }

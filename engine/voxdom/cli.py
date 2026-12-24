@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("engine", help="run the engine server (models stay loaded)")
     p.add_argument("--model", default=None)
-    p.add_argument("--no-speech", action="store_true", help="skip loading STT/TTS")
+    p.add_argument("--no-speech", action="store_true", help="don't speak replies")
     p.add_argument("--no-vision", action="store_true", help="disable the vision fallback")
 
     p = sub.add_parser("eval", help="run the eval suite")

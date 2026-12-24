@@ -15,6 +15,9 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var micStartMs: Double = 0
     let recording = Recording()
     var liveTask: Task<Void, Never>?
+    var dictating = false   // the key is held with Shift: write what's said instead of doing it
+    var dictation = Dictation()   // main thread only
+    var lastState: [String: Any] = [:]
     /// Live transcription while the key is held: needs 0.6 s of audio, refreshed every 0.3 s.
     static let liveInterval: UInt64 = 300_000_000
     let speaker = AudioOut()
@@ -32,6 +35,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var quitting = false
     var recentApps: [FrontApp] = []
     var busy = false
+    var engineReady = false   // the model is loaded (the engine accepts the connection ~10 s earlier)
     let config = Config.load()
     let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     var engineStarted = Date.distantPast
@@ -46,7 +50,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshPermissions()
         if ok {
             if hud.model.phase == .error { hud.set(.idle) }
-            updateStatus("Ready: hold Right Option to talk")
+            updateStatus(engineReady ? "Ready: hold Right Option to talk" : "Loading…")
             return
         }
         hud.set(.error, line: "Allow Voxdom in Settings › Privacy & Security › System & App Protection Override")
@@ -76,11 +80,12 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { DispatchQueue.main.async { self.mic.prepare() } }
         }
         startHotkey()
-        hotkey.onDown = { [weak self] in self?.pttDown() }
+        hotkey.onDown = { [weak self] dictate in self?.pttDown(dictate: dictate) }
         hotkey.onUp = { [weak self] held in self?.pttUp(held) }
         hotkey.onConfirmKey = { [weak self] ok in self?.link.send(["type": "confirm", "ok": ok]) }
         hotkey.onEscape = { [weak self] in
             guard let self, self.busy || self.speaker.isPlaying else { return }
+            Stop.ask()
             self.stopSaying()
             self.link.send(["type": "cancel"])
         }
@@ -121,19 +126,33 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)),
                                                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        link.onFrame = { [weak self] f in self?.onFrame(f) }
+        link.onFrame = { [weak self] m in
+            guard let self else { return }
+            if m["type"] as? String == "request" {
+                let asks = Stop.asks
+                self.axQueue.async { Stop.begin(asks); self.serve(m) }
+            } else { DispatchQueue.main.async { self.handle(m) } }
+        }
         inspector.onVisibilityChange = { [weak self] on in self?.link.send(["type": "inspector", "on": on]) }
         link.onConnect = { [weak self] in
             guard let self else { return }
             // A restarted engine starts with the inspector off: tell it again.
             DispatchQueue.main.async { if self.inspector.isOpen { self.link.send(["type": "inspector", "on": true]) } }
-            self.updateStatus("Engine connected")
-            self.hud.setPart("Language model", .ready)
+            self.updateStatus("Loading the language model…")
         }
         link.onDisconnect = { [weak self] in
             guard let self else { return }
             self.updateStatus("Engine disconnected")
             self.hud.setPart("Language model", .loading)
+            DispatchQueue.main.async {
+                self.engineReady = false
+                self.hotkey.capturingConfirm = false   // nobody is asking any more: give Return and Esc back
+                let unwritten = self.dictation.takeUnwritten()
+                _ = self.dictation.end()
+                if !unwritten.isEmpty, !self.quitting { self.keepDictation(unwritten) }
+                else if self.busy, !self.quitting { self.hud.set(.error, line: "The engine stopped. Restarting it…") }
+                self.busy = false
+            }
             // If the engine we were talking to wasn't ours (or died), start our own.
             if self.config.autostartEngine { self.superviseEngine() }
         }
@@ -168,14 +187,30 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Push to talk
 
-    func pttDown() {
+    func pttDown(dictate: Bool) {
         // Still starting: show what's loading instead of an error.
-        guard link.connected, Transcriber.shared.isReady else { hud.keepVisible(); return }
-        hud.begin()
+        guard engineReady, Transcriber.shared.isReady else { hud.keepVisible(); return }
+        // A question is waiting for Return or Esc: it stays in view, and nothing is recorded.
+        if dictate, hotkey.capturingConfirm { hud.keepVisible(); return }
+        dictating = dictate
+        if !dictate {
+            let waited = dictation.on
+            endDictation()
+            if waited, hotkey.capturingConfirm { return }   // a question that waited: read it before answering
+        }
+        hud.begin(dictating: dictate)
         recording.reset()
         // Mic first: every millisecond before it runs is speech that gets cut off.
         do { try mic.start() } catch { hud.set(.error, line: "Mic error: \(error.localizedDescription)"); return }
         stopSaying()
+        if dictate {   // a running command goes on
+            let state = lastState["state"] as? String ?? "idle"
+            dictation.begin(resume: busy && !["listening", "confirm"].contains(state) ? lastState : nil)
+            hud.set(.listening)
+            startLiveTranscription()
+            return
+        }
+        Stop.ask()   // a tap stops what's running, a new command replaces it
         axQueue.async { self.follow.reset() }
         link.send(["type": "ptt_down", "context": context(contextApp(skipTerminals: false))])
         hud.set(.listening)
@@ -203,18 +238,21 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func pttUp(_ held: TimeInterval) {
+        guard mic.running else { return }   // the key went down while still loading: nothing was recorded
         mic.stop()
         hud.setLevel(0)
         if held < hotkey.minHold {
             // A tap, not a hold: treat as "stop".
-            link.send(["type": "cancel"])
+            liveTask?.cancel()
+            if !dictating { link.send(["type": "cancel"]) }
             hud.set(.idle, line: "")
+            if !dictation.waiting() { endDictation() }
             return
         }
         let live = liveTask
         liveTask = nil
         live?.cancel()
-        let rec = recording, micMs = micStartMs.rounded()
+        let rec = recording, micMs = micStartMs.rounded(), dictate = dictating
         hud.set(.transcribing)
         Task.detached { [weak self] in
             let t0 = Date()
@@ -228,8 +266,57 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 text = await Transcriber.shared.transcribe(samples)
             }
             let ms = (Date().timeIntervalSince(t0) * 1000).rounded()
+            if dictate {
+                DispatchQueue.main.async { self?.write(text) }
+                return
+            }
+            guard self?.engineReady == true else {
+                self?.hud.set(.error, line: "The engine is restarting. Say that again in a moment.")
+                return
+            }
             self?.link.send(["type": "ptt_up", "mic_start_ms": micMs, "text": text, "stt_ms": ms,
                              "reused_live": reused, "audio_s": (Double(samples.count) / 160).rounded() / 100])
+        }
+    }
+
+    // MARK: - Dictation
+
+    /// The engine tidies what was said and asks for it to be written; without one it's written as heard.
+    func write(_ text: String) {
+        hud.setHeard(text, live: false)
+        guard engineReady else {
+            let terminal = Self.terminals.contains(FrontApp.current()?.bundle ?? "")
+            axQueue.async {
+                let r = text.isEmpty ? ActionResult(false, "Didn't hear anything") : AXActions.insert(text, terminal: terminal)
+                DispatchQueue.main.async { self.wrote(r.ok, r.detail) }
+            }
+            return
+        }
+        let id = dictation.send(text)
+        link.send(["type": "dictation", "text": text])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [self] in
+            if dictation.waiting(id) { keepDictation(dictation.takeUnwritten()); endDictation() }
+        }
+    }
+
+    func wrote(_ ok: Bool, _ detail: String) {
+        // Talking again, or a command was started since: that has the card; only a failure gets a line.
+        guard dictating, !mic.running, !dictation.waiting() else { if !ok { hud.setLine(detail) }; return }
+        hud.set(ok ? .done : .error, line: ok ? "" : detail)
+        endDictation()
+    }
+
+    /// The engine never wrote it: don't lose what was said.
+    func keepDictation(_ text: String) {
+        if !text.isEmpty { AXActions.copy(text) }
+        hud.set(.error, line: "The engine didn't answer." + (text.isEmpty ? "" : " Copied: click where it goes and press ⌘V"))
+    }
+
+    /// Back to the command that was running meanwhile, if any.
+    func endDictation() {
+        for m in dictation.end() {
+            handle(m)
+            if m["type"] as? String == "confirm_request" { link.send(["type": "confirm_shown", "shown": true]) }
         }
     }
 
@@ -253,10 +340,9 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if self.sayPending == 0 && !self.speaker.isPlaying { self.hud.setSpeaking(false) }
                     return
                 }
-                self.currentRate = Voice.sampleRate
                 if self.hud.model.line.isEmpty { self.hud.setLine(text) }
                 self.hud.keepVisible()
-                self.speaker.play(data, sampleRate: Voice.sampleRate)
+                self.speaker.play(data)
             }
         }
     }
@@ -270,19 +356,14 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Engine messages
 
-    func onFrame(_ f: EngineLink.Frame) {
-        switch f {
-        case .audioOut(_, let data):
-            speaker.play(data, sampleRate: currentRate)
-        case .json(let m):
-            handle(m)
-        }
-    }
-
-    var currentRate: Double = 24000
-
+    /// Main thread only.
     func handle(_ m: [String: Any]) {
         let type = m["type"] as? String ?? ""
+        if dictation.holds(m) {
+            // Its time limit waits until you can see it (see endDictation).
+            if type == "confirm_request" { link.send(["type": "confirm_shown", "shown": false]) }
+            return
+        }
         if type.hasPrefix("inspect_") || type == "agent_done" || type == "transcript" {
             // The inspector shows these live (in memory only); its model lives on the main thread.
             DispatchQueue.main.async {
@@ -291,14 +372,16 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if type.hasPrefix("inspect_") { return }
         }
         switch type {
-        case "request": axQueue.async { self.serve(m) }
+        case "hello_ok":
+            engineReady = true
+            hud.setPart("Language model", .ready)
+            updateStatus("Ready: hold Right Option to talk")
         case "state":
             let s = m["state"] as? String ?? "idle"
             busy = !["idle"].contains(s)
+            lastState = m
             if s == "idle" && speaker.isPlaying { return }  // keep showing the result while it's read out
             hud.set(HUDModel.Phase(rawValue: s) ?? .thinking)
-        case "partial_transcript":
-            hud.setHeard(m["text"] as? String ?? "", live: true)
         case "transcript":
             let text = m["text"] as? String ?? ""
             hud.setHeard(text, live: false)
@@ -315,12 +398,12 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let r = m["rect"] as? [Double] { hud.flash(r, color: .systemRed, duration: 4, label: "Needs your OK") }
         case "confirm_result":
             hotkey.capturingConfirm = false
-        case "audio_start":
-            currentRate = (m["sample_rate"] as? Double) ?? 24000
-            if let t = m["text"] as? String, hud.model.line.isEmpty { hud.setLine(t) }
-            hud.keepVisible()
+        case "dictated":
+            dictation.written()
+            if dictating, !mic.running { hud.setHeard(m["text"] as? String ?? "", live: false) }
+            wrote(m["ok"] as? Bool ?? false, m["detail"] as? String ?? "")
         case "audio_stop": stopSaying()
-        case "say": DispatchQueue.main.async { self.say(m["text"] as? String ?? "") }
+        case "say": if !mic.running { say(m["text"] as? String ?? "") }   // never talk into the open mic
         case "agent_done":
             let status = m["status"] as? String ?? ""
             let speech = m["speech"] as? String ?? ""
@@ -364,7 +447,11 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "drag": return "Dragging \(name.map { "“\($0)”" } ?? "")"
         case "back": return "Going back"
         case "new_tab": return "Opening a new tab"
+        case "each": return (a["do"] == nil || a["do"] is NSNull ? "Checking each: " : "For each: ") + (text ?? "")
+        case "open_tabs": return "Opening links in new tabs"
+        case "read_tabs": return "Reading other tabs"
         case "switch_tab": return "Switching to \(q(name ?? text))"
+        case "close_tabs": return "Closing tabs"
         case "menu_search": return "Menu › \(text ?? "")"
         case "open_app": return "Opening \(text ?? "app")"
         case "quit_app": return "Quitting \(text.flatMap { $0.isEmpty ? nil : $0 } ?? "the app")"
@@ -403,8 +490,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reply["front"] = Int(front ?? 0)
         case "ax_snapshot":
             do {
-                let wantFront = (m["front"] as? Bool) == true
-                let target = pid ?? (wantFront ? FrontApp.current()?.pid : nil) ?? contextApp(skipTerminals: true)?.pid
+                let target = pid ?? contextApp(skipTerminals: true)?.pid
                 let page = (m["skip_url"] as? String).map { (url: $0, title: m["skip_title"] as? String ?? "") }
                 reply.merge(try scraper.snapshot(pid: target, skipPage: page).json()) { $1 }
                 reply["apps"] = FrontApp.running()
@@ -427,31 +513,34 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             reply["events"] = AXEvents.shared.end()
             reply["ok"] = true
+        case "ax_shortcuts":
+            reply["shortcuts"] = (pid ?? scraper.last?.pid).map { scraper.allShortcuts(pid: $0) } ?? []
         case "ax_selection":
             reply["text"] = AXActions.selection()
         case "ax_replace_selection":
             if pid != nil { actions.activateTarget(pid) }   // the selection is in the task's app
             reply.merge(AXActions.replaceSelection(m["text"] as? String ?? "").json) { $1 }
+        case "insert_text":
+            let front = FrontApp.current()?.bundle ?? ""
+            reply.merge(AXActions.insert(m["text"] as? String ?? "", terminal: Self.terminals.contains(front)).json) { $1 }
         case "activate_app":
             let name = m["name"] as? String ?? ""
             let r = actions.execute(["tool": "open_app", "text": name], pid: nil)
             reply["ok"] = r.ok
-            reply["pid"] = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+            reply["pid"] = Int(r.launched ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         case "capture_window":
             guard let p = pid ?? scraper.last?.pid else { reply["error"] = "no app"; break }
-            let sem = DispatchSemaphore(value: 0)
-            Task {
+            let width = m["max_width"] as? Int ?? 1280
+            let shot = Capture.wait(5) {
                 do {
-                    let (png, frame) = try await Capture.window(pid: p, maxWidth: m["max_width"] as? Int ?? 1280)
-                    reply["png_base64"] = png.base64EncodedString()
-                    reply["frame"] = [frame.minX, frame.minY, frame.width, frame.height]
+                    let (png, frame) = try await Capture.window(pid: p, maxWidth: width)
+                    return ["png_base64": png.base64EncodedString(), "frame": [frame.minX, frame.minY, frame.width, frame.height]]
                 } catch {
-                    reply["error"] = Capture.hasPermission ? "\(error)" : "Screen Recording permission not granted"
                     if !Capture.hasPermission { Capture.requestPermission() }
+                    return ["error": Capture.hasPermission ? "\(error)" : "Screen Recording permission not granted"]
                 }
-                sem.signal()
             }
-            sem.wait()
+            reply.merge(shot ?? ["error": "the window picture took too long"]) { $1 }
         default:
             reply["error"] = "unknown request \(req)"
         }
@@ -529,6 +618,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Starting…", action: nil, keyEquivalent: "").tag = 1
         menu.addItem(.separator())
         menu.addItem(withTitle: "Hold Right Option to talk · Esc to stop", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Hold Shift + Right Option to dictate", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Type a Command…", action: #selector(typeCommand), keyEquivalent: "t").target = self
         let insp = NSMenuItem(title: "Show Inspector", action: #selector(toggleInspector), keyEquivalent: "i")
         insp.target = self
@@ -557,7 +647,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Type instead of talking (quiet places, names speech keeps getting wrong).
     @objc func typeCommand() {
-        guard link.connected else { hud.set(.error, line: "Engine not running"); return }
+        guard engineReady else { hud.set(.error, line: "The engine isn't ready yet"); return }
         let ctx = context(contextApp(skipTerminals: false))   // the app you were in, before this window
         axQueue.async { self.follow.reset() }
         let previous = NSWorkspace.shared.frontmostApplication

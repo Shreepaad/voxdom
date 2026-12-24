@@ -102,25 +102,18 @@ public final class AudioIn {
 public final class AudioOut {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private var format: AVAudioFormat
+    private let format = AVAudioFormat(standardFormatWithSampleRate: Voice.sampleRate, channels: 1)!
     private let queue = DispatchQueue(label: "voxdom.audio.out")
     public private(set) var pending = 0
     public var onIdle: (() -> Void)?
 
-    public init(sampleRate: Double = 24000) {
-        format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+    public init() {
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
     }
 
-    public func play(_ samples: Data, sampleRate: Double = 24000) {
+    public func play(_ samples: Data) {
         queue.async { [self] in
-            if sampleRate != format.sampleRate {
-                engine.stop()
-                format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-                engine.disconnectNodeOutput(player)
-                engine.connect(player, to: engine.mainMixerNode, format: format)
-            }
             if !engine.isRunning { try? engine.start() }
             let n = samples.count / 4
             guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }

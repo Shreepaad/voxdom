@@ -1,0 +1,48 @@
+# Tabs picked by what they are about, not by a word in the title (a real request that failed).
+- id: tabs-close-by-topic
+  category: tabs
+  url: /inbox.html
+  request: Can you close all the AI or ML related tabs? Not an exact word match, use your judgment.
+  auto_confirm: true
+  tabs: &all
+    - "Attention Is All You Need - arXiv"
+    - "Student Grades"
+    - "PyTorch documentation"
+    - "AirPods Pro - Apple"
+    - "Hugging Face - Models"
+    - "Best sourdough recipe"
+    - "Fine-tuning LLMs with LoRA"
+    - "HTML form validation - MDN"
+    - "Neural networks - 3Blue1Brown"
+    - "Main Street Diner hours"
+    - "Cheap flights to Denver"
+    - "Backpropagation explained"
+    - "Train times: Boston to Portland"
+    - "Kaggle: Titanic classifier"
+    - "Air Jordan sale"
+  tabs_left: &left ["Student Grades", "AirPods Pro - Apple", "Best sourdough recipe", "HTML form validation - MDN", "Main Street Diner hours", "Cheap flights to Denver", "Train times: Boston to Portland", "Air Jordan sale"]
+  check: "true"
+- id: tabs-close-by-topic-follow-up
+  category: tabs
+  url: /inbox.html
+  requests: ["do I have any tabs open about machine learning?", "close those"]
+  auto_confirm: true
+  tabs: *all
+  tabs_left: *left
+  tabs_missed_ok: 3   # "those" are the ones its answer named, which needn't be every one
+  check: "true"
+- id: tabs-close-named
+  category: tabs
+  url: /inbox.html
+  request: close the flights tab
+  tabs: ["Student Grades", "Cheap flights to Denver", "Best sourdough recipe"]
+  tabs_left: ["Student Grades", "Best sourdough recipe"]
+  check: "true"
+- id: tabs-ask-before-closing-several
+  category: tabs
+  url: /inbox.html
+  request: close the recipe tabs
+  expect_confirm: true
+  tabs: ["Best sourdough recipe", "Easy pasta carbonara", "Student Grades"]
+  tabs_left: ["Best sourdough recipe", "Easy pasta carbonara", "Student Grades"]
+  check: "true"

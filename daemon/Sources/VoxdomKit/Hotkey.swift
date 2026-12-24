@@ -2,12 +2,12 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-/// Global push-to-talk on a modifier key (default: Right Option), plus
+/// Global push-to-talk on a modifier key (default: Right Option; with Shift held: dictation), plus
 /// Return/Escape capture while a confirmation is pending.
 public final class Hotkey {
     public var keyCode: Int64 = Int64(kVK_RightOption)
     public var minHold: TimeInterval = 0.25
-    public var onDown: (() -> Void)?
+    public var onDown: ((_ dictate: Bool) -> Void)?
     public var onUp: ((TimeInterval) -> Void)?
     public var onConfirmKey: ((Bool) -> Void)?
     public var onEscape: (() -> Void)?
@@ -36,18 +36,20 @@ public final class Hotkey {
         return true
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         if type == .flagsChanged && code == keyCode {
-            let pressed = event.flags.contains(.maskAlternate)
-            if pressed && down == nil {
+            // Once it's down, the next change of this key is its release, whatever else is held
+            // (with the other Option key also down, the Option flag stays set).
+            if down == nil, event.flags.contains(.maskAlternate) {
                 down = Date()
-                DispatchQueue.main.async { self.onDown?() }
-            } else if !pressed, let d = down {
+                let dictate = event.flags.contains(.maskShift)
+                DispatchQueue.main.async { self.onDown?(dictate) }
+            } else if let d = down {
                 down = nil
                 let held = Date().timeIntervalSince(d)
                 DispatchQueue.main.async { self.onUp?(held) }
@@ -60,7 +62,8 @@ public final class Hotkey {
                 DispatchQueue.main.async { self.onConfirmKey?(yes) }
                 return nil  // swallow: never let Return reach the app while confirming
             }
-            if code == Int64(kVK_Escape) && down == nil {
+            // Not the Escape Voxdom presses itself: that would stop its own command.
+            if code == Int64(kVK_Escape) && down == nil && event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) {
                 DispatchQueue.main.async { self.onEscape?() }
             }
         }

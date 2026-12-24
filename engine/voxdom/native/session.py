@@ -121,6 +121,7 @@ class NativeSession:
         self._web_by_pid: dict[int, object] = {}   # which app each one is, learned while it's in front
         self.screen: BrowserWindow | None = None   # page + browser window, when both were read
         self._in_window = False                    # the last action was on the browser, not the page
+        self._own_tabs: set[str] = set()           # tabs this command opened (it may reuse them)
 
     async def _web_in_front(self):
         if self.hub is None or not self.hub.browsers:
@@ -157,10 +158,22 @@ class NativeSession:
     @staticmethod
     def _browser_level(action: dict) -> bool:
         tool = action.get("tool")
-        if tool in ("open_app", "quit_app", "click_point"):   # click_point: vision gives screen points
+        if tool in ("open_app", "quit_app", "click_point", "close_tabs"):   # click_point: vision gives screen points
             return True
         combo = (action.get("keys") or action.get("text") or "") if tool == "key" else ""
         return any(m in combo for m in ("Meta+", "Ctrl+", "Control+", "Cmd+"))
+
+    # The keyboard's special keys, as the daemon knows them (mediaKey in Input.swift): never the page's.
+    MEDIA_KEYS = set("volumeup soundup volumedown sounddown mute volumemute unmute brightnessup brightnessdown play pause "
+                     "playpause next nexttrack fastforward previous prev previoustrack prevtrack tracknext trackprevious "
+                     "rewind".split())
+
+    @classmethod
+    def _media_key(cls, action: dict) -> bool:
+        if action.get("tool") != "key":
+            return False
+        key = (action.get("keys") or action.get("text") or "").split("+")[-1].strip().lower()
+        return re.sub(r"^audio", "", re.sub(r"^media", "", re.sub(r"[_-]", "", key))) in cls.MEDIA_KEYS
 
     def take_events(self) -> list[str]:
         """What the app reported since the last call (accessibility notifications)."""
@@ -189,13 +202,16 @@ class NativeSession:
         return await self._read()
 
     async def _read(self, **skip) -> NativeTree:
-        r = await self.link.request("ax_snapshot", pid=self.pid, front=self.pid is None, timeout=4.0, **skip)
+        r = await self.link.request("ax_snapshot", pid=self.pid, timeout=4.0, **skip)
         if r.get("error"):
             raise RuntimeError(r["error"])
         els = {int(k): _element(v) for k, v in r.get("elements", {}).items()}
         self.tree = NativeTree(r.get("app", ""), r.get("window", ""), r.get("lines", []), els,
                                title=r.get("window", ""))
         self.tree.apps = r.get("apps") or []
+        # A page read through Accessibility. Only real sites: apps made of web pages have addresses of their own.
+        if (r.get("url") or "").startswith(("http://", "https://")):
+            self.tree.url = r["url"]
         self.tree.timings = {k: round(v, 1) for k, v in (r.get("timings") or {}).items()}
         if r.get("pid"):
             self.pid = r["pid"]
@@ -210,24 +226,73 @@ class NativeSession:
                 n = self.screen.window_id(action.get("element_id"))
                 if n is not None:
                     action = dict(action, element_id=n)
+                if action.get("ids"):   # a page has "tabs" of its own: those aren't the browser's
+                    ids = [n for i in action["ids"] if (n := self.screen.window_id(i)) is not None]
+                    if len(ids) < len(action["ids"]):
+                        return NativeResult(False, "not done: some of these are parts of the page, not the browser's tabs")
+                    action = dict(action, ids=ids)
         return await self._execute_native(action)
 
     # Found by their text: on the page, or else in the browser's window.
     BY_TEXT = {"click", "double_click", "hover", "right_click", "find", "menu_search"}
 
+    def _page_tabs(self, ids: list[int]) -> dict[int, int | None]:
+        """The page list's number for each tab picked in the browser's window (None: can't tell).
+        The window may shorten a title or add to it ("... - Audio playing"). Every tab of the window
+        is matched, in order, so two with the same title stay apart and an exact title is never
+        given to a tab that only starts with it."""
+        flat = lambda s: " ".join(s.split())
+        titles = [flat(t["title"]) for t in self.web._tabs]
+        roles = {self.screen.find(i).role for i in ids}
+        strip = [e for e in self.screen.elements.values() if self.screen.window_id(e.id) is not None and e.role in roles]
+        found: dict[int, int | None] = {e.id: None for e in strip}
+        cut = lambda n: n.endswith("…") and len(n) > 40
+        exact = lambda n, t: t == n or (cut(n) and t.startswith(n[:-1]))
+        longer = lambda n, t: bool(t) and re.match(r"\s+[-–—|•(]", n[len(t):]) is not None and n.startswith(t)
+        for fits in (exact, longer):
+            for e in strip:
+                left = [i for i, t in enumerate(titles) if i + 1 not in found.values() and fits(flat(e.name), t)]
+                if found[e.id] is None and left:
+                    found[e.id] = 1 + max(left, key=lambda i: (len(titles[i]) if fits is longer else 0, -i))
+        return {i: found.get(i) for i in ids}
+
+    async def _read_page_tabs(self, action: dict):
+        """Tabs numbered as parts of the browser's window, read through the extension."""
+        ids = [i for i in action["ids"] if self.screen.window_id(i) is not None]
+        if not ids:
+            return NativeResult(False, "these aren't the browser's tabs; use the numbers under \"Browser window:\"")
+        tabs = self._page_tabs(ids)
+        known = [n for n in tabs.values() if n]
+        r = await self.web.execute(dict(action, ids=known)) if known else NativeResult(False)
+        lost = [f'Tab "{self.screen.find(i).name[:60]}":\n(couldn\'t be read from here: switch_tab to it, then read)'
+                for i, n in tabs.items() if not n]
+        return NativeResult(r.ok, "\n\n".join([r.detail] * bool(known) + lost))
+
     async def _execute_in_browser(self, action: dict):
         """Run it on the page. None: it belongs to the browser itself (its tabs, menus, keys)."""
         tool, eid = action.get("tool"), action.get("element_id")
+        if self._media_key(action):
+            return None
+        if tool == "read_tabs":
+            return await (self.web.execute(action) if self.screen is None else self._read_page_tabs(action))
+        if tool == "open_tabs" and self.screen is not None and \
+                any(self.screen.window_id(i) is not None for i in action.get("ids") or []):
+            return NativeResult(False, "only links on the page can be opened in tabs, not parts of the browser's window")
+        if tool == "close_tabs" and self.screen is None:   # numbered by the page's "Tabs:" line
+            return await self.web.execute(action)
         self._in_window = (self._browser_level(action)
                            or (self.screen is not None and self.screen.window_id(eid) is not None)
                            or (eid is None and self._in_window and tool in ("key", "type", "type_submit")))
         if self._in_window:
             return None
-        try:
-            await self.link.request("action_begins", timeout=1.0)   # so an app this opens is noticed
-        except (asyncio.TimeoutError, ConnectionError):
-            pass
+        await self._begins()
+        page = getattr(self.web, "page", None)
+        if tool == "navigate" and page is not None and page.url != "about:blank" and page.target_id not in self._own_tabs:
+            # A new tab, as in apps without the extension: the open one may hold something half-written.
+            action = dict(action, new_tab=True)
         r = await self.web.execute(action)
+        if action.get("new_tab"):
+            self._own_tabs.add(self.web.page.target_id)
         if not getattr(r, "ok", True) and self.screen is not None and eid is None and tool in self.BY_TEXT:
             there = await self._execute_native(action)
             if there.ok:
@@ -235,8 +300,32 @@ class NativeSession:
                 return there
         return r
 
+    async def _begins(self) -> None:
+        """Tells the daemon an action starts, so an app it opens is noticed."""
+        try:
+            await self.link.request("action_begins", timeout=1.0)
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+
+    async def items(self, whole: bool = False) -> list[dict] | None:
+        """The page's list. None in an app, or a browser without the extension: read its window's rows."""
+        return await self.web.items(whole) if self.web is not None else None
+
+    @property
+    def items_more(self) -> bool:
+        return getattr(self.web, "items_more", False)
+
+    async def click_in(self, item: str, button: str, allow=None):
+        await self._begins()
+        self._in_window = False
+        return await self.web.click_in(item, button, allow)
+
     async def _execute_native(self, action: dict) -> NativeResult:
         tool, text, eid = action.get("tool"), (action.get("text") or "").strip(), action.get("element_id")
+        if tool == "read_tabs":
+            return await self._read_tabs(action["ids"])
+        if tool == "open_tabs":
+            return NativeResult(False, "needs Voxdom's browser extension; open them one at a time")
         if tool == "switch_tab":
             # In a native browser the tabs are on screen as buttons/radios: click it, or Cmd+N.
             if eid is not None:
@@ -264,12 +353,34 @@ class NativeSession:
             action = dict(action, tool="click_text", count=2 if tool == "double_click" else 1)
         elif tool in ("hover", "right_click") and eid is None and text:
             action = dict(action, tool=tool + "_text")
-        r = await self.link.request("ax_action", action=action, pid=self.pid, timeout=8.0)
+        r = await self.link.request("ax_action", action=action, pid=self.pid,
+                                    timeout=8.0 + 3 * len(action.get("ids") or []))
         ok = bool(r.get("ok"))
         if ok and action.get("tool") in self.SWITCHES_APP:
             # next snapshot: the app it opened, or whatever app is now in front
-            self.pid = (r.get("front") or None) if action.get("tool") == "open_app" else None
+            # (one that is slow to start isn't in front yet, so its own id counts first)
+            self.pid = (r.get("launched") or r.get("front") or None) if action.get("tool") == "open_app" else None
         return NativeResult(ok, r.get("detail", r.get("error", "")))
+
+    async def _read_tabs(self, ids: list[int]) -> NativeResult:
+        """Without the extension a tab can only be read by going to it. Ends on the tab it started from."""
+        tabs = [self.tree.find(i) for i in ids]
+        if not tabs or None in tabs:
+            return NativeResult(False, "read_tabs needs the numbers of tabs on this screen")
+        # The one in front, of the same row of tabs (a page can have tabs and radio buttons too).
+        start = next((e.id for e in self.tree.elements.values() if (e.role, e.context) == (tabs[0].role, tabs[0].context)
+                      and {"selected", "checked"} & set(e.states)), None)
+        names, out, read = {e.id: e.name for e in tabs}, [], False
+        for i in ids:
+            r = await self._execute_native({"tool": "click", "element_id": i, "text": None})
+            if r.ok:
+                await self.settle("full")
+                r = await self._execute_native({"tool": "read", "element_id": None, "text": ""})
+                read = read or r.ok
+            out.append(f'Tab "{names[i][:60]}":\n{r.detail[:12000 // len(ids)]}')
+        if start is not None:
+            await self._execute_native({"tool": "click", "element_id": start, "text": None})
+        return NativeResult(read, "\n\n".join(out))
 
     def _point(self, end: tuple) -> tuple[float, float] | None:
         if end[0] == "pt":
@@ -317,6 +428,10 @@ class NativeSession:
             return await self.web.replace_selection(text)
         r = await self.link.request("ax_replace_selection", text=text, pid=self.pid)
         return NativeResult(bool(r.get("ok")), r.get("detail", ""))
+
+    async def shortcuts(self) -> list[str]:
+        """Every menu command with its keys ("Send Meta+Shift+D"), also those the screen leaves out."""
+        return (await self.link.request("ax_shortcuts", pid=self.pid, timeout=2.0)).get("shortcuts") or []
 
     async def capture(self, max_width: int = 1280) -> dict[str, Any]:
         return await self.link.request("capture_window", max_width=max_width, pid=self.pid, timeout=6.0)

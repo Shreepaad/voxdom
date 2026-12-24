@@ -1,7 +1,7 @@
 # Benchmark results
 
 Machine: Apple M4 Pro, 48 GB unified memory, macOS 27. Date: 2026-12-17.
-Raw data: `bench/out/*.json`. Re-run: `engine/.venv/bin/python bench/pipeline_bench.py` (all stages) and `voxdom eval`. Full breakdown: `docs/PERFORMANCE.md`.
+Raw data: `bench/out/*.json`. Re-run: `voxdom eval` (the per-stage scripts named below are in git history). Full breakdown: `docs/PERFORMANCE.md`.
 
 ## LLM (4-bit MLX; original model comparison, JSON output at the time)
 

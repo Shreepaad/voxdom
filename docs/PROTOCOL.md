@@ -17,23 +17,24 @@ Every message is one frame:
 | type | name | direction | payload |
 |---|---|---|---|
 | `0x01` | JSON | both | UTF-8 JSON object with a `"type"` field |
-| `0x02` | AUDIO_IN | client → engine | PCM16 little-endian, 16 kHz, mono |
-| `0x03` | AUDIO_OUT | engine → daemon | 4-byte utterance id (BE) + float32 LE, 24 kHz, mono |
 
 ## Handshake
 
 First frame from a client: `{"type":"hello","role":"daemon"|"cli","version":1}`.
-The engine answers `{"type":"hello_ok","model":"...","speech":true}`.
+The engine answers `{"type":"hello_ok","model":"...","speech":true}` once the model is loaded (~10 s after it accepts the connection).
 
 ## Daemon → engine
 
 | message | meaning |
 |---|---|
 | `ptt_down {context}` | push-to-talk pressed. `context = {app, bundle, pid, chrome_debug: bool}` |
-| AUDIO_IN frames | mic audio while the key is held |
-| `ptt_up` | key released: transcribe and run |
+| `ptt_up {text, stt_ms, reused_live, audio_s, mic_start_ms}` | key released: run what was said (the daemon transcribes) |
+| `dictation {text}` | said with Shift + the talk key: write it at the cursor. Answered with the event `dictated {ok, text, detail}` |
+| `text_command {text, context}` | a typed command: run it like a spoken one |
+| `inspector {on}` | the Inspector window is open: send the `inspect_*` events |
 | `cancel` | stop speaking and cancel the running task |
 | `confirm {ok}` | answer to a `confirm_request` (key press in the HUD) |
+| `confirm_shown {shown}` | false: a question is held back while the user dictates (its time limit waits); true: it is on screen now |
 | `reply {id, ...}` | answer to an engine `request` (below) |
 
 ## Engine → daemon requests (native accessibility)
@@ -43,29 +44,32 @@ daemon answers with `{"type":"reply","id":..., ...}`.
 
 | request | reply |
 |---|---|
+| `frontmost` | `{context}`: the app in front, as in `ptt_down` |
 | `task_app {pid?}` | `{pid, front}`: the app the command is in, and the app in front. A command stays in its app; only its own action moves it |
-| `ax_snapshot {pid?, skip_url?, skip_title?}` | `skip_*`: leave out the page the extension reads. `{apps:[running apps], lines:[...], elements:{id:{id,role,name,value,states,context,bounds,sensitive}}, app, window}` |
-| `ax_action {action}` | `{ok, detail}`. Tools: click, double_click, type, type_submit, key, scroll, select, menu_search, back, open_app, navigate |
+| `ax_snapshot {pid?, skip_url?, skip_title?}` | `skip_*`: leave out the page the extension reads. `{apps:[running apps], lines:[...], elements:{id:{id,role,name,value,states,context,bounds,sensitive}}, app, window, url}`. `url`: the web page on screen, or "" |
+| `ax_action {action}` | `{ok, detail}`. Tools: click, double_click, type, type_submit, key, scroll, select, menu_search, back, open_app, navigate, close_tabs (`ids`: closed one by one, stops at the first that stays open). `open_app` also returns `launched`: the opened app's pid |
 | `action_begins` | `{ok}`: an action starts outside the daemon (through the extension) |
 | `action_over` | `{}`: its result was read; an app coming forward after this is the user's doing |
 | `ax_settle {timeout_ms}` | `{ok}` once the focused app's UI is quiet (AXObserver) |
+| `ax_shortcuts {pid?}` | `{shortcuts:["Send Meta+Shift+D", ...]}`: every menu command with keys, so the safety check knows what a key press does |
 | `ax_selection` | `{text}` selected text in the focused element |
 | `ax_replace_selection {text}` | `{ok, detail}` |
-| `capture_window {max_width}` | `{png_base64, frame:[x,y,w,h], scale}` (ScreenCaptureKit) |
+| `capture_window {max_width}` | `{png_base64, frame:[x,y,w,h]}` (ScreenCaptureKit) |
+| `insert_text {text}` | `{ok, detail}`: writes at the cursor of the app in front; refuses password fields |
 | `activate_app {name}` | `{ok}` |
 
 ## Engine → clients events
 
 All JSON, broadcast to the daemon and to the CLI that started the request:
 
-- `state {state}`: `idle | listening | transcribing | thinking | acting | settling | speaking | confirm`
-- `partial_transcript {text}`: live, every ~0.5 s while the key is held (silence never produces one)
+- `state {state}`: `idle | listening | reading | thinking | looking | acting | settling | confirm`
 - `transcript {text, ms, reused_live}`: final; `text` is "" when nothing was said. `reused_live` = the last live transcript covered everything, so no extra pass was needed
 - `action_planned {action, step, target}`: `target` is the element's name, for display · `action_result {ok, detail}`
 - `highlight {rect:[x,y,w,h], label}`: screen points, top-left origin
-- `confirm_request {reason, rect}` · `confirm_result {ok}`
+- `confirm_request {reason, rect}` (sent again if the answer wasn't clear) · `confirm_result {ok}` (always follows, also when stopped)
 - `speech_delta {text}` · `speech_end`
-- `audio_start {utterance}` / AUDIO_OUT frames / `audio_end {utterance}`
+- `say {utterance, text}`: speak this phrase (the daemon synthesizes it) · `audio_stop {utterance}`
+- `inspect_step`, `inspect_text`, `inspect_result`, `inspect_settle`: what the model saw, wrote and got back. Only while the Inspector is open; never saved
 - `agent_done {status, speech}` · `error {message}`
 
 ## CLI → engine

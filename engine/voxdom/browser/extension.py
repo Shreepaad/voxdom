@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.typing import Origin
@@ -21,6 +22,7 @@ log = logging.getLogger("voxdom.extension")
 
 PORT = int(os.environ.get("VOXDOM_EXT_PORT", "47615"))
 EXTENSION_ID = "odbcipabonmpffcabpkioeanebhffgoi"   # fixed by the key in extension/manifest.json
+VERSION = "0.2.0"   # as in extension/manifest.json; raise both when the extension changes
 ORIGIN = f"chrome-extension://{EXTENSION_ID}"
 # Pages a browser won't let extensions use: these stay on Accessibility.
 _OFF_LIMITS = ("chrome://", "brave://", "edge://", "arc://", "chrome-extension://", "devtools://",
@@ -30,9 +32,11 @@ _OFF_LIMITS = ("chrome://", "brave://", "edge://", "arc://", "chrome-extension:/
 class ExtensionBrowser(Browser):
     """A browser reached through the extension."""
 
-    def __init__(self, cdp: CDP, name: str):
+    def __init__(self, cdp: CDP, name: str, version: str = ""):
         super().__init__(cdp)
         self.name = name
+        number = lambda v: [int(n) for n in re.findall(r"\d+", v)]
+        self.outdated = number(version) < number(VERSION)   # still works; browsers don't update it themselves
 
     async def active(self) -> dict:
         """The tab in front in this browser, with focused = this browser is the app in front."""
@@ -43,12 +47,6 @@ class ExtensionBrowser(Browser):
         if not t.get("targetId"):
             return await self.new_tab("about:blank")
         return await self.attach(t)
-
-    async def release(self) -> None:
-        try:
-            await self.cdp.send("Voxdom.release", timeout=1)
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def usable(url: str) -> bool:
@@ -76,7 +74,7 @@ class ExtensionHub:
             return
         if hello.get("type") != "hello":
             return
-        b = ExtensionBrowser(CDP(ws), str(hello.get("browser", "browser")))
+        b = ExtensionBrowser(CDP(ws), str(hello.get("browser", "browser")), str(hello.get("version") or ""))
         self.browsers.append(b)
         self._changed.set()
         log.info("browser extension connected (%s)", b.name)

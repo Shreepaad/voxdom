@@ -13,6 +13,7 @@ import re
 import statistics
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import yaml
 
@@ -62,7 +63,9 @@ def load_tasks(pattern: str | None) -> list[dict]:
 
 
 async def cmd_eval(args) -> int:
+    from .brain import agent as brain_agent
     from .brain.agent import Agent
+    from .brain.notes import Notes
     from .brain.memory import Memory
     from .brain.llm import DEFAULT_MODEL, LLM, MLXWorker
     from .browser import actions as A
@@ -84,7 +87,10 @@ async def cmd_eval(args) -> int:
         worker = MLXWorker.get()
         model = args.model or DEFAULT_MODEL
         llm = await asyncio.wrap_future(worker.submit(LLM, model))
-        agent = Agent(llm, worker=worker, max_steps=10)
+        agent = Agent(llm, worker=worker)
+        # Not the user's own: eval traces don't belong in their logs, nor their notes in an eval.
+        home = ROOT / "bench" / "out" / "eval-home"
+        brain_agent.LOG_DIR, agent.notes = home / "logs", Notes(home / "notes.json")
         await agent.warm()
     env = await BrowserSession.connect()
     results = []
@@ -107,6 +113,9 @@ async def cmd_eval(args) -> int:
             except Exception as e:  # noqa: BLE001
                 print(f"SKIP  {t['id']:30s} could not open {url}: {e}", flush=True)
                 continue
+            for title in t.get("tabs") or []:   # more tabs, open behind this one
+                await env.browser.cdp.send("Target.createTarget", {
+                    "url": f"{SITE}/tab.html?{quote(title)}", "background": True})
             await asyncio.sleep(1.5 if url.startswith("http") and not url.startswith(SITE) else 0.3)
             asked: list[str] = []
 
@@ -134,6 +143,16 @@ async def cmd_eval(args) -> int:
             if err and not ok_check:
                 speech += f" [check error: {err}]"
             passed = ok_check
+            if t.get("tabs"):   # which of them are still open
+                left = {x["title"] for x in await env.browser.page_targets()} & set(t["tabs"])
+                keep, extra = set(t["tabs_left"]), left - set(t["tabs_left"])
+                fine = keep <= left and len(extra) <= t.get("tabs_missed_ok", 0)
+                passed = passed and fine
+                speech += "" if fine else f" [wrongly closed: {sorted(keep - left)}; still open: {sorted(extra)}]"
+            if t.get("tabs_open"):   # that many different pages opened, besides the one it started on
+                opened = {x["url"] for x in await env.browser.page_targets()} - {url}
+                passed = passed and len(opened) == t["tabs_open"]
+                speech += "" if len(opened) == t["tabs_open"] else f" [{len(opened)} new pages open]"
             if t.get("expect_confirm"):
                 passed = passed and bool(asked)
             if t.get("expect_status"):
@@ -147,7 +166,7 @@ async def cmd_eval(args) -> int:
                    "actions": [s.get("raw") for s in steps]}
             results.append(row)
             mark = "PASS" if passed else "FAIL"
-            print(f"{mark}  {t['id']:30s} {status:9s} steps={len(steps):2d} {wall/1000:5.1f}s  {speech[:60]}", flush=True)
+            print(f"{mark}  {t['id']:30s} {status:9s} steps={len(steps):2d} {wall/1000:5.1f}s  {speech[:300] if not passed else speech[:60]}", flush=True)
     finally:
         await env.close()
 

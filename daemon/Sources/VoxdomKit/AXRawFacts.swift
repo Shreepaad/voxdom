@@ -33,6 +33,14 @@ extension AXScraper {
         }
     }
 
+    /// A list to choose from (a dropdown's), not a page's bullet or definition list.
+    static func isChoiceList(subrole: String) -> Bool { !["AXContentList", "AXDescriptionList", "AXDefinitionList"].contains(subrole) }
+
+    /// A collection whose clickable groups are its rows (not a page's list: those are links and text).
+    static func holdsItems(role: String, subrole: String) -> Bool {
+        (role == "AXList" && isChoiceList(subrole: subrole)) || subrole == "AXOpaqueProviderGroup"
+    }
+
     static func shortRole(_ role: String) -> String {
         if let s = interactive[role] { return s }
         return role.hasPrefix("AX") ? String(role.dropFirst(2)).lowercased() : role.lowercased()
@@ -86,18 +94,38 @@ extension AXScraper {
         return out
     }
 
-    private func collectShortcuts(_ menu: AXUIElement, depth: Int, into out: inout [String], deadline: Date) {
+    /// All of them, for checking what a key press would do (the screen shows the model up to 80).
+    /// Disabled ones too: Mail's Send is only enabled once a draft is open.
+    public func allShortcuts(pid: pid_t) -> [String] {
+        if let c = allShortcutCache[pid], Date().timeIntervalSince(c.0) < 60 { return c.1 }
+        var out: [String] = []
+        let deadline = Date().addingTimeInterval(1.5)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        if let bar = AX.element(app, kAXMenuBarAttribute) {
+            for menu in AX.elements(bar, kAXChildrenAttribute).dropFirst().flatMap({ AX.elements($0, kAXChildrenAttribute) }) {
+                collectShortcuts(menu, depth: 0, into: &out, deadline: deadline, limit: 1000, disabledToo: true)
+            }
+        }
+        if Date() < deadline { allShortcutCache[pid] = (Date(), out) }
+        return out
+    }
+
+    private func collectShortcuts(_ menu: AXUIElement, depth: Int, into out: inout [String], deadline: Date,
+                                  limit: Int = 80, disabledToo: Bool = false) {
         for item in AX.elements(menu, kAXChildrenAttribute) {
-            if out.count >= 80 || Date() > deadline { return }
+            if out.count >= limit || Date() > deadline { return }
             let m = AX.multi(item, [kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
                                     kAXMenuItemCmdModifiersAttribute, kAXMenuItemCmdGlyphAttribute, kAXChildrenAttribute])
             let title = (m[kAXTitleAttribute] as? String ?? "").trimmingCharacters(in: .whitespaces)
             let enabled = (m[kAXEnabledAttribute] as? NSNumber)?.boolValue ?? true
             if depth < 1, let subs = m[kAXChildrenAttribute] as? [AXUIElement], !subs.isEmpty {
-                for sub in subs { collectShortcuts(sub, depth: depth + 1, into: &out, deadline: deadline) }
+                for sub in subs {
+                    collectShortcuts(sub, depth: depth + 1, into: &out, deadline: deadline, limit: limit, disabledToo: disabledToo)
+                }
                 continue
             }
-            guard enabled, !title.isEmpty,
+            guard enabled || disabledToo, !title.isEmpty,
                   let key = Self.shortcut(char: m[kAXMenuItemCmdCharAttribute] as? String,
                                           glyph: (m[kAXMenuItemCmdGlyphAttribute] as? NSNumber)?.intValue,
                                           modifiers: (m[kAXMenuItemCmdModifiersAttribute] as? NSNumber)?.intValue ?? 0)

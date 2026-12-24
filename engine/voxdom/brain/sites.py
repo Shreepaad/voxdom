@@ -40,8 +40,7 @@ ALIASES = {"twitter": "x", "yt": "youtube", "wiki": "wikipedia", "leet code": "l
            "stackoverflow": "stack overflow", "hn": "hacker news", "google images": "images",
            "google news": "news", "web": "google", "chess": "chess.com", "gh": "github"}
 
-# Pages that create something new, opened with `search docs "new"` etc. are not needed:
-# these are plain URLs the model may navigate to.
+# `create "google doc"`: the pages that open a new blank one.
 NEW = {"google doc": "https://docs.new", "google docs": "https://docs.new", "doc": "https://docs.new",
        "google sheet": "https://sheets.new", "sheet": "https://sheets.new", "spreadsheet": "https://sheets.new",
        "google slides": "https://slides.new", "slides": "https://slides.new", "presentation": "https://slides.new",

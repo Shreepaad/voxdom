@@ -10,10 +10,11 @@ import logging
 import os
 import re
 import signal
+import threading
 import time
+import traceback
 
-import numpy as np
-
+from ..brain import dictation, prompt
 from ..brain.agent import Agent
 from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
@@ -21,31 +22,41 @@ from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
 from ..browser.session import BrowserSession
 from ..native.session import DaemonLink, NativeSession
-from ..speech.tts import ClauseChunker
-from .framing import AUDIO_IN, JSON, SOCKET_PATH, Conn
+from ..speech import ClauseChunker
+from .framing import JSON, SOCKET_PATH, Conn
 
 log = logging.getLogger("voxdom.engine")
 
-YES = re.compile(r"\b(yes|yeah|yep|sure|ok|okay|do it|go ahead|confirm|send it|correct)\b", re.I)
-NO = re.compile(r"\b(no|nope|cancel|stop|don't|do not|wait)\b", re.I)
+YES = re.compile(r"\b(yes|yeah|yep|yup|sure thing|sure|ok|okay|do it|go ahead|go for it|that's right|confirm|send it|correct)\b", re.I)
+NO = re.compile(r"\b(no|nope|cancel|stop|don't|not|wait|never mind)\b", re.I)
+_FILLER = set("it that this them the a an to in on and just now please thanks thank you um uh oh well way yet do "
+              "actually i said".split())
+CONFIRM_S = 20.0
+HELD_S = 120.0     # at most this long for a question the app holds back while you dictate
+REWRITE_S = 3.0   # dictation waits this long for the model, which may be busy with a command
+START_OVER = re.compile(r"^(start over|forget (about )?(that|this|everything|it all|it|all of (it|that))|new conversation|"
+                        r"clear (the )?(context|memory))$")
+NOTHING = re.compile(r"^(stop|cancel|((alright|all right|no|actually) )*(never ?mind|cancel that|stop it))$")
+# "Remember that ...", or without "that" unless it goes on like a question or a reminder.
+REMEMBER = re.compile(r"^(?:(?:hey|okay|ok|please|voxdom)[, ]+)*((?:can|could) you (?:please )?)?remember "
+                      r"(?:that (?!time\b)|(?(1)(?!))(?!(?:that|this|these|it|me|to|when|what|how|where|who|"
+                      r"which|why|if|last|the time)\b))(.{6,}?)(?(1)\??|(?<!\?))$", re.I)
+_SECRET = re.compile(r"\b(password|passcode|passphrase|pin|cvv|cvc|(verification|security|login|one.time|\d.digit) code)s?\b", re.I)
 
 
-LIVE_INTERVAL = 0.3  # live transcription is ~60 ms, so refresh often
-
-
-def _only_silence_after(pcm: np.ndarray, start: int) -> bool:
-    """True if nothing but silence was recorded after sample `start` (so a live transcript is final)."""
-    tail = pcm[start:]
-    if tail.size < 1600:  # < 0.1 s of new audio
-        return True
-    speech = pcm[:start]
-    rms = lambda x: float(np.sqrt(np.mean(np.square(x)))) if x.size else 0.0
-    # Loudest 50 ms window in the tail, compared with the speech level.
-    win = 800
-    frames = tail[: tail.size // win * win].reshape(-1, win) if tail.size >= win else tail.reshape(1, -1)
-    peak = float(np.sqrt(np.mean(np.square(frames), axis=1)).max())
-    return peak < max(0.012, 0.2 * rms(speech))
-
+def read_answer(text: str, reason: str) -> str:
+    """What was said to "Should I <reason>?": "yes", "no", "unclear" (ask again), or "new": a
+    different request ("no, send it to Omar instead"), which must never count as a yes."""
+    words = lambda t: set(re.findall(r"[\w']+", t.lower().replace("\u2019", "'")))
+    text = text.replace("\u2019", "'")
+    no, yes = NO.search(text), YES.search(text)
+    # Not the names after the colon ('click "Archive" for 3 items: "..."'): those are the page's words.
+    # Nor the message itself: "yes, to Priya" isn't a yes to 'send "Hi Priya" to Omar'.
+    asked = re.sub(r'^(send|run) ".*"', r"\1", reason, flags=re.S).split(': "')[0]
+    more = words(NO.sub(" ", YES.sub(" ", text))) - _FILLER - words(asked)
+    if more and (no or yes or len(more) > 1):
+        return "new"
+    return "no" if no else "yes" if yes and not more else "unclear"
 
 
 class Engine:
@@ -56,8 +67,6 @@ class Engine:
         self.worker = MLXWorker.get()
         self.llm: LLM | None = None
         self.agent: Agent | None = None
-        self.stt = None
-        self.tts = None
         self.vision = None
         self.daemon: Conn | None = None
         self.link: DaemonLink | None = None
@@ -66,19 +75,22 @@ class Engine:
         self.extensions = ExtensionHub()   # the browser extension, in your everyday browser
         self.task: asyncio.Task | None = None
         self.confirm_fut: asyncio.Future | None = None
-        # push-to-talk state
-        self.audio = bytearray()
-        self.live_task: asyncio.Task | None = None
-        self.spec_task: asyncio.Future | None = None
-        self.partial: tuple[int, str] | None = None  # (bytes transcribed, text)
-        self.prefetch: asyncio.Task | None = None
+        self.confirm_reason = ""
+        self.answering = False              # the key is held to answer it
+        self.confirm_timer: asyncio.TimerHandle | None = None
+        self.confirm_held = False           # the app isn't showing it yet (you're dictating)
+        self.ahead = None                   # the screen being read into the model early, and
+        self.ahead_stop = threading.Event()   # what stops that when it's no longer needed
+        self.told_old = False               # said once that the browser extension is an old one
+        self.dictating = asyncio.Lock()     # one after the other, in the order they were said
+        self.context: dict = {}             # the app in front when the key went down
+        self.prefetch: asyncio.Task | None = None   # the screen, read while the key is held
         # speech output
         self.utterance = 0
         self.say_q: asyncio.Queue = asyncio.Queue()
         self.chunker = ClauseChunker()
         self.speaking_utt = 0
         self.ready = asyncio.Event()
-        # Follow-up: when the agent asked a question, the next utterance answers it.
         self.memory = Memory()          # recent commands: what was asked, done and said
 
     # ------------------------------------------------------------------ startup
@@ -89,20 +101,6 @@ class Engine:
         self.agent = Agent(self.llm, worker=self.worker)
         await self.agent.warm()
         log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
-        if self.speech_enabled:
-            if os.environ.get("VOXDOM_STT_ENGINE") == "mlx":
-                # Old path: Parakeet on the GPU here. By default the daemon transcribes on the
-                # Neural Engine and sends the text, so the GPU is left to the model.
-                from ..speech.stt import STT
-                self.stt = STT()
-                await self._mlx(self.stt.warm)
-            if os.environ.get("VOXDOM_TTS_ENGINE") == "mlx":
-                # Old path: Kokoro on the GPU here. By default the daemon speaks on the Neural
-                # Engine: the engine sends it each phrase as text.
-                from ..speech.tts import TTS
-                self.tts = await self._mlx(TTS)
-                await self._mlx(self.tts.warm)
-            log.info("speech ready")
         if self.vision_enabled:
             from ..vision.vlm import Vision
             self.vision = Vision(self.worker)  # loads lazily on first use
@@ -146,9 +144,7 @@ class Engine:
                 self.clients.add(conn)
             while True:
                 ftype, payload = await conn.recv()
-                if ftype == AUDIO_IN:
-                    self.audio.extend(payload)
-                elif ftype == JSON:
+                if ftype == JSON:
                     await self._on_message(conn, role, json.loads(payload))
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
@@ -168,13 +164,17 @@ class Engine:
         elif t == "ptt_down":
             await self._ptt_down(msg.get("context") or {})
         elif t == "ptt_up":
-            asyncio.ensure_future(self._ptt_up(msg.get("mic_start_ms"), msg))
+            asyncio.ensure_future(self._ptt_up(msg))
+        elif t == "dictation":
+            asyncio.ensure_future(self._dictate(msg.get("text") or ""))
         elif t == "text_command":
             await self._text_command(msg.get("text") or "", msg.get("context") or {})
         elif t == "cancel":
             await self._cancel()
         elif t == "confirm":
             self._resolve_confirm(bool(msg.get("ok")))
+        elif t == "confirm_shown":
+            self._confirm_shown(bool(msg.get("shown")))
         elif t == "inspector":
             self.agent.inspect = bool(msg.get("on"))
         elif t == "ask":
@@ -226,19 +226,31 @@ class Engine:
     # ------------------------------------------------------------------ push-to-talk
 
     async def _ptt_down(self, context: dict) -> None:
-        self.audio = bytearray()
-        self.partial = None
-        if self.live_task:
-            self.live_task.cancel()
-        if self.stt is not None:
-            self.live_task = asyncio.ensure_future(self._live_transcribe())
         await self._stop_speaking()
+        self._stop_ahead()
         if self.confirm_fut is None and self.task and not self.task.done():
             # Barge-in: a new request replaces the running one.
             await self._cancel()
         await self.broadcast({"type": "state", "state": "listening"})
+        self.context, self.prefetch = context, None
+        self.answering = self.confirm_fut is not None
         if self.confirm_fut is None:
             self.prefetch = asyncio.ensure_future(self._prefetch(context))
+
+    async def _answer(self, text: str) -> bool:
+        """Use what was said as the answer to a pending "Should I ...?". False: it's a new request."""
+        self.answering = False
+        if self.confirm_fut is None:
+            return False
+        said = read_answer(text, self.confirm_reason)
+        if said == "new":
+            await self._cancel()
+            return False
+        if said == "unclear":   # nothing heard, or a stray word: keep the question up
+            await self.broadcast({"type": "confirm_request", "reason": self.confirm_reason, "rect": None})
+        else:
+            self._resolve_confirm(said == "yes")
+        return True
 
     async def _text_command(self, text: str, context: dict) -> None:
         """A typed command (menu bar › Type a Command…): same path as a spoken one."""
@@ -247,92 +259,84 @@ class Engine:
             return
         await self._stop_speaking()
         await self.broadcast({"type": "transcript", "text": text, "ms": 0, "reused_live": False, "typed": True})
-        if self.confirm_fut is not None:
-            self._resolve_confirm(bool(YES.search(text)) and not NO.search(text))
+        if await self._answer(text):
             return
         if self.task and not self.task.done():
             await self._cancel()
+        self._stop_ahead()
         self.prefetch = asyncio.ensure_future(self._prefetch(context))
         self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False))
-
-    async def _live_transcribe(self) -> None:
-        """While the key is held, re-transcribe the audio so far and stream it to the HUD."""
-        from ..speech.stt import pcm16_to_float
-        last = 0
-        try:
-            while True:
-                await asyncio.sleep(LIVE_INTERVAL)
-                n = len(self.audio)
-                if n < 16000 * 2 * 0.6 or n - last < 16000 * 2 * 0.25:
-                    continue  # need 0.6 s of audio, and 0.25 s more than last time
-                last = n
-                text = await self._mlx(self.stt.transcribe, pcm16_to_float(bytes(self.audio[:n])))
-                self.partial = (n, text)
-                if text:
-                    await self.broadcast({"type": "partial_transcript", "text": text})
-        except asyncio.CancelledError:
-            pass
 
     async def _prefetch(self, context: dict):
         env = await self._env(context)
         tree = await env.snapshot()
+        # While the user is still talking, read the screen into the model's cache. The selected text
+        # can take a second to get and there mostly is none: only if there is, it's read again with it.
+        needed = lambda: self.prefetch is asyncio.current_task()
+        if needed():
+            self._read_ahead(tree)
         selection = ""
         try:
             selection = await asyncio.wait_for(env.read_selection(), 1.0)
         except Exception:  # noqa: BLE001
             pass
-        if self.llm is not None:
-            # While the user is still talking, read the screen into the model's cache.
-            from ..brain import prompt
-            msgs = prompt.build(self.llm.SENTINEL, tree.text(), [], selection or None, memory=self._memory_text())
-            self.spec_task = asyncio.ensure_future(self._mlx(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints))
+        if selection and needed():
+            self._read_ahead(tree, selection)
         return env, tree, selection
 
-    async def _ptt_up(self, mic_start_ms: float | None = None, msg: dict | None = None) -> None:
-        audio = bytes(self.audio)
-        self.audio = bytearray()
-        if msg and "text" in msg:
-            # Transcribed by the daemon on the Neural Engine.
-            if self.live_task:
-                self.live_task.cancel()
-                self.live_task = None
-            await self._heard(msg.get("text") or "", float(msg.get("stt_ms") or 0), bool(msg.get("reused_live")),
-                              mic_start_ms, float(msg.get("audio_s") or 0))
+    def _read_ahead(self, tree, selection: str | None = None) -> None:
+        if self.llm is None:
             return
-        if self.stt is None:
-            await self.broadcast({"type": "error", "message": "speech is disabled"})
-            return
-        await self.broadcast({"type": "state", "state": "transcribing"})
-        from ..speech.stt import pcm16_to_float
-        t0 = time.perf_counter()
-        if self.live_task:
-            # A live pass already queued on the MLX thread would delay the final one anyway:
-            # let it finish, then see if it covered everything.
-            live, self.live_task = self.live_task, None
-            live.cancel()
-            await asyncio.gather(live, return_exceptions=True)
-        pcm = pcm16_to_float(audio)
-        reused = False
-        if self.partial and _only_silence_after(pcm, self.partial[0] // 2):
-            text, reused = self.partial[1], True
-        else:
-            # Ahead of the screen read-ahead started at key-down (it can take seconds).
-            text = await asyncio.wrap_future(self.worker.submit_urgent(self.stt.transcribe, pcm))
-        stt_ms = (time.perf_counter() - t0) * 1000
-        await self._heard(text, stt_ms, reused, mic_start_ms, round(len(pcm) / 16000, 2))
+        self._stop_ahead()
+        self.ahead_stop = threading.Event()
+        msgs = prompt.build(self.llm.SENTINEL, tree.text(), [], selection, memory=self.memory.text(),
+                            notes=self.agent.notes.text())
+        self.ahead = self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints,
+                                        stop=self.ahead_stop)
 
-    async def _heard(self, text: str, stt_ms: float, reused: bool, mic_start_ms, audio_s: float) -> None:
-        """A finished transcript: answer a pending confirmation, or run it as a command."""
-        await self.broadcast({"type": "transcript", "text": text, "ms": round(stt_ms), "reused_live": reused})
-        if self.confirm_fut is not None:
-            ok = bool(YES.search(text)) and not NO.search(text)
-            self._resolve_confirm(ok)
+    def _stop_ahead(self) -> None:
+        """It's no longer needed: the model shouldn't be busy with it when the next command comes."""
+        self.ahead_stop.set()
+        if self.ahead is not None:
+            self.ahead.cancel()   # still queued
+            self.ahead = None
+
+    async def _ptt_up(self, msg: dict) -> None:
+        """What was said, transcribed by the daemon: answer a pending confirmation, or run it."""
+        text, stt_ms = msg.get("text") or "", round(float(msg.get("stt_ms") or 0))
+        await self.broadcast({"type": "transcript", "text": text, "ms": stt_ms,
+                              "reused_live": bool(msg.get("reused_live"))})
+        if await self._answer(text):
             return
         if not text:
+            self._stop_ahead()
+            self.prefetch = None
             await self.broadcast({"type": "state", "state": "idle"})
             return
-        self.speech_meta = {"mic_start_ms": mic_start_ms, "stt_ms": round(stt_ms), "audio_s": audio_s}
-        self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False))
+        self.speech_meta = {"mic_start_ms": msg.get("mic_start_ms"), "stt_ms": stt_ms,
+                            "audio_s": float(msg.get("audio_s") or 0)}
+        self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False, context=self.context))
+
+    async def _dictate(self, said: str) -> None:
+        """Dictation (Shift + the talk key): write what was said where the cursor is. Never logged.
+        A running command or a question waiting for a yes goes on; `dictated` is always sent."""
+        async with self.dictating:
+            text = dictation.tidy(said)
+            if text and dictation.corrected(text) and self.llm is not None:
+                try:
+                    out, _ = await asyncio.wait_for(self._mlx(
+                        self.llm.stream, dictation.question(text), max_tokens=60 + len(text) // 2), REWRITE_S)
+                    if dictation.kept_to(text, out):
+                        text = out.strip()
+                except Exception:  # noqa: BLE001
+                    pass   # busy or failed: what was said, as it was said
+            r = {"ok": False, "detail": "Couldn't write it here" if text else "Didn't hear anything"}
+            if text and self.link is not None:
+                try:
+                    r = await self.link.request("insert_text", text=text, timeout=5.0)
+                except (asyncio.TimeoutError, OSError):
+                    pass
+        await self.broadcast({"type": "dictated", "ok": bool(r.get("ok")), "text": text, "detail": r.get("detail") or ""})
 
     # ------------------------------------------------------------------ running the agent
 
@@ -369,19 +373,17 @@ class Engine:
                 except Exception:  # noqa: BLE001
                     pass
         except Exception as e:  # noqa: BLE001
-            await self.broadcast({"type": "error", "message": str(e)})
-            await self._say(f"Sorry, {e}." if len(str(e)) < 80 else "Sorry, I can't see the screen.")
+            why = str(e) or "I can't see the screen"   # a timeout has no text
+            await self.broadcast({"type": "error", "message": why})
+            await self._say(f"Sorry, {why}." if len(why) < 80 else "Sorry, I can't see the screen.")
             await self.broadcast({"type": "state", "state": "idle"})
             return
 
         spoke = {"any": False}
-        memory = self._memory_text()
+        memory = self.memory.text()
         last = self.memory.last
         answering = last is not None and last["status"] == "ask_user" and time.time() - last["t"] < 90
-        if not answering and await self._conversational(request):
-            return
-        if not answering and await self._instant(request, env, tree, cli):
-            return
+        self.agent.last_did = ""
 
         async def emit(event: dict):
             if event["type"] == "speech_delta":
@@ -397,49 +399,85 @@ class Engine:
             if auto_confirm:
                 return True
             loop = asyncio.get_running_loop()
-            self.confirm_fut = loop.create_future()
+            fut = self.confirm_fut = loop.create_future()
+            self.confirm_reason = reason
             await self.broadcast({"type": "state", "state": "confirm"})
             await self._say(f"Should I {reason}?")
+            if not self.confirm_held:
+                self._confirm_within(CONFIRM_S)
             try:
-                return await asyncio.wait_for(self.confirm_fut, 20.0)
-            except asyncio.TimeoutError:
-                return False
+                return await fut
             finally:
-                self.confirm_fut = None
+                self.confirm_timer.cancel()
+                self.confirm_fut, self.answering, self.confirm_held = None, False, False
 
         async def look(question: str, env_) -> str:
             if self.vision is None:
                 raise RuntimeError("vision disabled")
             return await self.vision.look(question, env_)
 
+        from ..brain.fastpath import normalize
         try:
+            dropped = answering and NOTHING.match(t := normalize(request)) and t not in ("stop", "cancel")
+            if (not answering or dropped or START_OVER.match(normalize(request))) and await self._conversational(request):
+                if dropped:   # so the next request isn't taken for the answer
+                    self.memory.remember(request, "cancelled", "", "")
+                self._stop_ahead()
+                return
+            if not answering and await self._instant(request, env, tree, cli):
+                self._stop_ahead()
+                return
             result = await self.agent.run(request, env, emit=emit, confirm=confirm, look=look,
                                           first_tree=tree, selection=selection or None, memory=memory,
                                           meta=self.__dict__.pop("speech_meta", None))
-            self._remember(request, result.status, result.did, result.speech)
+            self.memory.remember(request, result.status, result.did, result.speech)
+            if answering and result.status == "done":
+                asyncio.ensure_future(self._learn(last, request))
             failed = result.status in ("error", "stuck", "cancelled", "max_steps")
             if result.speech and (failed or not spoke["any"]):
                 await self._say(result.speech)
         except asyncio.CancelledError:
-            self._remember(request, "cancelled", self.agent.last_did, "")
+            self.memory.remember(request, "cancelled", self.agent.last_did, "")
             await self.broadcast({"type": "agent_done", "status": "cancelled", "speech": ""})
         except Exception as e:  # noqa: BLE001
-            log.exception("agent failed")
-            await self.broadcast({"type": "error", "message": str(e)})
+            # Where it failed, not the message: that can quote the screen.
+            log.error("agent failed: %s\n%s", type(e).__name__, "".join(traceback.format_tb(e.__traceback__)))
+            await self.broadcast({"type": "error", "message": str(e) or type(e).__name__})
         finally:
             await self.broadcast({"type": "state", "state": "idle"})
+            await self._mention_old_extension()
 
-    # ------------------------------------------------------------------ conversation memory
+    async def _mention_old_extension(self) -> None:
+        """Once, after a command that went well: the browser still runs the extension it loaded long ago."""
+        old = next((b for b in self.extensions.browsers if b.outdated), None)
+        if old is None or self.told_old or not self.memory.last or self.memory.last["status"] not in ("done", "answer"):
+            return
+        self.told_old = True
+        page = "brave://extensions" if "brave" in old.name.lower() else "chrome://extensions"
+        tip = f"By the way, the Voxdom extension in {old.name} is an older version. To update it, open {page} and press its reload button."
+        if self.speech_enabled:
+            await self._say(tip)
+        else:
+            await self.broadcast({"type": "error", "message": tip})
 
-    def _remember(self, request: str, status: str, did: str, said: str) -> None:
-        self.memory.remember(request, status, did, said)
-
-    def _memory_text(self) -> str | None:
-        return self.memory.text()
+    async def _learn(self, asked: dict, answer: str) -> None:
+        """You answered its question and it worked: keep the answer if it will hold next time too."""
+        said = asked["said"] or ""
+        if len(answer) > 80 or _SECRET.search(f'{asked["request"]} {said} {answer}'):
+            return
+        try:
+            lasts = await self._mlx(self.llm.yes, prompt.lasting(asked["request"], said, answer))
+        except Exception as e:  # noqa: BLE001
+            log.warning("couldn't judge an answer: %s", type(e).__name__)
+            return
+        if lasts > 0.5:
+            self.agent.notes.add(f'for "{asked["request"][:80]}" the user said: "{answer}"')
 
     async def _cancel(self) -> None:
         if self.agent:
             self.agent.cancel()
+        self._stop_ahead()
+        self.prefetch = None
         if self.task and not self.task.done():
             self.task.cancel()
             # Let it finish unwinding so it is in the memory before the next command reads it.
@@ -451,6 +489,25 @@ class Engine:
         if self.confirm_fut is not None and not self.confirm_fut.done():
             self.confirm_fut.set_result(ok)
 
+    def _confirm_within(self, seconds: float) -> None:
+        """How long the question stays up from now."""
+        if self.confirm_timer is not None:
+            self.confirm_timer.cancel()
+        self.confirm_timer = asyncio.get_running_loop().call_later(seconds, self._confirm_expired)
+
+    def _confirm_expired(self) -> None:
+        if self.answering:   # you're answering right now
+            self._confirm_within(CONFIRM_S)
+        else:
+            self._resolve_confirm(False)
+
+    def _confirm_shown(self, shown: bool) -> None:
+        """The app holds a question back while you dictate: its time starts when you can see it."""
+        if self.confirm_fut is None or shown != self.confirm_held:
+            return
+        self.confirm_held = not shown
+        self._confirm_within(CONFIRM_S if shown else HELD_S)
+
     HELP = ("I can open apps and websites, search sites like YouTube or Spotify, click, type and fill in forms, "
             "read and summarize pages, answer questions about the screen, send messages after you confirm, "
             "rewrite selected text, and remember what we just did, so you can say things like send that to Omar.")
@@ -460,19 +517,34 @@ class Engine:
         from ..brain.fastpath import normalize
         t = normalize(request)
         say = None
+        if NOTHING.match(t):   # what was running has been stopped already
+            return True
         if re.match(r"^(help|what can you do|what are you able to do|what can i (say|ask you)|what do you do)$", t):
             say = self.HELP
         elif re.match(r"^(repeat that|say that again|what did you (just )?say|come again|repeat)$", t):
             last = next((m for m in reversed(self.memory.items) if (m["said"] or "").strip()), None)
             say = last["said"] if last else "I haven't said anything yet."
-        elif re.match(r"^(start over|forget (that|everything|it all|it)|new conversation|clear (the )?(context|memory))$", t):
+        elif START_OVER.match(t):
             self.memory = Memory()
             say = "Okay, starting fresh."
+        elif m := REMEMBER.match(request.strip()):
+            if _SECRET.search(m.group(2)):
+                say = "I don't keep passwords or codes."
+            else:
+                self.agent.notes.add(m.group(2))
+                say = "Okay, I'll remember that."
+        elif re.match(r"^what do you (remember|know)( about me)?$", t):
+            say = "; ".join(self.agent.notes.items) or "Nothing yet. Say remember that, and then the fact."
+        elif m := re.match(r"^forget (?:that |about |what i said about )(.{2,})$", t):
+            gone = self.agent.notes.forget(m.group(1))
+            if gone:
+                say = f"Forgotten: {'; '.join(gone)}."
+            elif not t.startswith("forget that "):   # "forget that, open Safari" is a new request
+                say = "I had nothing saved about that."
         if say is None:
             return False
         await self.broadcast({"type": "agent_done", "status": "answer", "speech": say})
         await self._say(say)
-        await self.broadcast({"type": "state", "state": "idle"})
         return True
 
     async def _instant(self, request: str, env, tree, cli) -> bool:
@@ -488,7 +560,18 @@ class Engine:
         if not native and a["tool"] == "key" and a["text"] in ("Meta+]", "Meta+=", "Meta+-", "Meta+W", "Ctrl+Tab",
                                                               "Ctrl+Shift+Tab", "Meta+Shift+T", "Meta+M"):
             return False  # browser-level shortcuts don't reach the page over CDP
-        if not self.agent or self.agent.guard.check(a, tree).needs_confirmation:
+        if not self.agent:
+            return False
+        try:
+            verdict = self.agent.guard.check(a, tree)
+            if verdict.needs_confirmation or verdict.blocked:
+                return False
+            if a["tool"] == "quit_app":   # the agent refuses the wrong app, or asks
+                self.agent._request = self.agent._request_words = request
+                if self.agent._other_app(a, tree or await env.snapshot()):
+                    return False
+        except Exception as e:  # noqa: BLE001
+            log.warning("instant command not checked (%s), using the agent", type(e).__name__)
             return False
         t0 = time.perf_counter()
         await self.broadcast({"type": "action_planned", "action": a, "step": 1, "target": None})
@@ -500,13 +583,12 @@ class Engine:
             ok, detail = False, str(e)
         ms = (time.perf_counter() - t0) * 1000
         _write_trace({"request": request, "t0": time.time(), "instant": True, "action": a,
-                      "status": "done" if ok else "error", "detail": detail, "total_ms": round(ms, 1), "steps": []})
+                      "status": "done" if ok else "error", "detail": "" if len(detail) > 200 else detail, "total_ms": round(ms, 1), "steps": []})
         if not ok:
-            log.info("instant command failed (%s), using the agent", detail)
+            log.info("instant command failed (%s), using the agent", a["tool"])
             return False
-        self._remember(request, "done", f'{a["tool"]} "{a.get("text") or ""}"'.replace(' ""', ""), "")
+        self.memory.remember(request, "done", f'{a["tool"]} "{a.get("text") or ""}"'.replace(' ""', ""), "")
         await self.broadcast({"type": "agent_done", "status": "done", "speech": "", "instant_ms": round(ms, 1)})
-        await self.broadcast({"type": "state", "state": "idle"})
         return True
 
     # ------------------------------------------------------------------ speech output
@@ -524,33 +606,14 @@ class Engine:
             self.speaking_utt = 0
 
     async def _speaker(self) -> None:
-        """Synthesize queued phrases and stream audio to the daemon."""
+        """Send queued phrases to the daemon, which speaks them in order."""
         while True:
             text = await self.say_q.get()
             if self.daemon is None or not self.speech_enabled:
                 continue
-            if self.tts is None:
-                # The daemon synthesizes (Neural Engine) and plays it, in order.
-                self.utterance += 1
-                self.speaking_utt = self.utterance
-                await self.daemon.send({"type": "say", "utterance": self.utterance, "text": text})
-                continue
-            try:
-                audio: np.ndarray = await self._mlx(self.tts.synth, text)
-            except Exception:  # noqa: BLE001
-                log.exception("tts failed")
-                continue
-            if audio.size == 0 or self.daemon is None:
-                continue
             self.utterance += 1
             self.speaking_utt = self.utterance
-            await self.daemon.send({"type": "audio_start", "utterance": self.utterance, "text": text,
-                                    "sample_rate": self.tts.sample_rate})
-            data = audio.astype("<f4").tobytes()
-            step = self.tts.sample_rate * 4 // 2  # 0.5 s per frame
-            for i in range(0, len(data), step):
-                await self.daemon.send_audio(self.utterance, data[i:i + step])
-            await self.daemon.send({"type": "audio_end", "utterance": self.utterance})
+            await self.daemon.send({"type": "say", "utterance": self.utterance, "text": text})
 
 
 async def cmd_engine(args) -> int:

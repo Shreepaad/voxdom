@@ -1,8 +1,8 @@
 # Where the time goes
 
 Measured 2026-12-17 on an M4 Pro (48 GB), macOS 27.3, with the default models.
-Re-run with `engine/.venv/bin/python bench/pipeline_bench.py` (`--skip speech,tts,browser,llm,vision` to skip stages),
-`bench/stt_accuracy.py` (speech accuracy) and `voxdom eval` (30 tasks). Raw numbers are in `bench/out/`.
+The per-stage scripts were removed on 2026-12-21 (they timed the old GPU speech path; see git history).
+`voxdom eval` still measures whole tasks. Raw numbers are in `bench/out/`.
 
 ## The pipeline, one command
 

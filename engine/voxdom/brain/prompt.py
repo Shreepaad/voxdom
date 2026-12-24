@@ -39,6 +39,9 @@ Action lines (ID = an element number from the screen):
 - search youtube "drake trophies": open a site's search results in one step (google, youtube, spotify, github, arxiv, leetcode, wikipedia, amazon, reddit, linkedin, maps, scholar...; no site = Google).
 - create "google doc": open a new blank Google Doc / sheet / slides.
 - back: previous page. new_tab (or new_tab https://www.example.com). switch_tab 2: tab number from the `Tabs:` line; in a Mac browser app, switch_tab ID with the tab's element number.
+- close_tabs 3 7 12: close these tabs, all in one step (same numbers as switch_tab). For "the tabs about X", list each one that is about X.
+- open_tabs 4 9 12: open these links (element numbers), each in a new tab behind this page. read_tabs 2 5: get the text of other tabs without leaving this one.
+- each "is a newsletter" click "Archive": go through the whole list on this page or window, also the part off screen, and click that button in every item that fits. each "..." open: open every item that fits in its own tab. each "costs under 30 dollars" alone: only find out which items fit. each "cheapest" alone: get every item to compare. For "all the ...", "every ...", "which of these ...".
 - menu_search "command": In Mac apps it searches the app's menu bar (e.g. "New Note", "Export as PDF", "Show Sidebar"); the `Menus:` line lists the top menus. In Google Docs/Slides/Sheets it uses their "Search the menus" box (e.g. "new slide", "insert table"). Prefer it over clicking through menus.
 - open_app "Name": e.g. open_app "Notes", open_app "System Settings".
 - quit_app "Name": quit an app (no name = the app in front).
@@ -119,10 +122,7 @@ Request: reply to Priya""",
          "element_id": None, "text": None, "speech": "What would you like to say to Priya?"},
     ),
     (
-        """Earlier in this conversation (oldest first):
-- "reply to Priya" -> did: click "Reply"; asked: "What would you like to say to Priya?"
-
-Screen:
+        """Screen:
 Page: "Inbox (3) - Mail" | mail.example.com/
 dialog "Reply":
   [1] textbox "To" value="Priya Shah"
@@ -130,6 +130,9 @@ dialog "Reply":
   [3] button "Send"
 
 Steps so far: none
+
+Earlier in this conversation (oldest first):
+- "reply to Priya" -> did: click "Reply"; asked: "What would you like to say to Priya?"
 Request: say Thursday works for me""",
         {"thought": "This answers my question about the reply to Priya; type it and send.", "tool": "type",
          "element_id": 2, "text": "Thursday works for me", "then": [{"tool": "click", "element_id": 3, "text": None}],
@@ -148,6 +151,28 @@ Steps so far: none
 Request: open the Q4 budget""",
         {"thought": "Q4 budget is not on screen (only Q1, Q2); find it instead of scrolling.", "tool": "find",
          "element_id": None, "text": "Q4 budget", "speech": "Looking for the Q4 budget."},
+    ),
+    (
+        """Screen:
+Page: "Inbox (41) - Mail" | mail.example.com/
+[1] button "Compose"
+Alex Kim  Q3 numbers  Can you send the latest figures?: [2] button "Reply" · [3] button "Archive"
+Shoe Barn  Everything must go, 40% off: [4] button "Reply" · [5] button "Archive"
+
+Steps so far: none
+Request: archive all the ads""",
+        {"thought": "", "tool": "each", "element_id": None, "text": "is an ad or promotion", "do": "click", "button": "Archive",
+         "speech": "Looking for the ads."},
+    ),
+    (
+        """Screen:
+Page: "Flats to rent" | flats.example.com/search
+Oak Street 12  2 bedrooms  $1,450: [1] link "Details"
+Mill Road 3  1 bedroom  $980: [2] link "Details"
+
+Steps so far: none
+Request: which ones are under a thousand dollars?""",
+        {"thought": "", "tool": "each", "element_id": None, "text": "costs less than 1000 dollars", "speech": "Checking the prices."},
     ),
     (
         """Screen:
@@ -224,26 +249,36 @@ Request: make this more professional""",
 ]
 
 
+APPS: list[str] = []   # the apps on this Mac (filled in when the engine starts)
+
+
 def system_messages() -> list[dict]:
     """The static prefix: system prompt plus example turns."""
-    msgs = [{"role": "system", "content": SYSTEM}]
+    msgs = [{"role": "system", "content": SYSTEM + ("\n\nApps on this Mac: " + ", ".join(APPS) if APPS else "")}]
     for user, step in FEW_SHOT:
         msgs.append({"role": "user", "content": user})
         msgs.append({"role": "assistant", "content": format_output(step)})
     return msgs
 
 
+READS = {"read", "read_tabs", "each"}
+READS_CHARS = 14000   # of text read in earlier steps, kept in the prompt
+
+
 def format_history(history: list[dict]) -> str:
     if not history:
         return "none"
     out = []
-    reads = [n for n, h in enumerate(history) if h["action"]["tool"] == "read" and h.get("detail")
-             and str(h.get("result", "ok")).startswith("ok")]
-    if reads and reads[-1] < len(history) - 8:
-        # The text read earlier has scrolled out of the step list but is still needed
-        # (read a paper, open Messages, find Omar, type the summary).
-        out.append(f'(step {reads[-1] + 1} read this text:\n<<<\n{history[reads[-1]]["detail"]}\n>>>)')
-    for i, h in enumerate(history[-8:], start=max(1, len(history) - 7)):
+    # Texts read in earlier steps stay in full, newest first, while they fit (comparing two pages,
+    # or read a paper, open Messages, find Omar, type the summary); the rest are cut to their start.
+    whole, room = set(), READS_CHARS
+    for n in range(len(history) - 1, -1, -1):
+        h = history[n]
+        if h["action"]["tool"] in READS and h.get("detail") and str(h.get("result", "ok")).startswith("ok"):
+            if not whole or len(h["detail"]) <= room:
+                whole.add(n)
+                room -= len(h["detail"])
+    for i, h in enumerate(history, start=1):
         a = h["action"]
         desc = a["tool"]
         if a.get("element_id") is not None:
@@ -253,15 +288,19 @@ def format_history(history: list[dict]) -> str:
         if a.get("text"):
             t = a["text"] if len(a["text"]) < 60 else a["text"][:57] + "..."
             desc += f' "{t}"'
+        if a.get("do"):
+            desc += f' {a["do"]}' + (f' "{a["button"]}"' if a.get("button") else "")
         res = h.get("result", "ok")
-        if res == "ok" and h.get("changed") is False:
-            res = "ok (screen did not change)"
         if a["tool"] == "look" and h.get("detail"):
             res = f"ok: {h['detail']}"
-        if a["tool"] == "read" and h.get("detail") and res.startswith("ok"):
-            # Only the latest read in full: older ones would bloat every later prompt.
-            latest = not any(x["action"]["tool"] == "read" for x in history[i:])  # i = index + 1
-            d = h["detail"] if latest else h["detail"][:200] + " …"
+        if a["tool"] in ("open_tabs", "select") and h.get("detail") and res.startswith("ok"):
+            res = f"ok, {h['detail']}{res[2:]}"   # what opened, or that the option is still to be chosen
+        if a["tool"] == "close_tabs" and res.startswith("ok"):
+            desc, res = f"close_tabs -> closed {h.get('target')}", "ok, those are all the tabs that fit; they are gone" + res[2:]
+        if i <= len(history) - 8 and i - 1 not in whole:
+            res = res.split("; ")[0][:80]   # what an old step did is enough, not what changed on screen
+        if a["tool"] in READS and h.get("detail") and res.startswith("ok"):
+            d = h["detail"] if i - 1 in whole else h["detail"][:200] + " …"
             res = f"ok, the text:\n<<<\n{d}\n>>>"
         out.append(f'{i}. {desc} -> {res}')
     return "\n".join(out)
@@ -292,6 +331,27 @@ def finished_question(msgs: list[dict]) -> list[dict]:
                              "everything in the request visibly happened? Answer yes or no.")]
 
 
+def which_items(request: str, fits: str) -> list[dict]:
+    """Asks of one item of a list whether it fits (see LLM.yes_each)."""
+    return [{"role": "user", "content": f'The user said: "{request}"\nFor that, each item of a list is checked: '
+             f'{fits}\nDoes the item below fit? Judge by what it is about. Answer yes or no.\nItem: "{{item}}"'}]
+
+
+def lasting(request: str, question: str, answer: str) -> list[dict]:
+    return [{"role": "user", "content": f'A voice assistant was told: "{request}"\nIt asked: "{question}"\nThe user '
+             f'answered: "{answer}"\nIs the answer a lasting fact worth remembering for next time (which app someone is '
+             "reached in, how a name is spelled, which account or site they use), rather than a choice for this one "
+             "time? Answer yes or no."}]
+
+
+def which_tabs(request: str, memory: str | None) -> list[dict]:
+    """Asks of one tab title whether the user wants it closed (see LLM.yes_each)."""
+    before = f"Earlier in this conversation (oldest first):\n{memory}\n\n" if memory else ""
+    return [{"role": "user", "content": before + f'The user is closing browser tabs and said: "{request}"\n'
+             "Is the tab below one of the tabs they want closed? Judge by what the page is about. "
+             'Answer yes or no.\nTab title: "{item}"'}]
+
+
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
@@ -320,9 +380,8 @@ def checkpoints(text: str) -> list[int]:
 
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,
                  extra: str | None = None, memory: str | None = None, changes: str | None = None,
-                 heard: list[tuple[str, str]] = ()) -> str:
-    parts = ["Earlier in this conversation (oldest first):", memory, ""] if memory else []
-    parts += ["Screen:", screen]
+                 heard: list[tuple[str, str]] = (), notes: str | None = None) -> str:
+    parts = ["Screen:", screen]
     if selection:
         sel = selection if len(selection) < 1500 else selection[:1500] + "…"
         parts.append(f'Selected text: "{sel}"')
@@ -336,6 +395,9 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
         parts.append("Screen now: the Screen above with these changes; where they differ, this list is what is on "
                      "screen now (element numbers above are still valid):\n"
                      + changes if changes else "Screen now: the same as the Screen above.")
+    # After the screen: they change with every command, and what follows a change is read again.
+    parts += ["", "What the user told you before:", notes] if notes else []
+    parts += ["", "Earlier in this conversation (oldest first):", memory] if memory else []
     parts.append(f"Request: {request}")
     # After the request, so the screen read while the user talks can still be used.
     parts += [f'(speech recognition heard "{h}", which sounds like "{n}" on this screen)' for h, n in heard]
@@ -344,7 +406,7 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
 
 def build(request: str, screen: str, history: list[dict], selection: str | None = None,
           extra: str | None = None, memory: str | None = None, changes: str | None = None,
-          heard: list[tuple[str, str]] = ()) -> list[dict]:
+          heard: list[tuple[str, str]] = (), notes: str | None = None) -> list[dict]:
     return system_messages() + [{"role": "user", "content": user_message(request, screen, history, selection, extra,
-                                                                         memory, changes, heard)}]
+                                                                         memory, changes, heard, notes)}]
 

@@ -1,4 +1,5 @@
 """Pruning/serialization tests against saved real trees."""
+import re
 
 
 def names(t, role=None):
@@ -46,8 +47,7 @@ def test_editor_sections(tree):
 def test_long_list_is_culled_with_scroll_hint(tree):
     t = tree("site_longlist")
     assert len(t.elements) < 60
-    assert t.below > 100
-    assert "more interactive elements below" in t.lines[-1]
+    assert int(re.search(r"(\d+) more (?:interactive )?elements below", t.text())[1]) > 100
 
 
 def test_iframe_content_is_included(tree):

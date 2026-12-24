@@ -13,30 +13,30 @@ def make():
 
 def test_memory_text():
     s = make()
-    assert s._memory_text() is None
-    s._remember("summarize the abstract", "answer", "look \"summarize\"", "It shows positivity is undecidable.")
-    s._remember("text Omar hello", "ask_user", "open_app \"Messages\"", "Which Omar?")
-    s._remember("open chess.com", "error", "navigate \"https://www.chess.com\" (failed)", "That didn't work.")
-    t = s._memory_text()
+    assert s.memory.text() is None
+    s.memory.remember("summarize the abstract", "answer", "look \"summarize\"", "It shows positivity is undecidable.")
+    s.memory.remember("text Omar hello", "ask_user", "open_app \"Messages\"", "Which Omar?")
+    s.memory.remember("open chess.com", "error", "navigate \"https://www.chess.com\" (failed)", "That didn't work.")
+    t = s.memory.text()
     assert t.splitlines()[0].startswith('- "summarize the abstract" -> did: look')
     assert 'answered: "It shows positivity is undecidable."' in t
     assert 'asked: "Which Omar?"' in t
     assert t.endswith("(did not finish)")
-    assert s._memory_text() == t  # stable: the screen pre-read and the real run see the same text
+    assert s.memory.text() == t  # stable: the screen pre-read and the real run see the same text
 
 
 def test_memory_expires_and_is_bounded():
     s = make()
     for i in range(10):
-        s._remember(f"req {i}", "done", "", "")
+        s.memory.remember(f"req {i}", "done", "", "")
     assert len(s.memory.items) == s.memory.TURNS
     s.memory.items[0]["t"] = time.time() - s.memory.SECONDS - 1
-    assert "req 4" not in s._memory_text()
+    assert "req 4" not in s.memory.text()
 
 
-def test_memory_goes_before_screen():
+def test_memory_goes_between_the_screen_and_the_request():
     msg = prompt.user_message("send that to Omar", "App: Messages", [], memory='- "summarize it"; answered: "X"')
-    assert msg.index("Earlier in this conversation") < msg.index("Screen:") < msg.index("Request:")
+    assert msg.index("Screen:") < msg.index("Earlier in this conversation") < msg.index("Request:")
 
 
 def test_format_did():
@@ -60,9 +60,9 @@ def test_conversation_commands():
     assert not run("open Safari")
     assert run("What can you do?") and "summarize" in said[-1]
     assert run("Repeat that.") and said[-1] == "I haven't said anything yet."
-    s._remember("summarize it", "answer", "read", "It proves positivity is undecidable.")
+    s.memory.remember("summarize it", "answer", "read", "It proves positivity is undecidable.")
     assert run("what did you say") and said[-1] == "It proves positivity is undecidable."
-    assert run("Start over.") and s._memory_text() is None
+    assert run("Start over.") and s.memory.text() is None
 
 
 def test_reading_is_saved_after_the_screens_unchanging_top():

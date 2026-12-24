@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import os
 import ScreenCaptureKit
 
 /// Single-frame capture of the frontmost app's main window (vision fallback).
@@ -7,6 +8,19 @@ public enum Capture {
     public static var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
 
     public static func requestPermission() { CGRequestScreenCaptureAccess() }
+
+    /// Runs `work` and waits for it, at most `seconds` (nil: it took longer; what it returns later is dropped).
+    public static func wait(_ seconds: TimeInterval, for work: @escaping () async -> [String: Any]) -> [String: Any]? {
+        let result = OSAllocatedUnfairLock<[String: Any]?>(uncheckedState: nil)
+        let done = DispatchSemaphore(value: 0)
+        let task = Task.detached {
+            let r = await work()
+            result.withLockUnchecked { $0 = r }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + seconds) == .success else { task.cancel(); return nil }
+        return result.withLockUnchecked { $0 }
+    }
 
     /// Returns PNG data and the window frame in global (top-left origin) points.
     public static func window(pid: pid_t, maxWidth: Int = 1280) async throws -> (Data, CGRect) {

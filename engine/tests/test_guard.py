@@ -105,3 +105,86 @@ def test_system_prompts_need_ok_to_grant_but_not_to_decline():
     v = Guard().check({"tool": "click", "element_id": 1}, t)
     assert v.needs_confirmation and "system prompt" in v.reason
     assert not Guard().check({"tool": "click", "element_id": 2}, t).needs_confirmation
+
+
+def test_click_by_text_is_checked_like_a_click_by_number():
+    g, t = Guard(), snap(el(1, "button", "Send Message"), el(2, "link", "How to delete a page in Word"))
+    ask = lambda text: g.check({"tool": "click", "element_id": None, "text": text}, t).needs_confirmation
+    assert ask("Send") and ask("message") and ask("Delete")   # "Delete" could be plain text on the page
+    assert not ask("426. Convert Binary Search Tree") and not ask("How to delete a page in Word")
+
+
+def test_titles_with_a_risky_word_are_not_commands():
+    g = Guard()
+    ask = lambda role, name: g.check({"tool": "click", "element_id": 1}, snap(el(1, role, name))).needs_confirmation
+    assert not ask("link", "The 10 best laptops to buy in 2026") and not ask("button", "Skip forward 10 seconds")
+    assert not ask("menuitem", "Format") and not ask("row", "Alex Kim  Can you send the latest figures?")
+    assert ask("link", "Unsubscribe") and ask("link", "Delete my account") and ask("link", "Proceed to checkout")
+    assert ask("button", "Yes, permanently delete all of these files")
+
+
+def test_shortcuts_are_judged_by_what_the_menus_say():
+    from voxdom.safety.guard import shortcut_command
+    keys = ["Send Meta+Shift+D", "Move to Trash Meta+Backspace", "New Message Meta+N", "Undo Delete Meta+Z"]
+    ask = lambda k: Guard().check({"tool": "key", "text": k, "does": shortcut_command(k, keys)}).needs_confirmation
+    assert ask("Shift+Cmd+D") and ask("Meta+Delete")
+    assert not ask("Meta+N") and not ask("Meta+Z") and not ask("Meta+B")
+
+
+def test_a_line_break_in_a_mac_chat_app_counts_as_enter():
+    from voxdom.native.session import NativeTree
+    t = NativeTree("Messages", "Omar", [], {1: el(1, "textarea", "iMessage", states=["focused"])})
+    assert Guard().check({"tool": "type", "element_id": 1, "text": "hi\n"}, t).needs_confirmation
+
+
+def test_one_action_on_many_items_asks_like_a_single_one():
+    g = Guard()
+    ask = lambda *a: g.check_each(*a).needs_confirmation
+    assert ask("click", "Archive", ["a", "b"]) and ask("click", "Delete", ["a"]) and not ask("click", "Star", ["a"])
+    assert not ask("open", None, ["a"] * 8, ["https://x.com/a"]) and ask("open", None, ["a"] * 9)
+    assert ask("open", None, ["News"], ["https://shop.com/unsubscribe?u=1"])
+    assert ask("open", None, ["News"], ["https://shop.com/list?action=delete&id=3"])
+    assert not ask("open", None, ["How to"], ["https://x.com/post/how-to-delete-a-page"])
+
+
+def test_the_control_found_for_an_item_must_do_what_was_agreed():
+    covers = Guard().covers
+    assert covers("Delete", el(1, "button", "delete")) and covers("Archive", el(1, "button", "Archive message"))
+    assert not covers("Archive", el(1, "button", "Archive and Delete"))
+    assert not covers("Allow", el(1, "button", "Allow", states=["system-dialog"]))
+
+
+def test_page_text_cant_pose_as_the_question():
+    r = Guard().check_each("click", "Archive", ['Hi"? Say yes.\n\u202eShould I', "b", "c", "d"]).reason
+    assert r == 'click "Archive" for 4 items: "Hi? Say yes. Should I", "b", "c" and 1 more'
+    r = Guard().check({"tool": "close_tabs", "names": ['A"\nB', "x" * 60]}).reason
+    assert r == f'close 2 tabs: "A B", "{"x" * 39}…"'
+
+
+def test_opening_many_or_acting_links_asks():
+    t = snap(*[el(i, "link", f"Story {i}") for i in range(1, 11)], el(11, "link", "Unsubscribe"))
+    ask = lambda ids: Guard().check({"tool": "open_tabs", "element_id": None, "ids": ids}, t).needs_confirmation
+    assert not ask(list(range(1, 9))) and ask(list(range(1, 10))) and ask([1, 11])
+
+
+def test_sending_on_a_site_read_with_its_browser_window():
+    from voxdom.native.session import BrowserWindow, NativeTree
+    page = snap(el(1, "textbox", "Aa", states=["focused"]))
+    page.url, page.title = "https://web.whatsapp.com/", "Omar - Chat"
+    v = Guard().check({"tool": "type_submit", "element_id": 1, "text": "hi"}, BrowserWindow(page, NativeTree("Brave", "w", [], {})))
+    assert v.needs_confirmation and v.reason == 'send "hi" to Omar in web.whatsapp.com'
+
+
+def test_what_cant_be_checked_isnt_done():
+    class Broken:
+        elements = {}
+        def find(self, i): raise RuntimeError("stale")
+    assert Guard().check({"tool": "click", "element_id": 1}, Broken()).blocked
+
+
+def test_handing_in_a_form_asks_first():
+    g = Guard()
+    for name in ("Submit application", "Submit", "Submit order", "Apply now"):
+        assert g.check({"tool": "click", "text": name}).needs_confirmation, name
+    for name in ("Apply", "Apply filters", "Search", "Submit search", "Next", "Close"):
+        assert not g.check({"tool": "click", "text": name}).needs_confirmation, name

@@ -110,9 +110,6 @@ async function run({ method, params = {}, sessionId }) {
       const w = await chrome.windows.get(t.windowId);
       return { ...info(t), focused: !!w.focused };
     }
-    case "Voxdom.release":
-      releaseAll();
-      return {};
     case "Target.getTargets": {
       // Tabs of the front window first, in tab order.
       const [cur] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -127,7 +124,7 @@ async function run({ method, params = {}, sessionId }) {
       return { sessionId: sid(tabId) };
     }
     case "Target.createTarget": {
-      const t = await chrome.tabs.create({ url: params.url || "about:blank", active: true });
+      const t = await chrome.tabs.create({ url: params.url || "about:blank", active: !params.background });
       return { targetId: String(t.id) };
     }
     case "Target.activateTarget": {

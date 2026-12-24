@@ -3,13 +3,32 @@ import XCTest
 
 final class MenuScoreTests: XCTestCase {
     func best(_ query: String, _ items: [[String]]) -> [String]? {
-        items.map { ($0, AXActions.score(query, $0.last!, path: Array($0.dropLast()))) }
-            .filter { $0.1 >= 25 }.max { $0.1 < $1.1 }?.0
+        AXActions.bestItem(query, items.map { ($0, true) }).map { items[$0] }
     }
 
     func testOpenFileFindsFileOpenNotAnUnrelatedItem() {
         let items = [["Code", "File Activity"], ["File", "Open…"], ["File", "Open Folder…"], ["File", "Open Recent", "More…"]]
         XCTAssertEqual(best("Open File...", items), ["File", "Open…"])
+    }
+
+    func testMovingAWindowPicksThatHalf() {
+        let items = [["Window", "Minimize"], ["Window", "Fill"], ["Window", "Center"], ["Window", "Move & Resize", "Left & Right"],
+                     ["Window", "Move & Resize", "Left"], ["Window", "Move & Resize", "Top Left"], ["Window", "Left notes.txt"]]
+        XCTAssertEqual(best("Window Move & Resize Left", items), ["Window", "Move & Resize", "Left"])
+        XCTAssertEqual(best("Window Fill", items), ["Window", "Fill"])
+    }
+
+    func testAWindowNamedLikeTheCommandIsNotChosen() {
+        let items = [["File", "Open Recent", "Window Fill"], ["Window", "Fill"], ["Window", "Move & Resize", "Left"],
+                     ["Window", "Fill"], ["Window", "Left"], ["Window", "Window Move & Resize Left"]]
+        XCTAssertEqual(AXActions.bestItem("Window Fill", items.map { ($0, true) }), 1)
+        XCTAssertEqual(AXActions.bestItem("Window Move & Resize Left", items.map { ($0, true) }), 2)
+    }
+
+    func testADisabledItemIsNotSwappedForASimilarOne() {
+        let items = [(path: ["Window", "Move & Resize", "Left"], enabled: false),
+                     (path: ["Window", "Move & Resize", "Left & Right"], enabled: true)]
+        XCTAssertEqual(AXActions.bestItem("Window Move & Resize Left", items), 0)
     }
 
     func testOneSharedWordIsNotAMatch() {

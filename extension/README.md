@@ -12,5 +12,5 @@ Install once per browser:
 It connects only to Voxdom on this Mac (127.0.0.1:47615), and Voxdom accepts only this
 extension (id `odbcipabonmpffcabpkioeanebhffgoi`). While Voxdom is working in a tab the
 browser shows "Voxdom started debugging this browser"; it goes away 15 s after the last
-command. Pages it can't use (browser settings pages, the extension store) fall back to
+command. After updating Voxdom, press the reload arrow on the extension's card there. Pages it can't use (browser settings pages, the extension store) fall back to
 Accessibility.

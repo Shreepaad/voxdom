@@ -1,11 +1,17 @@
+import Carbon.HIToolbox
 import AppKit
 import ApplicationServices
 
 public struct ActionResult {
     public let ok: Bool
     public let detail: String
-    public init(_ ok: Bool, _ detail: String) { self.ok = ok; self.detail = detail }
-    public var json: [String: Any] { ["ok": ok, "detail": detail] }
+    public var launched: pid_t?   // the app open_app opened, which may not be in front yet
+    public init(_ ok: Bool, _ detail: String, launched: pid_t? = nil) { self.ok = ok; self.detail = detail; self.launched = launched }
+    public var json: [String: Any] {
+        var out: [String: Any] = ["ok": ok, "detail": detail]
+        if let launched { out["launched"] = Int(launched) }
+        return out
+    }
 }
 
 /// Executes agent actions against native apps using the last snapshot's element refs.
@@ -18,6 +24,7 @@ public final class AXActions {
         let tool = action["tool"] as? String ?? ""
         let text = action["text"] as? String ?? ""
         let eid = (action["element_id"] as? NSNumber)?.intValue
+        if Stop.asked { return ActionResult(false, "stopped before it began") }
         do {
             switch tool {
             case "click": return try click(element(eid), count: 1)
@@ -35,10 +42,12 @@ public final class AXActions {
             case "find": return find(text, pid: pid ?? scraper.last?.pid)
             case "click_text":
                 return try clickText(text, count: (action["count"] as? NSNumber)?.intValue ?? 1, pid: pid ?? scraper.last?.pid)
+            case "close_tabs":
+                return closeAll(try (action["ids"] as? [NSNumber] ?? []).map { try element($0.intValue) })
             case "quit_app": return quitApp(text, pid: pid ?? scraper.last?.pid)
             case "read": return read(text, pid: pid ?? scraper.last?.pid)
             case "right_click_text":
-                switch locate(text, pid: pid ?? scraper.last?.pid) {
+                switch locate(text, pid: pid ?? scraper.last?.pid, atWord: true) {
                 case .failure(let why): return ActionResult(false, why.detail)
                 case .success(let found):
                     if AX.actions(found.el).contains("AXShowMenu"), AX.perform(found.el, "AXShowMenu") == .success {
@@ -50,7 +59,7 @@ public final class AXActions {
                     return ActionResult(true, "right-clicked \"\(found.text)\"")
                 }
             case "hover_text":
-                switch locate(text, pid: pid ?? scraper.last?.pid) {
+                switch locate(text, pid: pid ?? scraper.last?.pid, atWord: true) {
                 case .failure(let why): return ActionResult(false, why.detail)
                 case .success(let found):
                     guard let p = center(found.el) else { return ActionResult(false, "\"\(found.text)\" has no position") }
@@ -144,6 +153,11 @@ public final class AXActions {
             if actions.contains(kAXPressAction) && AX.perform(el, kAXPressAction) == .success {
                 return ActionResult(true, "pressed \(role)")
             }
+            // Through the list, so this row alone is selected: added to a selection, "delete" would take both.
+            if role == "AXRow", let list = AX.element(el, kAXParentAttribute), AX.isSettable(list, kAXSelectedRowsAttribute),
+               AX.set(list, kAXSelectedRowsAttribute, [el] as CFArray) == .success, Self.wait(0.3, { self.isSelected(el) }) {
+                return ActionResult(true, "selected row")
+            }
             if role == "AXRow" || role == "AXCell", AX.isSettable(el, kAXSelectedAttribute),
                AX.set(el, kAXSelectedAttribute, kCFBooleanTrue) == .success {
                 return ActionResult(true, "selected row")
@@ -157,6 +171,53 @@ public final class AXActions {
         activateTarget(AX.pid(el))
         Input.click(at: p, count: count)
         return ActionResult(true, "clicked at (\(Int(p.x)),\(Int(p.y)))")
+    }
+
+    /// Closes tabs (or windows) one after another, stopping at the first that doesn't close: a page
+    /// may be asking whether to leave. A tab is selected first and closed with Cmd+W only once it
+    /// says it is the selected one, so a slow browser never closes a different tab.
+    func closeAll(_ els: [AXUIElement]) -> ActionResult {
+        for (n, el) in els.enumerated() {
+            let halted = ActionResult(false, "stopped: closed \(n) of \(els.count)")
+            if Stop.asked { return halted }
+            let name = (AX.string(el, kAXTitleAttribute) ?? AX.string(el, kAXDescriptionAttribute) ?? "").clipped(40)
+            let stopped = { (why: String) in ActionResult(false, "closed \(n) of \(els.count), then \"\(name)\" \(why)") }
+            if AX.string(el, kAXRoleAttribute) == kAXWindowRole {
+                guard let button = AX.element(el, kAXCloseButtonAttribute), AX.perform(button, kAXPressAction) == .success else {
+                    return stopped("has no close button")
+                }
+            } else {
+                let pid = AX.pid(el)
+                activateTarget(pid)
+                guard AX.perform(el, kAXPressAction) == .success, Self.wait(1, { self.isSelected(el) && FrontApp.current()?.pid == pid }) else {
+                    return stopped("didn't come to the front")
+                }
+                if Stop.asked { return halted }
+                do { try Input.combo("Cmd+W") } catch { return stopped("\(error)") }
+            }
+            guard Self.wait(1.5, { Self.isGone(AX.error(el), appRunning: kill(AX.pid(el), 0) == 0) }) else {
+                return stopped("didn't close; it may be asking something")
+            }
+        }
+        return ActionResult(!els.isEmpty, "closed \(els.count) tab(s)")
+    }
+
+    /// An app too busy to answer hasn't closed anything (it may be asking whether to leave the page).
+    static func isGone(_ err: AXError, appRunning: Bool) -> Bool {
+        err != .success && (err != .cannotComplete || !appRunning)
+    }
+
+    func isSelected(_ el: AXUIElement) -> Bool {
+        (AX.attr(el, kAXValueAttribute) as? NSNumber)?.intValue == 1 || (AX.attr(el, kAXSelectedAttribute) as? NSNumber)?.boolValue == true
+    }
+
+    static func wait(_ seconds: TimeInterval, _ done: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() {
+            if Date() > end { return false }
+            usleep(30_000)
+        }
+        return true
     }
 
     /// Brings another window of the app forward, like clicking it.
@@ -257,10 +318,15 @@ public final class AXActions {
         } else {
             activateTarget(nil)
         }
-        if text.count > 120 { Input.paste(text) } else { Input.type(text) }
+        let length = text.utf16.count
+        var typed = length
+        if text.count > 120 { Input.paste(text) } else { typed = Input.type(text) }
         var sent = ""
+        if submit { usleep(80_000) }
+        if Stop.asked, submit || typed < length {
+            return ActionResult(false, "stopped: typed \(typed) of \(length) characters" + (submit ? ", Enter not pressed" : ""))
+        }
         if submit {
-            usleep(80_000)
             try Input.combo("Enter")
             if let el { sent = afterSubmit(el) }
         }
@@ -295,13 +361,19 @@ public final class AXActions {
 
     func scroll(_ el: AXUIElement?, _ direction: String) throws -> ActionResult {
         var p: CGPoint?
-        if let el { p = center(el) }
+        var amount: Int32 = 400
+        if let el {
+            p = center(el)
+            // Over the part of it that shows, and less than the area's height so nothing is skipped.
+            var up: AXUIElement? = el
+            for _ in 0..<8 where up != nil && AX.string(up!, kAXRoleAttribute) != kAXScrollAreaRole { up = AX.element(up!, kAXParentAttribute) }
+            if let area = up.flatMap(AX.frame), let f = AX.frame(el), let s = Self.scrollSpot(f, in: area) { (p, amount) = s }
+        }
         if p == nil, let snap = scraper.last {
             let appEl = AXUIElementCreateApplication(snap.pid)
             if let w = AX.element(appEl, kAXFocusedWindowAttribute), let f = AX.frame(w) { p = CGPoint(x: f.midX, y: f.midY) }
         }
         guard let p else { return ActionResult(false, "nothing to scroll") }
-        let amount: Int32 = 400
         switch direction.lowercased() {
         case "up": Input.scroll(at: p, dy: amount)
         case "left": Input.scroll(at: p, dy: 0, dx: amount)
@@ -309,6 +381,12 @@ public final class AXActions {
         default: Input.scroll(at: p, dy: -amount)
         }
         return ActionResult(true, "scrolled \(direction)")
+    }
+
+    static func scrollSpot(_ f: CGRect, in area: CGRect) -> (CGPoint, Int32)? {
+        let shown = f.intersection(area)
+        guard !shown.isNull, shown.width > 0, shown.height > 0 else { return nil }
+        return (CGPoint(x: shown.midX, y: shown.midY), Int32(max(40, min(400, area.height * 0.8))))
     }
 
     /// Find text anywhere in the front window (also off screen) and scroll it into view.
@@ -331,7 +409,7 @@ public final class AXActions {
     /// Click the thing showing this text: for items the screen lists without an ID
     /// (search suggestions, plain text rows in web pages).
     func clickText(_ query: String, count: Int, pid: pid_t?) throws -> ActionResult {
-        switch locate(query, pid: pid) {
+        switch locate(query, pid: pid, atWord: true) {
         case .failure(let why): return ActionResult(false, why.detail)
         case .success(let best):
             // Press the nearest pressable element (the text itself is often inside a link or row).
@@ -357,8 +435,9 @@ public final class AXActions {
     struct NotFound: Error { let detail: String }
 
     /// Breadth-first search of the front window for text (title, value or description).
-    /// Exact match beats whole word beats substring.
-    func locate(_ query: String, pid: pid_t?) -> Result<Located, NotFound> {
+    /// Exact match beats whole word beats substring. `atWord` (to click it): never from the middle
+    /// of a word, or "Follow" would press "Unfollow".
+    func locate(_ query: String, pid: pid_t?, atWord: Bool = false) -> Result<Located, NotFound> {
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return .failure(NotFound(detail: "needs the text to look for")) }
         guard let pid else { return .failure(NotFound(detail: "no app to search")) }
@@ -368,16 +447,18 @@ public final class AXActions {
         let pattern = "(^|[^a-z0-9])" + NSRegularExpression.escapedPattern(for: q) + "($|[^a-z0-9])"
         let word = try? NSRegularExpression(pattern: pattern)
         let keys = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXChildrenAttribute] as [String]
+        var rows: [AXUIElement] = []
         var queue = [win], head = 0, matches = 0
         var best: (el: AXUIElement, score: Int, text: String)?
         let deadline = Date().addingTimeInterval(1.5)
         search: while head < queue.count && head < 8000 && Date() < deadline {
             let el = queue[head]; head += 1
-            let v = AX.multi(el, keys)
+            let v = AX.multi(el, keys + [kAXRoleAttribute])
+            if v[kAXRoleAttribute] as? String == kAXRowRole { rows.append(el) }
             for key in keys.dropLast() {
                 guard let s = v[key] as? String else { continue }
                 let t = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard t.contains(q) else { continue }
+                guard atWord ? Self.startsAtWord(q, in: t) : t.contains(q) else { continue }
                 matches += 1
                 let score = t == q ? 3 : (word?.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil ? 2 : 1)
                 if score > (best?.score ?? 0) { best = (el, score, String(s.prefix(80))) }
@@ -387,8 +468,22 @@ public final class AXActions {
                 queue += kids.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
             }
         }
+        if best == nil, q.count > 2 {
+            // A row's name is the text of all its cells together, which no single element has.
+            let until = Date().addingTimeInterval(1.5)
+            for row in rows where Date() < until {
+                let t = AXScraper.Walker.rowText(AX.elements(row, kAXChildrenAttribute))
+                if t.lowercased().hasPrefix(q) { return .success(Located(el: row, text: t.clipped(80), matches: 1)) }
+            }
+        }
         guard let best else { return .failure(NotFound(detail: "\"\(query)\" is not in this window")) }
         return .success(Located(el: best.el, text: best.text, matches: matches))
+    }
+
+    static func startsAtWord(_ q: String, in t: String) -> Bool {
+        // Scripts written without spaces between words have no boundary to look for.
+        guard let c = q.first, c.isCased || c.isNumber else { return t.contains(q) }
+        return t.range(of: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: q), options: .regularExpression) != nil
     }
 
     /// The full text of what's in the window (a web page, PDF, document or note), in reading
@@ -456,8 +551,12 @@ public final class AXActions {
         if q.isEmpty {
             target = pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? NSWorkspace.shared.frontmostApplication
         } else {
-            let n = { (a: NSRunningApplication) in (a.localizedName ?? "").lowercased() }
-            target = apps.first { n($0) == q } ?? apps.first { n($0).hasPrefix(q) } ?? apps.first { n($0).contains(q) }
+            let fits = Self.appsNamed(q, apps.map { $0.localizedName ?? "" })
+            if fits.count > 1 {
+                let names = fits.map { apps[$0].localizedName ?? "" }.joined(separator: ", ")
+                return ActionResult(false, "\"\(name)\" could be \(names): say which one. Nothing was quit")
+            }
+            target = fits.first.map { apps[$0] }
         }
         guard let app = target else { return ActionResult(false, "no running app named \"\(name)\"") }
         let appName = app.localizedName ?? name
@@ -470,12 +569,39 @@ public final class AXActions {
                                 : ActionResult(true, "asked \(appName) to quit; it may be showing a save or confirm dialog")
     }
 
+    /// Which of these apps the name means: exactly, else as whole words ("code" is not Xcode).
+    static func appsNamed(_ query: String, _ names: [String]) -> [Int] {
+        let words = { (s: String) in s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init) }
+        var q = words(query)
+        if q.last == "app" { q.removeLast() }   // "the Music app"; "app" alone names none
+        guard !q.isEmpty else { return [] }
+        let exact = names.indices.filter { words(names[$0]) == q }
+        return !exact.isEmpty ? exact : names.indices.filter { i in
+            let n = words(names[i])
+            return n.count > q.count && (0...(n.count - q.count)).contains { Array(n[$0..<($0 + q.count)]) == q }
+        }
+    }
+
+    /// What came of choosing an option, from what the control shows now (nil: it doesn't say).
+    static func chosen(_ option: String, accepted: Bool, shows: String?) -> ActionResult {
+        if let s = shows?.lowercased(), !option.isEmpty, s.contains(option.lowercased()) { return ActionResult(true, "selected \(option)") }
+        if !accepted { return ActionResult(false, "the app didn't accept \"\(option)\"") }
+        return ActionResult(true, "chose \(option), but couldn't confirm it: "
+                            + (shows == nil ? "the control doesn't show its value" : "the control shows something else"))
+    }
+
+    private func shown(_ el: AXUIElement, after option: String) -> String? {
+        let now = { AX.valueText(AX.attr(el, kAXValueAttribute)) }
+        _ = Self.wait(0.5) { now()?.lowercased().contains(option.lowercased()) ?? true }
+        return now()
+    }
+
     func select(_ el: AXUIElement, _ option: String) throws -> ActionResult {
         let role = AX.string(el, kAXRoleAttribute) ?? ""
         if role == "AXComboBox" || role == "AXTextField" {
-            AX.set(el, kAXValueAttribute, option as CFString)
+            let accepted = AX.set(el, kAXValueAttribute, option as CFString) == .success
             AX.perform(el, kAXConfirmAction)
-            return ActionResult(true, "set \(option)")
+            return Self.chosen(option, accepted: accepted, shows: shown(el, after: option))
         }
         AX.perform(el, kAXPressAction)
         usleep(250_000)
@@ -489,8 +615,9 @@ public final class AXActions {
             let names = items.compactMap { AX.string($0, kAXTitleAttribute) }.filter { !$0.isEmpty }.prefix(12)
             return ActionResult(false, "no option \"\(option)\"; options: \(names.joined(separator: ", "))")
         }
-        AX.perform(item, kAXPressAction)
-        return ActionResult(true, "selected \(AX.string(item, kAXTitleAttribute) ?? option)")
+        let title = AX.string(item, kAXTitleAttribute) ?? option
+        let accepted = AX.perform(item, kAXPressAction) == .success
+        return Self.chosen(title, accepted: accepted, shows: shown(el, after: title))
     }
 
     // MARK: - Menu bar search
@@ -526,12 +653,14 @@ public final class AXActions {
         return out
     }
 
-    /// How well a menu item matches the request, 0–100. `path` is the menus above it, e.g. ["File"].
+    /// How well a menu item matches the request, 0–100 (150: named with its menus). `path` is the menus above it, e.g. ["File"].
     static func score(_ query: String, _ title: String, path: [String] = []) -> Double {
         let norm: (String) -> String = { $0.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "")
             .trimmingCharacters(in: .whitespaces) }
         let q = norm(query), t = norm(title)
         let split = { (s: String) in s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init) }
+        // The menus and the item, all spelled out ("Window Fill"): nothing else can be meant.
+        if !path.isEmpty, split(norm((path + [title]).joined(separator: " "))) == split(q) { return 150 }
         // Menus of the user's own things (bookmarks, history, open windows): only when asked for by name,
         // never as a loose match ("View" must not pick the bookmark "Top Interview 150").
         let userContent = ["bookmarks", "history", "window", "favorites", "profiles", "people"]
@@ -565,14 +694,21 @@ public final class AXActions {
             + (inMenu.count > 40 ? "; …" : "") + ". Use menu_search with one of these"
     }
 
+    /// The item that fits best; of equals the first (an app's own items come before its open windows).
+    static func bestItem(_ query: String, _ items: [(path: [String], enabled: Bool)]) -> Int? {
+        var best: (index: Int, score: Double)?
+        for (i, item) in items.enumerated() {
+            let s = score(query, item.path.last ?? "", path: Array(item.path.dropLast())) + (item.enabled ? 0 : -30)
+            if s >= 25, s > best?.score ?? 0 { best = (i, s) }
+        }
+        return best?.index
+    }
+
     func menuSearch(_ query: String, pid: pid_t?) -> ActionResult {
         guard let pid else { return ActionResult(false, "no app") }
         let entries = menuEntries(pid: pid)
         if let listing = Self.menuListing(query, entries.map(\.path)) { return ActionResult(false, listing) }
-        let ranked = entries.map { ($0, Self.score(query, $0.path.last ?? "", path: Array($0.path.dropLast()))
-                                       + ($0.enabled ? 0 : -30)) }
-            .filter { $0.1 >= 25 }.sorted { $0.1 > $1.1 }
-        guard let (best, _) = ranked.first else {
+        guard let best = Self.bestItem(query, entries.map { ($0.path, $0.enabled) }).map({ entries[$0] }) else {
             return ActionResult(false, "no menu item matches \"\(query)\"")
         }
         if !best.enabled { return ActionResult(false, "menu item \(best.path.joined(separator: " > ")) is disabled") }
@@ -592,12 +728,11 @@ public final class AXActions {
         try? p.run()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else { return ActionResult(false, "could not open \(name)") }
-        for _ in 0..<30 {
-            if let f = NSWorkspace.shared.frontmostApplication, f.bundleURL?.standardizedFileURL == url.standardizedFileURL { break }
-            usleep(100_000)
-        }
+        let isIt = { (a: NSRunningApplication) in a.bundleURL?.standardizedFileURL == url.standardizedFileURL }
+        let inFront = Self.wait(3) { NSWorkspace.shared.frontmostApplication.map(isIt) ?? false }
         usleep(300_000)
-        return ActionResult(true, "opened \(name)")
+        let app = NSWorkspace.shared.runningApplications.first(where: isIt)
+        return ActionResult(true, "opened \(name)" + (inFront ? "" : "; it is still starting and not in front yet"), launched: app?.processIdentifier)
     }
 
     /// "Chrome" → Google Chrome.app, "vscode" → Visual Studio Code.app, "settings" → System Settings.app.
@@ -635,15 +770,62 @@ public final class AXActions {
         return AX.string(el, kAXSelectedTextAttribute) ?? ""
     }
 
+    /// Dictation: write text where the cursor is, in whatever app is in front.
+    public static func insert(_ text: String, terminal: Bool) -> ActionResult {
+        let el = focusedElement()
+        if IsSecureEventInputEnabled() || el.flatMap({ AX.string($0, kAXSubroleAttribute) }) == kAXSecureTextFieldSubrole {
+            return ActionResult(false, "Not in a password field")
+        }
+        // Shift and Option were just held to talk: wait until they're up, or they'd join the paste.
+        for _ in 0..<40 where !CGEventSource.flagsState(.combinedSessionState).isDisjoint(with: [.maskShift, .maskAlternate]) {
+            usleep(25_000)
+        }
+        if let el, !takesText(AX.string(el, kAXRoleAttribute) ?? "", editable: AX.isSettable(el, kAXValueAttribute)) {
+            copy(text)
+            return ActionResult(false, "No text field here. Copied: click where it goes and press ⌘V")
+        }
+        var out = text
+        if terminal { out = out.replacingOccurrences(of: "\n", with: " ") }   // a line break would run it
+        if let el, let v = AX.string(el, kAXValueAttribute), let r = AX.attr(el, kAXSelectedTextRangeAttribute),
+           CFGetTypeID(r) == AXValueGetTypeID() {
+            var range = CFRange()
+            if AXValueGetValue(r as! AXValue, .cfRange, &range) { out = spaced(out, after: v as NSString, at: range.location) }
+        }
+        return replaceSelection(out)
+    }
+
+    /// Could typing go somewhere, with the focus on this? Unknown kinds may (many apps say little);
+    /// a web page only when the page itself is being edited (a mail being written).
+    static func takesText(_ role: String, editable: Bool) -> Bool {
+        role == "AXWebArea" ? editable
+            : !["AXWindow", "AXApplication", "AXButton", "AXList", "AXOutline", "AXTable", "AXRow", "AXLink", "AXImage",
+                "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXSlider", "AXToolbar", "AXTabGroup"].contains(role)
+    }
+
+    public static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// A space first when it would otherwise stick to the word before the cursor.
+    static func spaced(_ text: String, after value: NSString, at i: Int) -> String {
+        guard i > 0, i <= value.length, let c = text.first, c.isLetter || c.isNumber else { return text }
+        let before = value.substring(with: NSRange(location: i - 1, length: 1))
+        return before.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "([{\"'/@#“‘-"))) == nil
+            ? " " + text : text
+    }
+
     public static func replaceSelection(_ text: String) -> ActionResult {
-        if let el = focusedElement(), AX.isSettable(el, kAXSelectedTextAttribute) {
-            let before = AX.string(el, kAXValueAttribute)
+        let el = focusedElement()
+        let before = el.flatMap { AX.string($0, kAXValueAttribute) }
+        if let el, AX.isSettable(el, kAXSelectedTextAttribute) {
             if AX.set(el, kAXSelectedTextAttribute, text as CFString) == .success,
-               AX.string(el, kAXValueAttribute) != before {
+               wait(0.3, { AX.string(el, kAXValueAttribute) != before }) {   // some apps apply it a moment later
                 return ActionResult(true, "replaced selection")
             }
         }
         Input.paste(text)
-        return ActionResult(true, "pasted replacement")
+        let changed = el != nil && before != nil && wait(0.5, { AX.string(el!, kAXValueAttribute) != before })
+        return ActionResult(true, changed ? "pasted replacement" : "pasted it, but couldn't confirm that the text changed")
     }
 }

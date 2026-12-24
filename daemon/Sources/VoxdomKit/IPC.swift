@@ -2,11 +2,9 @@ import Foundation
 
 /// Framed Unix-socket client for the engine (see docs/PROTOCOL.md).
 public final class EngineLink {
-    public enum Frame { case json([String: Any]), audioOut(UInt32, Data) }
-
-    public static let JSON: UInt8 = 0x01, AUDIO_IN: UInt8 = 0x02, AUDIO_OUT: UInt8 = 0x03
+    static let JSON: UInt8 = 0x01   // the only frame type
     public let path: String
-    public var onFrame: ((Frame) -> Void)?
+    public var onFrame: (([String: Any]) -> Void)?
     public var onConnect: (() -> Void)?
     public var onDisconnect: (() -> Void)?
     public private(set) var connected = false
@@ -85,30 +83,17 @@ public final class EngineLink {
             let type = head[0]
             let len = Int(UInt32(head[1]) << 24 | UInt32(head[2]) << 16 | UInt32(head[3]) << 8 | UInt32(head[4]))
             guard let payload = len > 0 ? readExactly(len) : Data() else { break }
-            switch type {
-            case Self.JSON:
-                if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] { onFrame?(.json(obj)) }
-            case Self.AUDIO_OUT where payload.count >= 4:
-                let utt = UInt32(payload[0]) << 24 | UInt32(payload[1]) << 16 | UInt32(payload[2]) << 8 | UInt32(payload[3])
-                onFrame?(.audioOut(utt, payload.subdata(in: 4..<payload.count)))
-            default: break
-            }
+            if type == Self.JSON, let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] { onFrame?(obj) }
         }
         close(fd)
         fd = -1
     }
 
     public func send(_ obj: [String: Any]) {
-        guard let d = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        sendFrame(Self.JSON, d)
-    }
-
-    public func sendAudio(_ pcm16: Data) { sendFrame(Self.AUDIO_IN, pcm16) }
-
-    private func sendFrame(_ type: UInt8, _ payload: Data) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: obj) else { return }
         writeQueue.async { [self] in
             guard fd >= 0 else { return }
-            var frame = Data([type])
+            var frame = Data([Self.JSON])
             var len = UInt32(payload.count).bigEndian
             frame.append(Data(bytes: &len, count: 4))
             frame.append(payload)

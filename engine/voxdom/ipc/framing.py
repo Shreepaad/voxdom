@@ -7,7 +7,7 @@ import os
 import struct
 from pathlib import Path
 
-JSON, AUDIO_IN, AUDIO_OUT = 0x01, 0x02, 0x03
+JSON = 0x01   # the only frame type
 SOCKET_PATH = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "voxdom.sock"
 MAX_FRAME = 64 * 1024 * 1024
 
@@ -20,12 +20,9 @@ async def read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
     return ftype, await reader.readexactly(length)
 
 
-def encode(ftype: int, payload: bytes) -> bytes:
-    return bytes([ftype]) + struct.pack(">I", len(payload)) + payload
-
-
 def encode_json(obj: dict) -> bytes:
-    return encode(JSON, json.dumps(obj, ensure_ascii=False).encode())
+    payload = json.dumps(obj, ensure_ascii=False).encode()
+    return bytes([JSON]) + struct.pack(">I", len(payload)) + payload
 
 
 class Conn:
@@ -38,12 +35,7 @@ class Conn:
         self.closed = False
 
     async def send(self, obj: dict) -> None:
-        await self._write(encode_json(obj))
-
-    async def send_audio(self, utterance: int, samples: bytes) -> None:
-        await self._write(encode(AUDIO_OUT, struct.pack(">I", utterance) + samples))
-
-    async def _write(self, data: bytes) -> None:
+        data = encode_json(obj)
         if self.closed:
             return
         async with self._lock:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .cdp import CDPError, Page
 from .tree import Element
@@ -86,8 +86,9 @@ def key_event_params(mods: int, key: str) -> dict:
         raise ActionError(f"unknown key {key!r}")
     if mods & (1 | 2 | 4):  # with Alt/Ctrl/Cmd nothing is typed
         text = None
-    p = {"modifiers": mods, "key": k, "code": code, "windowsVirtualKeyCode": vk,
-         "nativeVirtualKeyCode": vk}
+    # No nativeVirtualKeyCode: with it, a key the page has no use for (Escape, arrows) went on to the
+    # Mac menu bar, which took it for its first item and opened "About" in this tab.
+    p = {"modifiers": mods, "key": k, "code": code, "windowsVirtualKeyCode": vk}
     if text:
         p["text"] = text
         p["unmodifiedText"] = text
@@ -117,10 +118,23 @@ async def _object_id(page: Page, el: Element) -> str:
     return r["object"]["objectId"]
 
 
-async def _center(page: Page, el: Element) -> tuple[float, float]:
+STILL_JS = """async function() {
+    const el = this.nodeType === 1 ? this : this.parentElement, end = performance.now() + 600;
+    const at = () => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); };
+    for (let was = at(), now; performance.now() < end; was = now) {
+        await new Promise(r => setTimeout(r, 20));
+        if ((now = at()) === was) return;
+    }
+}"""
+
+
+async def center_of(page: Page, el: Element) -> tuple[float, float]:
     try:
         await page.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": el.backend_id})
-    except CDPError:
+        # A menu that is still opening, a page still scrolling: the click would hit what comes next.
+        await page.send("Runtime.callFunctionOn", {"objectId": await _object_id(page, el), "awaitPromise": True,
+                                                   "functionDeclaration": STILL_JS}, timeout=2)
+    except (CDPError, asyncio.TimeoutError):
         pass
     try:
         r = await page.send("DOM.getContentQuads", {"backendNodeId": el.backend_id})
@@ -174,7 +188,7 @@ async def click(page: Page, el: Element, double: bool = False) -> ActionResult:
     obj = await _object_id(page, el)
     center: tuple[float, float] | None
     try:
-        center = await _center(page, el)
+        center = await center_of(page, el)
     except StaleElement:
         raise
     except ActionError:
@@ -315,6 +329,56 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
     return ActionResult(True, detail)
 
 
+# What a slider stands at: its own value, or the number shown in the field it controls.
+SLIDER_JS = """function() {
+    const own = this.getAttribute("aria-valuenow") || ("value" in this ? this.value : null);
+    if (own !== null && own !== "") return parseFloat(own);
+    const near = this.closest("form,section,article,fieldset") || document.body;
+    for (const f of near.querySelectorAll("input[readonly],output")) {
+        const n = parseFloat((f.value || f.textContent || "").replace(/[^0-9.-]/g, ""));
+        if (!isNaN(n)) return n;
+    }
+    return null;
+}"""
+
+
+async def set_slider(page: Page, el: Element, text: str) -> ActionResult:
+    """Move a slider to a value with the arrow keys, as you would."""
+    try:
+        want = float("".join(c for c in text if c.isdigit() or c in ".-"))
+    except ValueError:
+        return ActionResult(False, "a slider needs a number")
+    obj = await _object_id(page, el)
+
+    async def now() -> float | None:
+        r = await page.send("Runtime.callFunctionOn", {"objectId": obj, "returnByValue": True, "functionDeclaration": SLIDER_JS})
+        return r.get("result", {}).get("value")
+    await focus(page, el)
+    at = await now()
+    up, down = "Right", "Left"
+    if at is None:
+        return ActionResult(False, "can't tell where this slider stands; use key Right or key Left, or drag it")
+    for _ in range(300):
+        if at == want:
+            return ActionResult(True, f"set to {at:g}")
+        await press_key(page, up if at < want else down)
+        new = await now()
+        if new == at:   # some pages show the new value a moment later
+            await asyncio.sleep(0.05)
+            new = await now()
+        if new is None or new == at:
+            return ActionResult(False, f"it stays at {at:g}")
+        if (at < want) != (new < want) and new != want:   # it moves in bigger steps: keep the closer one
+            if abs(at - want) < abs(new - want):
+                await press_key(page, down if at < want else up)
+                new = at
+            return ActionResult(True, f"set to {new:g}, the closest it goes to {want:g}")
+        if abs(new - want) > abs(at - want):   # a slider that runs from right to left
+            up, down = down, up
+        at = new
+    return ActionResult(True, f"moved to {at:g}; not at {want:g} yet")
+
+
 async def _after_submit(page: Page, el: Element) -> str:
     """Say whether Enter sent it: chat and message boxes empty themselves when they send."""
     await asyncio.sleep(0.25)
@@ -347,12 +411,61 @@ async def select_option(page: Page, el: Element, option: str) -> ActionResult:
         }"""})
     v = r.get("result", {}).get("value")
     if v == "not-select":
-        # Custom dropdown: open it; the agent picks the option on the next step.
-        await click(page, el)
-        return ActionResult(True, f"opened dropdown [{el.id}]; choose the option next")
+        return await _select_custom(page, el, obj, option)
     if v == "no-match":
         return ActionResult(False, f"no option matching {option!r} in [{el.id}]")
     return ActionResult(True, f"selected {v[3:]!r} in [{el.id}]")
+
+
+# Is this in a name, from the start of a word? "Follow" isn't in "Unfollow", nor "Like" in "Dislike".
+# (Scripts written without spaces have no such starts.)
+STARTS_JS = r"""
+const starts = q => {
+    const W = "[\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N}]", esc = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp((new RegExp("^" + W, "u").test(q) ? "(?<!" + W + ")" : "") + esc, "u");
+    return name => re.test(name);
+};
+"""
+
+# What a home-made dropdown or menu offers once it's open. First call: note what shows already.
+CHOICES_JS = """function(want) {""" + STARTS_JS + """
+    const all = [...document.querySelectorAll("[role=option],[role^=menuitem],button,[role=button]")].filter(e => e.getClientRects().length);
+    if (want === null) {
+        const open = this.getAttribute && this.getAttribute("aria-expanded") === "true";
+        const other = all.filter(e => !/^(option|menuitem)/.test(e.getAttribute("role")));   // the page's own buttons
+        window.__voxdomSeen = new WeakSet(!open ? all : other.length < all.length ? other : []);
+        return open;
+    }
+    const name = e => (e.innerText || e.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    const now = all.filter(e => !window.__voxdomSeen.has(e) && name(e)), w = want.trim().toLowerCase();
+    // Only values are picked here. Commands ("Delete") and buttons are clicked by name, so they get checked.
+    const values = now.filter(e => /^(option|menuitemradio)$/.test(e.getAttribute("role")));
+    const part = values.filter(e => starts(w)(name(e).toLowerCase()));
+    const hit = values.find(e => name(e).toLowerCase() === w) || (part.length === 1 && part[0]);
+    const fits = e => starts(w)(name(e).toLowerCase());
+    return hit || [...now.filter(fits), ...now.filter(e => !fits(e))].slice(0, 12).map(e => name(e).slice(0, 40)).join(" · ");
+}"""
+
+
+async def _select_custom(page: Page, el: Element, obj: str, option: str) -> ActionResult:
+    async def choices(want: str | None) -> dict:
+        r = await page.send("Runtime.callFunctionOn", {"objectId": obj, "arguments": [{"value": want}],
+                                                       "functionDeclaration": CHOICES_JS})
+        return r.get("result", {})
+    if not (await choices(None)).get("value"):   # a click on an open one would close it
+        await click(page, el)
+        await wait_settle(page, 100, 700)
+    try:
+        r = await choices(option)
+    except CDPError:   # the click opened another page
+        r = {}
+    if r.get("objectId"):
+        node = (await page.send("DOM.describeNode", {"objectId": r["objectId"]}))["node"]
+        await click(page, replace(el, backend_id=node["backendNodeId"]))
+        return ActionResult(True, f"chose {option!r} in [{el.id}]")
+    if r.get("value"):
+        return ActionResult(False, f"[{el.id}] is open, but nothing was chosen; click one of: {r['value']}")
+    return ActionResult(True, f"opened dropdown [{el.id}]; choose the option next")
 
 
 async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
@@ -400,25 +513,32 @@ SCROLL_JS = """(() => {
 })()"""
 
 
+# The link or button to the next page of a list, if there is one.
+NEXT_JS = """(() => {
+    // Not "Next slide", "Next-day delivery" or a site's "More" menu.
+    const name = e => (e.innerText || "").trim() || (e.getAttribute("aria-label") || "").trim();
+    const next = /^(next|older)( (page|posts?|results|entries))?[\\s›»→>]*$|^[›»→]$|\\bnext\\b.{0,20}\\bpage\\b/i;
+    const el = [...document.querySelectorAll("a[rel=next],[class*=pagina] a,[class*=pagina] button,[class*=pager] a,.next a,nav a,nav button,[role=navigation] a,a.next,[aria-label*=next i]")]
+        .find(e => e.getClientRects().length && !e.disabled && e.getAttribute("aria-disabled") !== "true"
+              && (next.test(name(e)) || (e.rel === "next" && /^more$/i.test(name(e)))));
+    return el ? name(el).slice(0, 40) : null;
+})()"""
+
+
 async def find(page: Page, query: str) -> ActionResult:
     """Jump to text anywhere on the page (also off screen) and center it."""
     if not query.strip():
         return ActionResult(False, "find needs the text to look for")
     try:
-        r = await page.evaluate(FIND_JS % json.dumps(query))
+        r = await page.evaluate(FIND_JS % (json.dumps(query), "false"))
     except CDPError as e:
         return ActionResult(False, f"find failed: {e}")
     if not r or not r.get("found"):
-        return ActionResult(False, f"{query!r} is not on this page")
+        nxt = await page.evaluate(NEXT_JS)
+        return ActionResult(False, f"{query!r} is not on this page" + (
+            f'; the list goes on, click "{nxt}" for its next page' if nxt else ""))
     more = f" ({r['matches']} matches; showing the closest)" if r.get("matches", 1) > 1 else ""
     return ActionResult(True, f"found {r['text']!r} and scrolled to it{more}")
-
-
-async def center_of(page: Page, el: Element) -> tuple[float, float]:
-    c = await _center(page, el)
-    if c is None:
-        raise ActionError(f"[{el.id}] has no position")
-    return c
 
 
 async def right_click(page: Page, el: Element) -> ActionResult:
@@ -458,12 +578,53 @@ READ_JS = r"""((q) => {
 })(%s)"""
 
 
+# The browser's own PDF viewer is a frame of its own: select everything there and take that.
+PDF_JS = """(async () => {
+    const viewer = (await import("./pdf_viewer_wrapper.js")).PluginController.getInstance();
+    for (let i = 0; i < 12; i++) {
+        viewer.selectAll();
+        const text = (await viewer.getSelectedText()).selectedText;
+        if (text) return text.slice(0, 60000);
+        await new Promise(r => setTimeout(r, 250));
+    }
+    return "";
+})()"""
+
+
+async def _pdf_text(page: Page) -> str:
+    """Empty where that frame can't be reached (through the extension)."""
+    cdp = page.cdp
+    try:
+        for _ in range(10):   # the viewer comes a moment after the page
+            frame = next((t for t in (await cdp.send("Target.getTargets"))["targetInfos"] if t["type"] == "iframe"
+                          and t.get("parentFrameId") == page.target_id and t["url"].startswith("chrome-extension:")), None)
+            if frame:
+                break
+            await asyncio.sleep(0.2)
+        else:
+            return ""
+        sid = (await cdp.send("Target.attachToTarget", {"targetId": frame["targetId"], "flatten": True}))["sessionId"]
+        try:
+            r = await cdp.send("Runtime.evaluate", {"expression": PDF_JS, "awaitPromise": True, "returnByValue": True}, session_id=sid)
+            return r["result"].get("value") or ""
+        finally:
+            await cdp.send("Target.detachFromTarget", {"sessionId": sid})
+    except (CDPError, KeyError, asyncio.TimeoutError):
+        return ""
+
+
 async def read(page: Page, query: str = "") -> ActionResult:
     """The page's full text (main content first), not limited to what is on screen."""
     try:
         text = await page.evaluate(READ_JS % json.dumps(query or ""))
     except CDPError as e:
         return ActionResult(False, f"read failed: {e}")
+    if not text and await page.evaluate("document.contentType") == "application/pdf":
+        text = await _pdf_text(page)
+        if not text:
+            return ActionResult(False, "this is a PDF and its text can't be read from here: use look")
+        at = text.lower().find(query.lower()) if query else -1
+        text = "…" + text[max(0, at - 200):] if at >= 0 else text
     if not text:
         return ActionResult(False, "no readable text here (it may be an image or canvas: use look)")
     return ActionResult(True, text)
@@ -472,7 +633,7 @@ async def read(page: Page, query: str = "") -> ActionResult:
 async def click_text(page: Page, query: str, double: bool = False) -> ActionResult:
     """Click the thing showing this text (for items the screen lists without an ID)."""
     try:
-        r = await page.evaluate(FIND_JS % json.dumps(query))
+        r = await page.evaluate(FIND_JS % (json.dumps(query), "true"))
     except CDPError as e:
         return ActionResult(False, f"click failed: {e}")
     if not r or not r.get("found"):
@@ -481,20 +642,31 @@ async def click_text(page: Page, query: str, double: bool = False) -> ActionResu
     return ActionResult(True, f"clicked {r['text']!r}")
 
 
-FIND_JS = """((q) => {
+FIND_JS = """((q, onScreenFirst) => {""" + STARTS_JS + """
     const norm = s => (s || "").replace(/\\s+/g, " ").trim().toLowerCase();
     const Q = norm(q);
     const esc = Q.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
     const word = new RegExp("(^|[^a-z0-9])" + esc + "($|[^a-z0-9])");
+    const begins = starts(Q);
     let best = null, bestScore = 0, matches = 0;
+    // To click it, it's the one you can see: not the same word further up the page, or behind an open list.
+    const seen = el => {
+        const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !!at && (el.contains(at) || at === el.parentElement);
+    };
+    const a = document.activeElement || document.body;
     const consider = (el, text) => {
         const t = norm(text);
-        if (!t.includes(Q)) return;
+        if (onScreenFirst ? !begins(t) : !t.includes(Q)) return;
         matches++;
         // "find History" means the History heading, not the 30 other places the word appears.
         const kind = el.closest("h1,h2,h3,h4,h5,h6,[role=heading]") ? 2
                    : el.closest("a,button,[role=button],[role=tab],summary,label") ? 1 : 0;
-        const score = (t === Q ? 3 : word.test(t) ? 2 : 1) * 3 + kind;
+        // A choice in a list that is open now, before the same word in closed lists and elsewhere.
+        const list = el.closest("[role=listbox],ul,ol"), box = list && list.getBoundingClientRect();
+        const open = box && box.height && a !== document.body && list.scrollHeight > list.clientHeight + 1
+            && seen(list) && Math.abs(box.top - a.getBoundingClientRect().bottom) < 120 ? 50 : 0;
+        const score = open + (t === Q ? 3 : word.test(t) ? 2 : 1) * 3 + kind + (onScreenFirst && seen(el) ? 100 : 0);
         if (score > bestScore) { best = el; bestScore = score; }
     };
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -509,7 +681,7 @@ FIND_JS = """((q) => {
     best.scrollIntoView({block: "center", inline: "nearest", behavior: "instant"});
     const r = best.getBoundingClientRect();
     return {found: true, matches, x: r.left + r.width / 2, y: r.top + r.height / 2, text: norm(best.innerText || best.textContent || best.getAttribute("aria-label")).slice(0, 80)};
-})(%s)"""
+})(%s, %s)"""
 
 
 async def navigate(page: Page, url: str) -> ActionResult:

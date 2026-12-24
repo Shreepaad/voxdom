@@ -27,6 +27,10 @@ TOOLS = [
     "back",
     "new_tab",        # new_tab [url]
     "switch_tab",     # switch_tab 2
+    "close_tabs",     # close_tabs 3 7 12
+    "open_tabs",      # open_tabs 4 9 12   links, each in a new tab behind this one
+    "read_tabs",      # read_tabs 2 5   the text of other tabs
+    "each",           # each "is a newsletter" click "Archive" / each "..." open / each "..."
     "menu_search",    # menu_search "Export as PDF"
     "open_app",       # open_app "Notes"
     "quit_app",       # quit_app "OBS"   (no name = the app in front)
@@ -51,7 +55,7 @@ BATCHABLE = {"type", "select", "click", "key", "scroll", "type_submit"}
 MAX_THEN = 4
 
 _LINE = re.compile(r'^(?P<tool>[a-z_]+)(?:\s+\[?(?P<id>-?\d+)\]?(?=\s|$))?(?:\s+(?P<rest>.+?))?\s*$', re.S)
-_BARE = {"key", "scroll", "navigate", "new_tab", "switch_tab", "click_point", "drag"}
+_BARE = {"key", "scroll", "navigate", "new_tab", "switch_tab", "close_tabs", "open_tabs", "read_tabs", "click_point", "drag"}
 
 
 # Placeholder words from the syntax description that the model sometimes copies:
@@ -62,7 +66,8 @@ _PLACEHOLDER = re.compile(r'^([a-z_]+)\s+(?:URL|ID|N|COMBO|TEXT|KEYS?|X,Y)(?=\s)
 # Names the model reaches for that aren't tools: map them onto real ones.
 _ALIASES = {"reload": ("key", "Meta+R"), "refresh": ("key", "Meta+R"), "quit": ("quit_app", None),
             "press": ("key", None), "goto": ("navigate", None), "open_url": ("navigate", None),
-            "search_menu": ("menu_search", None), "launch": ("open_app", None)}
+            "search_menu": ("menu_search", None), "launch": ("open_app", None),
+            "close_tab": ("close_tabs", None)}
 
 
 def parse_action(line: str) -> dict | None:
@@ -80,6 +85,8 @@ def parse_action(line: str) -> dict | None:
     if not m or m.group("tool") not in TOOLS:
         return None
     rest, text = m.group("rest"), None
+    if m.group("tool") == "each":
+        return _parse_each(rest or "")
     if rest is not None:
         rest = rest.strip()
         if rest.startswith('"'):
@@ -94,6 +101,23 @@ def parse_action(line: str) -> dict | None:
     return {"tool": m.group("tool"), "element_id": int(m.group("id")) if m.group("id") else None, "text": text}
 
 
+def _parse_each(rest: str) -> dict | None:
+    """`"is a newsletter" click "Archive"` -> what fits, and what to do with each (`do`: "click" + `button`,
+    "open", or None: only say which fit)."""
+    m = re.match(r'^"((?:[^"\\]|\\.)+)"\s*(?:(click|open)\b\s*(?:"([^"]+)")?)?', rest)
+    if not m or (m.group(2) == "click" and not m.group(3)):
+        return None
+    return {"tool": "each", "element_id": None, "text": m.group(1).replace('\\"', '"'), "do": m.group(2), "button": m.group(3)}
+
+
+def tab_numbers(a: dict) -> list[int]:
+    """`close_tabs 3 7 12`, `3, 7, 12` or `3-5` -> the numbers, each once."""
+    out: list[int] = []
+    for lo, hi in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", f'{a.get("element_id") or ""} {a.get("text") or ""}'):
+        out += range(int(lo), min(int(hi or lo), int(lo) + 200) + 1)
+    return list(dict.fromkeys(out))
+
+
 def format_action(a: dict) -> str:
     """Inverse of parse_action (for the prompt's examples and the step history)."""
     parts = [a["tool"]]
@@ -102,6 +126,8 @@ def format_action(a: dict) -> str:
     t = a.get("text")
     if t is not None:
         parts.append(t if a["tool"] in _BARE and " " not in t else json.dumps(t, ensure_ascii=False))
+    if a.get("do"):
+        parts += [a["do"]] + ([json.dumps(a["button"], ensure_ascii=False)] if a.get("button") else [])
     return " ".join(parts)
 
 
