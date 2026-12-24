@@ -2,6 +2,8 @@
 
 A local voice copilot for macOS. Hold Right Option, say what you want, and it acts in the app in front of you. It works in native Mac apps through the Accessibility API and in Chrome through the DevTools Protocol. Everything runs on-device with MLX.
 
+> **Experimental. It controls your computer.** Voxdom clicks, types, sends messages and closes things in your real apps and accounts, and it sometimes gets things wrong. It asks before actions it recognises as risky, but don't rely on that to catch everything. Watch what it does, press **Esc** to stop it, and use it at your own risk.
+
 - Plan: [docs/PLAN.md](docs/PLAN.md) · Progress: [docs/PROGRESS.md](docs/PROGRESS.md) · Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 - Benchmarks and evals: [bench/results.md](bench/results.md)
 
