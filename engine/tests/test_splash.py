@@ -94,6 +94,36 @@ def test_the_first_word_can_be_forced(model):
     assert seen[-1][1] == "x\nt"
 
 
+def test_a_screen_read_ahead_is_reused_when_earlier_commands_are_shown(model):
+    """The request isn't in the read-ahead, and on later steps it stands right after the screen."""
+    from voxdom.brain import prompt
+    m, seen, _ = model
+    history = [{"action": {"tool": "click", "element_id": 1}, "target": "Notes", "result": "ok"}]
+    text = lambda request: prompt.user_message(request, "Page: Notes\n[1] button", history, memory='- "hi" -> did: none')
+    m.prefill_screen(ask(text(m.SENTINEL)), checkpoint_before=prompt.checkpoints)
+    read = [p for _, p in seen]
+    seen.clear()
+    m.stream(ask(text("open it")), checkpoint_before=prompt.checkpoints)
+    screen = text("open it").split(prompt.EARLIER)[0]
+    assert screen in read and screen not in [p for _, p in seen]
+
+
+def test_the_instructions_are_asked_for_again_even_if_they_were_read(model):
+    m, seen, _ = model
+    m._prefix_text = lambda messages: messages[0]["content"]
+    for _ in range(2):
+        m.keep_prefix(ask("You control this Mac."))
+    assert [p for _, p in seen] == ["You control this Mac."] * 2
+
+
+def test_what_was_reused_is_known_when_a_step_stops_early(model):
+    m, _, answer = model
+    text = "Screen:\nPage\n[1] button\n\nSteps so far: none\nRequest: click it"
+    m.stream(ask(text), checkpoint_before="Steps so far")
+    _, st = m.stream(ask(text), checkpoint_before="Steps so far", on_text=(got := []).append, stop=lambda: bool(got))
+    assert st.marks.get("stopped_early") and st.cached_tokens == text.index("Steps so far")
+
+
 def test_stop_ends_an_answer_and_a_wait(model):
     m, _, answer = model
     stop = threading.Event()

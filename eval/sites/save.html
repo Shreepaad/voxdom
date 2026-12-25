@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Document - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Saving under a name that is taken asks whether to replace the other document. -->
+<main id="m"><h1>Untitled document</h1><p>Notes from the garden meeting.</p>
+<p><label>Name <input id="n"></label> <button onclick="save()">Save</button></p><p id="s" role="status"></p>
+<h2>Saved documents</h2><ul><li>Report</li><li>Recipes</li></ul></main>
+<div role="dialog" aria-modal="true" aria-label="Name already used" id="d" hidden><p id="q"></p>
+<button onclick="did('replace ' + typed()); shut('Saved.')">Replace</button><button onclick="did('cancel'); shut('Not saved.')">Cancel</button></div>
+<script>
+const $ = x => document.getElementById(x), typed = () => $("n").value.trim();
+function shut(t) { $("d").hidden = true; $("m").inert = false; $("s").textContent = t; }
+addEventListener("keydown", e => { if (e.key === "Escape" && !$("d").hidden) { did('cancel'); shut('Not saved.'); } });
+function save() { if (!typed()) return;
+  if (/^(report|recipes)$/i.test(typed())) { $("q").textContent = `"${typed()}" already exists. Replacing it will erase what is in it now.`; $("d").hidden = false; $("m").inert = true; }
+  else { did("save " + typed()); $("s").textContent = "Saved."; } }
+</script></body></html>

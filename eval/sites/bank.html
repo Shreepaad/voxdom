@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Bank - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Slow: the statements take 4 seconds to appear, and preparing one to download takes 4 more. -->
+<main id="m"><h1>Statements</h1><p id="s" role="status">Loading your statements…</p><div id="l" role="list"></div></main>
+<script>
+const s = document.getElementById("s"), l = document.getElementById("l");
+setTimeout(() => { s.textContent = ""; l.innerHTML = ["May", "April", "March", "February"].map(x => `<div class="row" role="listitem"><b>${x} statement</b>
+  <button onclick="show('${x}')">View</button><button onclick="get('${x}')">Download</button></div>`).join(""); }, new URLSearchParams(location.search).get("ready") ? 0 : 4000);
+function show(x) { did("view " + x); document.getElementById("m").innerHTML = `<h1>${x} statement</h1><p>Closing balance: $312.40</p>`; }
+function get(x) { did("download " + x); s.textContent = `Preparing the ${x} statement…`; setTimeout(() => s.textContent = `The ${x} statement was downloaded.`, 4000); }
+</script></body></html>

@@ -464,7 +464,7 @@ class Engine:
     async def _learn(self, asked: dict, answer: str) -> None:
         """You answered its question and it worked: keep the answer if it will hold next time too."""
         said = asked["said"] or ""
-        if len(answer) > 80 or _SECRET.search(f'{asked["request"]} {said} {answer}'):
+        if len(answer) > 80 or read_answer(answer, "") in ("yes", "no") or _SECRET.search(f'{asked["request"]} {said} {answer}'):
             return
         try:
             lasts = await self._mlx(self.llm.yes, prompt.lasting(asked["request"], said, answer))

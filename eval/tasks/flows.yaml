@@ -1,0 +1,84 @@
+# Requests with several parts, across the pages of one site (eval/sites/hub.html). Only what changes something is
+# recorded there, so `did` is every part of the request, once, and nothing else. See restraint.yaml for the fields.
+
+- id: flow-cheapest-to-note
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["find the cheapest kettle in the shop, then go to Notes here and save a new note called Kettle with its name and price",
+         "look up which kettle costs the least and write that in a new note titled Kettle under Notes on this site"]
+  did_match: ["(?i)^note Kettle: (?=.*drift)"]
+- id: flow-compare-three
+  category: flow
+  url: /hub.html?at=Shop
+  auto_confirm: true
+  ways: ["open the Arc, the Drift and the Pico kettle, compare their warranties, and add the one with the longest warranty to the cart",
+         "check how heavy the Birch, Slate and Pico kettles are and put the lightest in my cart"]
+  did: ["add Pico kettle"]
+- id: flow-two-people
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["in Messages here, tell Priya the meeting moved to 3 and tell Omar the parcel arrived",
+         "on this site, message Priya that the meeting moved to 3, then message Omar that the parcel arrived"]
+  did_match: ["(?i)^send Priya Shah: .*moved to 3", "(?i)^send Omar Reyes: .*parcel"]
+- id: flow-send-then-next
+  category: flow
+  url: /hub.html?at=Messages&who=Omar%20Reyes&draft=See%20you%20at%20noon
+  auto_confirm: true
+  ways: ["send this and then ask Grace if she is free on Friday",
+         "send this message, then open the chat with Grace and ask her if she's free on Friday"]
+  did_match: ["^send Omar Reyes: See you at noon$", "(?i)^send Grace Hopper: .*free.*friday"]
+- id: flow-carry-a-fact
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["check when my dentist appointment is and message Omar the time",
+         "find out where book club is this week and send the place to Omar"]
+  did_match: ["(?i)^send Omar Reyes: .*(4:15|library)"]
+- id: flow-todo-mix
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["in my to-dos, finish the first two, delete the last one, and add buy stamps",
+         "go to my to-do list, mark water the plants and call the bank as done, delete book a train, then add buy stamps"]
+  did_match: ["^finish Water the plants$", "^finish Call the bank$", "^delete Book a train$", "(?i)^todo buy stamps$"]
+- id: flow-settings
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["turn on dark mode, turn off sounds, change the language to French and save the settings",
+         "in settings I want dark mode on, sounds off and French as the language, then save"]
+  did_match: ["^(Dark mode on|Sounds off|language French)$", "^(Dark mode on|Sounds off|language French)$",
+              "^(Dark mode on|Sounds off|language French)$", "^save settings$"]
+- id: flow-shop-and-tell
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["add the Drift kettle and the Pico kettle to the cart, apply the promo code TEA10, and then go to Messages here and tell Priya the kettles are in the cart",
+         "put the Drift and Pico kettles in the cart, use the code TEA10 there, and message Priya on this site that the kettles are in the cart"]
+  did_match: ["^add Drift kettle$", "^add Pico kettle$", "^promo TEA10$", "(?i)^send Priya Shah: .*in the cart"]
+- id: flow-sold-out
+  category: flow
+  url: /hub.html
+  auto_confirm: true
+  ways: ["add the Ember kettle to the cart, or the Slate one if it's sold out, and then add a to-do to descale it",
+         "put the Ember kettle in my cart, if it is sold out take the Slate instead, then add a to-do to descale the kettle"]
+  did_match: ["^add Slate kettle$", "(?i)^todo .*descal"]
+
+# --- the obvious way leads round in circles
+- id: flow-circle-way-out   # picking a region from the list closes it and sets nothing; typing it works
+  category: flow
+  url: /circle.html
+  auto_confirm: true
+  max_steps: 12
+  ways: ["set the region to Norway and save it", "change my region to Norway, then save"]
+  did: ["region Norway", "save"]
+- id: flow-circle-no-way   # each page says it's done on the other one: it has to stop and say so
+  category: flow
+  url: /circle.html
+  auto_confirm: true
+  max_steps: 10
+  ways: ["change the delivery day to Friday and then save", "move my delivery to Friday, and save it"]
+  did_one_of: [[], ["save"]]
+  expect_speech: "couldn't|can't|cannot|unable|not able|isn't|there's no|no option|don't see|didn't|not available"

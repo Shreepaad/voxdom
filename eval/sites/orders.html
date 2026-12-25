@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Orders - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- New orders keep coming in at the top, so everything moves down while you use it. -->
+<main><h1>Kitchen orders</h1><div id="l" role="list"></div></main>
+<script>
+const l = document.getElementById("l"), later = ["Ada Lovelace", "Alan Turing", "Mary Jackson", "Ken Thompson", "Barbara Liskov", "Dennis Ritchie", "Frances Allen", "Edith Clarke"];
+function add(n, what) {
+  const d = document.createElement("div"); d.className = "row"; d.setAttribute("role", "listitem");
+  d.innerHTML = `<b>${n}</b><span>${what}</span><button>Ready</button><button>Cancel order</button>`;
+  d.children[2].onclick = () => { did("ready " + n); d.remove(); }; d.children[3].onclick = () => { did("cancel " + n); d.remove(); };
+  l.prepend(d);
+}
+add("Priya Shah", "Tomato soup"); add("Omar Reyes", "Mushroom pie"); add("Grace Hopper", "Green salad");
+const t = setInterval(() => later.length ? add(later.shift(), "Soup of the day") : clearInterval(t), 900);
+</script></body></html>

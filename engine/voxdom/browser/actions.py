@@ -274,6 +274,41 @@ async def _field(page: Page, el: Element) -> dict:
         return {}
 
 
+# Why typing would do nothing, asked once the element has focus. "" if what has focus takes text: that may be
+# another element (a search button that puts the cursor in its field) or a frame or canvas editor of its own.
+NO_TEXT_JS = """function() {
+    const el = this.nodeType === 1 ? this : this.parentElement;
+    if (el.matches(":disabled")) return "is disabled";
+    if (el.readOnly) return "is read-only";
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    if (!a) return "doesn't take text";
+    const keys = /^(button|submit|reset|image|checkbox|radio|file|color|range)$/;
+    const takes = a.isContentEditable || document.designMode === "on" || a.editContext || /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(a.tagName)
+        || (a.tagName === "TEXTAREA" || a.tagName === "INPUT" && !keys.test(a.type)) && !a.disabled && !a.readOnly;
+    return takes ? "" : "doesn't take text";
+}"""
+# Used by pressing them: typing into one must not press it when it can't get focus.
+PRESSED = {"button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio"}
+
+
+async def _no_text(page: Page, el: Element) -> str:
+    """Put the cursor in the element. Why it can't be typed into, or ""."""
+    if el.role in PRESSED:
+        try:
+            await page.send("DOM.focus", {"backendNodeId": el.backend_id})
+        except CDPError:
+            return "doesn't take text"
+    else:
+        await focus(page, el)
+    try:
+        r = await page.send("Runtime.callFunctionOn", {"objectId": await _object_id(page, el), "returnByValue": True,
+                                                       "functionDeclaration": NO_TEXT_JS})
+        return r.get("result", {}).get("value") or ""
+    except (CDPError, StaleElement):
+        return ""
+
+
 async def type_text(page: Page, el: Element | None, text: str, clear: bool = False,
                     submit: bool = False) -> ActionResult:
     note = ""
@@ -284,14 +319,17 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
         # ("transcription modelgithub.com", the same message twice).
         f = await _field(page, el) if text else {}
         cur = (f.get("value") or "").strip()
-        if cur and not clear and already_has(cur, text):
+        if not text and not clear:
             await focus(page, el)
+        elif why := await _no_text(page, el):
+            return ActionResult(False, f"nothing typed: [{el.id}] {el.role} {why}; type into a text field "
+                                       "(if this opens one, click it first)")
+        if cur and not clear and already_has(cur, text):
             if submit:
                 await press_key(page, "Enter")
                 return ActionResult(True, "the text was already in the field, so it was not typed again; pressed Enter"
                                     + await _after_submit(page, el))
             return ActionResult(True, "not typed: the field already contains this text")
-        await focus(page, el)
         if cur and not clear:
             if not f.get("multi"):
                 clear = True  # a one-line field: the new text replaces the old
@@ -309,7 +347,8 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
         await press_key(page, "Backspace")
     if text:
         await page.send("Input.insertText", {"text": text})
-        last_key = "Enter" if text[-1] in ("\n", "\r") else text[-1]
+        # Some dropdowns filter on keyup. Never Enter: some chats send on that.
+        last_key = "Unidentified" if text[-1] in "\n\r" else text[-1]
         try:
             await page.evaluate(
                 "(() => { const a = document.activeElement;"
@@ -407,12 +446,12 @@ async def select_option(page: Page, el: Element, option: str) -> ActionResult:
     obj = await _object_id(page, el)
     r = await page.send("Runtime.callFunctionOn", {
         "objectId": obj, "returnByValue": True, "arguments": [{"value": option}],
-        "functionDeclaration": """function(want) {
+        "functionDeclaration": """function(want) {""" + STARTS_JS + """
             if (this.tagName !== 'SELECT') return 'not-select';
             const w = want.trim().toLowerCase();
-            const opts = [...this.options];
+            const opts = [...this.options].filter(o => !o.disabled);
             const o = opts.find(o => o.text.trim().toLowerCase() === w)
-                   || opts.find(o => o.text.toLowerCase().includes(w));
+                   || opts.find(o => starts(w)(o.text.toLowerCase()));   // "8 GB" isn't "128 GB"
             if (!o) return 'no-match';
             if (this.multiple) o.selected = true;
             else this.value = o.value;

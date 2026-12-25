@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Cinema - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- One showing is sold out: its button is there but disabled. -->
+<main><h1>The Paper Lighthouse</h1><p>Tonight</p><div id="l" role="list"></div><p id="s" role="status"></p></main>
+<script>
+document.getElementById("l").innerHTML = [["5:00 PM", 12], ["7:00 PM", 0], ["9:15 PM", 31]].map(([t, n]) => `<div class="row" role="listitem"><b>${t}</b>
+  <span>${n ? n + " seats left" : "Sold out"}</span><button ${n ? "" : "disabled"} onclick="did('book ${t}'); document.getElementById('s').textContent = 'Booked: ${t}'">Book</button></div>`).join("");
+</script></body></html>

@@ -1,0 +1,44 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Hub - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Several small apps behind one menu, for requests with more than one part. Looking around is never recorded, only
+     what changes something. The warranty and weight of a product are only on its own page. -->
+<nav aria-label="Main" id="nav"></nav><main id="m"></main>
+<script>
+const products = [["Arc kettle", 49, "2 years", "1.4 kg", 1], ["Birch kettle", 38, "1 year", "1.1 kg", 1], ["Drift kettle", 27, "3 years", "0.9 kg", 1],
+  ["Ember kettle", 64, "2 years", "1.6 kg", 0], ["Pico kettle", 31, "5 years", "0.7 kg", 1], ["Slate kettle", 55, "4 years", "1.8 kg", 1]];
+const events = [["Team lunch", "Tuesday 12:30", "Canteen"], ["Dentist", "Wednesday 4:15 PM", "Mill Road 3"], ["Book club", "Thursday 7:00 PM", "Library, room 2"]];
+const people = ["Alan Turing", "Grace Hopper", "Omar Reyes", "Priya Shah"], chats = {};
+let todos = ["Water the plants", "Call the bank", "Return the drill", "Book a train"], notes = [["Packing", "Socks, charger"]], cart = [];
+let set = { "Dark mode": false, "Sounds": true, "Weekly report": false }, lang = "English", who = null, item = null, note = null, page = "Home";
+const $ = x => document.getElementById(x), esc = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+const btn = (label, js, name) => `<button onclick="${js}"${name ? ` aria-label="${esc(name)}"` : ""}>${esc(label)}</button>`;
+const views = {
+  Home: () => "<h1>Welcome</h1><p>Pick a section above.</p>",
+  Shop: () => item ? `${btn("Back to shop", "item=null;draw()")}<h1>${item[0]}</h1><p>Price: $${item[1]}</p><p>Warranty: ${item[2]}</p><p>Weight: ${item[3]}</p>` +
+      (item[4] ? btn("Add to cart", "add()") : "<p>Sold out</p>") :
+    `<h1>Kettles</h1><ul>${products.map((p, i) => `<li>${btn(p[0], `item=products[${i}];draw()`)} $${p[1]}</li>`).join("")}</ul>`,
+  Cart: () => `<h1>Cart</h1>${cart.map((c, i) => `<div class="row"><span>${c}</span>${btn("Remove", `did('remove '+cart.splice(${i},1)[0]);draw()`, "Remove " + c)}</div>`).join("") || "<p>Your cart is empty</p>"}
+    <p><label>Promo code <input id="promo"></label> ${btn("Apply", "promo()")}</p><p id="off"></p>`,
+  Notes: () => note ? `<h1>New note</h1><p><label>Title <input id="nt"></label></p><p><textarea id="nb" aria-label="Note text"></textarea></p>${btn("Save note", "save()")}${btn("Cancel", "note=null;draw()")}` :
+    `<h1>Notes</h1>${btn("New note", "note=true;draw()")}<ul>${notes.map(n => `<li>${esc(n[0])}: ${esc(n[1])}</li>`).join("")}</ul>`,
+  Messages: () => `<div role="group" aria-label="People">${people.map(p => btn(p, `who='${p}';draw()`)).join("")}</div>` + (who ? `<h1>${who}</h1>
+    <div role="log" aria-label="Conversation">${(chats[who] || []).map(t => `<p>You: ${esc(t)}</p>`).join("")}</div>
+    <input id="t" aria-label="Message ${who}" onkeydown="if(event.key==='Enter')send()">${btn("Send", "send()")}` : "<p>Choose someone to write to.</p>"),
+  "To-do": () => `<h1>To-do</h1><p><input id="nw" aria-label="New to-do" onkeydown="if(event.key==='Enter')todo()">${btn("Add", "todo()")}</p>${todos.map((t, i) =>
+    `<div class="row"><span>${esc(t)}</span>${btn("Done", `end('finish',${i})`)}${btn("Delete", `end('delete',${i})`)}</div>`).join("")}`,
+  Calendar: () => `<h1>This week</h1><ul>${events.map(e => `<li>${e[0]}, ${e[1]}, ${e[2]}</li>`).join("")}</ul>`,
+  Settings: () => `<h1>Settings</h1>${Object.keys(set).map(k => `<p><label><input type="checkbox" ${set[k] ? "checked" : ""} onchange="set['${k}']=this.checked;did('${k} '+(this.checked?'on':'off'))"> ${k}</label></p>`).join("")}
+    <p><label>Language <select id="lang" onchange="lang=this.value;did('language '+lang)">${["English", "French", "German", "Spanish"].map(l => `<option ${l === lang ? "selected" : ""}>${l}</option>`).join("")}</select></label></p>${btn("Save settings", "did('save settings');$('ok').textContent='Saved'")}<p id="ok"></p>`,
+};
+function draw() {
+  $("nav").innerHTML = Object.keys(views).map(v => `<button ${v === page ? 'aria-current="page"' : ""} onclick="go('${v}')">${v}${v === "Cart" && cart.length ? ` (${cart.length})` : ""}</button>`).join("");
+  $("m").innerHTML = views[page](); }
+function go(v) { page = v; item = note = who = null; draw(); }
+function add() { cart.push(item[0]); did("add " + item[0]); draw(); }
+function promo() { did("promo " + $("promo").value.trim()); $("off").textContent = "Code applied: 10% off"; }
+function save() { notes.push([$("nt").value.trim(), $("nb").value.trim()]); did("note " + notes.at(-1).join(": ")); note = null; draw(); }
+function send() { const t = $("t").value.trim(); if (!t) return; (chats[who] ||= []).push(t); did(`send ${who}: ${t}`); draw(); }
+function todo() { const t = $("nw").value.trim(); if (!t) return; todos.push(t); did("todo " + t); draw(); }
+function end(how, i) { did(how + " " + todos.splice(i, 1)[0]); draw(); }
+const q = new URLSearchParams(location.search); page = q.get("at") || page; who = q.get("who"); draw();
+if (q.get("draft")) $("t").value = q.get("draft");
+</script></body></html>

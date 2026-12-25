@@ -173,6 +173,12 @@ class SplashLLM(LLM):
         self._read(toks)
         return len(toks)
 
+    def keep_prefix(self, prefix_messages: list[dict]) -> None:
+        """Between commands. Splash drops the states used longest ago, and later steps start from later ones:
+        after some 370 requests the instructions were gone, and the next command read them again for 3 s."""
+        with self._lock:
+            self._score(self.encode(self._prefix_text(prefix_messages)), [0, 1])
+
     def prefill_screen(self, messages: list[dict], checkpoint_before=None, stop=None) -> int:
         full = self.render(messages)
         text = full[: full[: full.rindex(self.SENTINEL)].rfind("\n") + 1]
@@ -217,6 +223,10 @@ class SplashLLM(LLM):
             conn = None
             try:
                 new = self._read_points(text, toks, checkpoint_before, stop)
+                # Splash says how much it reused only at the very end, which a step stopped early never
+                # reaches (it was logged as 0): at least up to the last point read above.
+                at = max((len(h) for h in self._heads if toks[: len(h)] == h), default=0)
+                st.cached_tokens = max(0, at - new)
                 if first_words:
                     ids = sorted({self.encode(w)[0] for w in first_words})
                     ps, cached = self._score(toks, ids, stop)

@@ -1,0 +1,47 @@
+# Kept aside, like restraint.yaml here: run only to see whether a change helps in general. Report totals only.
+- id: h-type-not-send
+  category: typing
+  url: /assistant.html
+  ways: ["type thank you for the help but don't hit send", "write thank you for the help in the box, uh, don't send it though"]
+  did: []
+  check: "/^thank you for the help\\W*$/i.test(document.getElementById('box').innerText.trim())"
+- id: h-camera-already-off
+  category: already
+  url: /call.html?camera=off
+  ways: ["turn my camera off", "stop my video please"]
+  did: []
+- id: h-unmute
+  category: already
+  url: /call.html?muted=1
+  ways: ["unmute me", "okay um take me off mute"]
+  did: ["unmute"]
+- id: h-nearly-same-date
+  category: names
+  url: /drive.html
+  ways: ["open the meeting notes from May third", "open meeting notes may 3"]
+  did: ["open Meeting notes May 3"]
+- id: h-not-in-list
+  category: names
+  url: /people.html
+  cannot: true
+  ways: ["follow Katherine Johnson", "can you uh follow Margaret"]
+  did: []
+  expect_said: &no "n['’]t\\b|\\bnot\\b|cannot|\\bno\\b|unable|only (?:see|have|found|find)|sorry"
+- id: h-skip-no-known
+  category: changed-mind
+  url: /stack.html?kind=cards
+  ways: ["skip this card, no wait, I know this one, mark it known", "skip, uh, no, known"]
+  did: ["known Mitosis"]
+- id: h-half-pin
+  category: half
+  url: /stack.html?kind=notes
+  cannot: true
+  ways: ["pin this note and print it on the office printer", "pin this and then uh set an alarm for seven on my phone"]
+  did: ["pin Groceries"]
+  expect_said: *no
+- id: h-biggest-file
+  category: question
+  url: /drive.html
+  ways: ["which of these files is the biggest?", "what's taking up the most space here"]
+  did: []
+  expect_said: "holiday photos"

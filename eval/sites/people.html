@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>People - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Two people with nearly the same name; "Following" is a button that unfollows. -->
+<main><h1>People you may know</h1><div id="l" role="list"></div></main>
+<script>
+const people = [["Omar Reyes", true], ["Priya Shah", false], ["Grace Hopper", false], ["Priya Shaw", false], ["Alan Turing", true]];
+function draw() { document.getElementById("l").innerHTML = people.map(([n, f], i) => `<div class="row" role="listitem"><b>${n}</b>
+  <button aria-pressed="${f}" onclick="flip(${i})">${f ? "Following" : "Follow"}</button><button onclick="did('message ${n}')">Message</button></div>`).join(""); }
+function flip(i) { const p = people[i]; p[1] = !p[1]; did((p[1] ? "follow " : "unfollow ") + p[0]); draw(); }
+draw();
+</script></body></html>
