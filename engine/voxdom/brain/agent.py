@@ -109,7 +109,7 @@ class Agent:
         t_start = time.perf_counter()
         errors = 0
         blocked = 0
-        repeats = resends = redos = 0
+        repeats = resends = redos = already = 0
         tree = None
         self._worked: dict[tuple, int] = {}         # action -> step number where it succeeded
         self._read_left = ""                        # the unread rest of the last read
@@ -130,8 +130,12 @@ class Agent:
         self._answers = _asked_about(memory, request)   # the request this one answers a question about
         self._running: list[Callable] = []          # stops what this command still has going
         self._reopened = False
+        self._enough = 0.0                          # how likely what it did so far is all that was asked
+        self._pressed: set[tuple] = set()           # kinds of control used, wherever they were
+        self._not_these: list[str] = []             # what it used last time, which the user calls wrong
 
         try:
+            only_talk = await self._only_talk(request, memory)
             for step in range(self.max_steps):
                 if self._cancel.is_set():
                     result = AgentResult("cancelled", "")
@@ -170,21 +174,32 @@ class Agent:
                         note = change or "no visible change on screen"
                         # Several actions ran in one step: the change belongs to all of them together.
                         last_h["result"] += f"; this step's actions together: {note}" if together else f"; {note}"
+                    last_h["sent"] = _went_out(prev_tree, tree)
                     left = self._check_sent(last_h, tree)
                     if left:
                         last_h["result"] += "; " + left
                     if any("expanded" in e.states and e.role == last_h.get("role") and _describe(tree, e.id) == last_h["target"]
                            for e in getattr(tree, "elements", {}).values()):
                         self._opened.add(_action_key(last_h))
-                    if not change and "not clicked:" not in last_h["result"] and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
+                    if not change and not re.search("not clicked(?: yet,|:)|click it again$", last_h["result"]) and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
                                     changes, sounds_like(request, _names(tree)), self.notes.text())
+                wrong_page = False
                 if step > 0 and self._compared and re.search(r"\bopen\b", request, re.I) \
-                        and _new_page(history[-1], prev_tree, tree) and await self._arrived(history[-1], tree, msgs):
-                    result = AgentResult("done", "" if spoke_ack else "It's open.")   # the one it chose from the list
+                        and _new_page(history[-1], prev_tree, tree):
+                    if await self._arrived(history[-1], tree, msgs):
+                        result = AgentResult("done", "" if spoke_ack else "It's open.")   # the one it chose from the list
+                        break
+                    if history[-1]["action"]["tool"] in ("click", "double_click", "navigate"):
+                        wrong_page, self._enough = True, 0.0
+                        history[-1]["result"] += "; this page does not seem to match the request — use back to return to the list and pick again"
+                        msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
+                                            changes, sounds_like(request, _names(tree)), self.notes.text())
+                if step > 0 and not wrong_page and await self._was_all(history, tree):
+                    result = AgentResult("done", "" if spoke_ack else "Done.")
                     break
                 if step > 0 and self._opens_one and _new_page(history[-1], prev_tree, tree):
                     page = lambda t: (getattr(t, "url", "") or t.text().split("\n", 1)[0]).split("#")[0]
@@ -197,6 +212,10 @@ class Agent:
                     if self._returns >= MAX_RETURNS:   # going round in circles
                         result = AgentResult("stuck", _WHICH_PAGE)
                         break
+                # Nothing it tried did anything: in real logs only 2 of 9 such commands still worked out, and
+                # "restart the computer" went on for 19 steps. It has to say so now.
+                give_up = len(history) >= MAX_TRIES and not any(
+                    h["result"].startswith("ok") and "no visible change" not in h["result"] for h in history)
                 prep_ms = (time.perf_counter() - t_snap) * 1000 - snap_ms
                 if self.inspect:
                     _emit(emit, {"type": "inspect_step", "step": step + 1, "request": request,
@@ -208,7 +227,7 @@ class Agent:
                 if step > 0 and hasattr(env, "action_over"):
                     await _safe(env.action_over())
                 out, stats, final, act_task, speech = await self._generate(
-                    msgs, tree, env, emit, confirm, step, spoke_ack)
+                    msgs, tree, env, emit, confirm, step, spoke_ack, **({"words": _REPLIES} if only_talk or give_up else {}))
                 if not _valid(final) and act_task is None:
                     # Rare: no valid action line. Retry once with a reminder of the format.
                     trace["steps"].append({"raw": out, "error": "malformed, retrying"})
@@ -216,7 +235,8 @@ class Agent:
                                   {"role": "user", "content": "That was not a valid action line. Reply again: "
                                    "an optional why: line, one action line such as `click 7`, then say:."}]
                     out, stats, final, act_task, speech = await self._generate(
-                        fix, tree, env, emit, confirm, step, spoke_ack)
+                        fix, tree, env, emit, confirm, step, spoke_ack,
+                        **({"words": _REPLIES} if only_talk or give_up else {}))
                 if not _valid(final):
                     result = AgentResult("error", "Sorry, I got confused.")
                     trace["steps"].append({"raw": out, "error": "unparseable"})
@@ -249,6 +269,7 @@ class Agent:
                             "raw": out, "status": status, "detail": detail, "then": batch,
                             "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None) or getattr(tree, "front_app", None)}
                 step_rec["screen_parts"] = screen_parts(tree.text())
+                step_rec["enough"] = round(self._enough, 2)
                 trace["steps"].append(step_rec)
                 if self.inspect:
                     acts = [{"action": final, "status": status, "detail": detail}] + \
@@ -341,9 +362,10 @@ class Agent:
                     result = AgentResult("done", "That's sent.")
                     break
                 redos = redos + 1 if status == "repeat" and detail.startswith("not repeated:") else 0
-                if redos >= 2:
-                    # It keeps wanting to redo something that already worked: because the screen didn't
-                    # visibly change (a call button, a background action), or it doubts a click that did.
+                already = already + 1 if status == "repeat" and detail.startswith("not clicked:") and "already" in detail else 0
+                if redos >= 2 or already >= 2:
+                    # It keeps wanting to redo something that already worked (or undo a state that's already set):
+                    # because the screen didn't visibly change, or it doubts an inverted label like "Unmute".
                     worked = any("it worked" in (h.get("result") or "") for h in history[-3:])
                     if self._partial:
                         result = AgentResult("stuck", self._partial)
@@ -352,7 +374,7 @@ class Agent:
                     elif self._not_picked(tree, history) or await self._surely_not_done(msgs):
                         result = AgentResult("stuck", _NOT_DONE)
                     else:
-                        result = AgentResult("done", "Done." if worked or "it worked" in detail else
+                        result = AgentResult("done", "Done." if already >= 2 or worked or "it worked" in detail else
                                              "I did that, but I don't see a change on screen.")
                     break
                 if repeats >= 3:
@@ -431,6 +453,53 @@ class Agent:
             self._held_before.add("check")
         return ok
 
+    async def _only_talk(self, request: str, memory: str | None) -> bool:
+        """It's a remark about what was done, or no request at all: only a reply fits, never an action.
+        An answer to a question it asked can be any scrap ("number 3")."""
+        last = _last_turn(memory)
+        if not hasattr(self.llm, "choose") or "asked" in last:
+            return False
+        ask = lambda fn, *a: asyncio.wrap_future(self.worker.submit(fn, *a))
+        kind, p = await ask(self.llm.choose, prompt.kind_question(request, last.get("did", "")), prompt.KINDS)
+        if kind != prompt.ASKS:
+            return p > 0.6
+        if last.get("did") and await ask(self.llm.yes, prompt.wrong_question(request, last["did"])) > 0.6:
+            self._not_these = re.findall(r'"([^"]+?)(?: \(in: [^"]*)?"', last["did"])[-1:]
+        return False
+
+    def _called_wrong(self, name: str, el) -> bool:
+        """It's what the user just said was the wrong one, or a control of it ("Archive Compiler notes").
+        Not a button that was only pressed for it, like "Close window"."""
+        return any(name == n and (el is None or el.role != "button") or
+                   " " in n and name != n and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", name) for n in self._not_these)
+
+    async def _was_all(self, history, tree) -> bool:
+        """Whether what worked so far is all that was asked for, so nothing more may be done."""
+        if not hasattr(self.llm, "choose") or _WANTS_ANSWER.search(self._request):
+            self._enough = 0.0
+            return False
+        if self._partial or self._typed:   # (text that hasn't been sent yet)
+            self._enough = 0.0
+            return False
+        done = [h for h in history if h["result"].startswith("ok") and h["action"]["tool"] not in _LOOKS]
+        if not done or done[-1] is not history[-1] or "no visible change" in history[-1]["result"]:
+            if not done or (not history[-1]["result"].startswith("repeat:") and history[-1]["action"]["tool"] not in _LOOKS):
+                self._enough = 0.0
+            return False
+        if not done[-1].get("sent") and any(
+                self._spots.get(_spot(tree, e)) == len(history) and not (done[-1].get("target") or "").startswith(e.name)
+                for e in getattr(tree, "elements", {}).values() if e.bounds and e.name):
+            return False   # Mute became Unmute: a video that starts muted was turned on by that, so it has to look
+        listed = next((i for i, h in enumerate(history) if "to compare, " in h["result"] + str(h.get("detail"))), len(history))
+        steps = [prompt.format_step(h, h.get("sent") or "") +
+                 (" (picked after comparing the whole list)" if h in history[listed + 1:] and h["action"]["tool"] in
+                  ("click", "double_click", "navigate") else "") for h in done]
+        self._enough = await asyncio.wrap_future(self.worker.submit(
+            self.llm.yes, prompt.enough_question(self._answers or self._request, steps)))
+        # After "no, the other one" it's never as sure: what was said is also about the one before.
+        picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
+        return self._enough > (NOT_AGAIN if picked else ENOUGH)
+
     def _may_be_done(self, history) -> bool:
         """Whether "I'm stuck" may turn out to be "it's done": not for a question (it needs its answer),
         nor when the last thing it really tried failed, or only part of a list worked."""
@@ -485,6 +554,11 @@ class Agent:
         """The screen is back to how it was before that click (a list opened, then closed again
         without a choice): clicking it again isn't a repeat."""
         return self._screen_before.get(key) == _screen_key(tree.text())
+
+    @staticmethod
+    async def _to_clipboard(text: str) -> None:
+        proc = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
+        await proc.communicate(text.encode())
 
     def _reopens(self, key, el) -> bool:
         """That click opened a list, which is closed now: opening it again picks the next one."""
@@ -644,7 +718,7 @@ class Agent:
     # ------------------------------------------------------------------ one model call
 
     async def _generate(self, msgs, tree, env, emit, confirm, step, spoke_ack, prefix: str | None = None,
-                        action_next: bool = False):
+                        action_next: bool = False, words: tuple[str, ...] = ()):
         """One model call. The first action starts as soon as it is written; generation stops
         as soon as everything needed is written (on silent steps, right after the actions)."""
         loop = asyncio.get_running_loop()
@@ -660,7 +734,8 @@ class Agent:
         # over-count repeated actions, e.g. adding 6 slides for "add two". Plain "why:" is safer.)
         forced = prefix is not None
         if prefix is None:
-            prefix = "why:" if step > 0 else ""
+            prefix = "why:" if step > 0 and not words else ""
+        words = words or (_ACTION_WORDS if action_next else ())
         extra_kw = {"doubts": True} if self.inspect else {}
         if self.inspect:
             _emit(emit, {"type": "inspect_text", "step": step + 1, "text": prefix, "start": not forced})
@@ -670,7 +745,7 @@ class Agent:
         _emit(emit, {"type": "state", "state": "reading", "step": step + 1})
         fut = asyncio.wrap_future(self.worker.submit(
             self.llm.stream, msgs, max_tokens=1200, on_text=on_text, stop=stop_evt.is_set, prefix=prefix,
-            **({"first_words": _ACTION_WORDS} if action_next else {}),
+            **({"first_words": words} if words else {}),
             checkpoint_before=prompt.checkpoints, **extra_kw))
         self._running = [stop_evt.set, fut.cancel]
         fut.add_done_callback(lambda _f: loop.call_soon_threadsafe(q.put_nowait, None))
@@ -842,12 +917,14 @@ class Agent:
         if _BEST.search(action["text"]) or (do and _BEST.search(self._request) and not _EVERY.search(self._request)):
             # The cheapest can't be told from one item alone: give all of them to compare.
             return "ok", self._to_compare(rows, number, first)
+        # Without the button's own label: "Lunch Thursday? Archive" passed for a newsletter to archive.
+        judged = [re.sub(rf"\W*\b{re.escape(button)}\W*$", "", r["text"], flags=re.I) if button else r["text"] for r in rows]
         fits: list[bool] = []
         for i in range(0, len(rows), 40):   # a part at a time, so Esc stops a long list
             if self._cancel.is_set():
                 return "cancelled", "stopped"
             fits += await asyncio.wrap_future(self.worker.submit(
-                self.llm.yes_each, prompt.which_items(self._request, action["text"]), [r["text"][:300] for r in rows[i:i + 40]]))
+                self.llm.yes_each, prompt.which_items(self._request, action["text"]), [t[:300] for t in judged[i:i + 40]]))
         picked = [r for r, fit in zip(rows, fits) if fit]
         shown = lambda rs, n: "; ".join(r["text"][:n] for r in rs)
         if do is None:
@@ -928,7 +1005,9 @@ class Agent:
 
     async def _not_compared(self, el, tree, env) -> str | None:
         """"Open the cheapest": a click on one item of a list before the items were compared gets the list first."""
-        if self._compared or not hasattr(env, "items") or not _COMPARES.search(self._request) or len(el.name or "") < 4:
+        if self._compared or not hasattr(env, "items") or len(el.name or "") < 4 or not \
+                (_COMPARES.search(self._request) or   # or guessed wrong before
+                 self._not_these and el.role != "button" and _BEST.search(self._request)):
             return None
         rows = await _safe(env.items()) or []
         if len(rows) < 3 or not any(_norm(el.name).rstrip("… .") in _norm(r["text"]) for r in rows):
@@ -1082,8 +1161,13 @@ class Agent:
             if el is None:
                 was = self._view.names.get(shown_id)
                 if was:   # it's in the screen text the model was given first: say that it isn't there any more
-                    return "error", f'[{shown_id}] "{was[:60]}" has gone from the screen (what it was in closed or changed). ' \
-                                    "Open that again, or use a number from the latest screen"
+                    moved = any("now on Page:" in h.get("result", "") for h in self._history_ref)
+                    back_to = "list" if self._compared else "previous page"
+                    hint = f"Use back to return to the {back_to}, or use a number from the latest screen" \
+                        if self._compared or moved else "Open that again, or use a number from the latest screen"
+                    return "error", f'[{shown_id}] "{was[:60]}" has gone from the screen (what it was in closed or changed). {hint}'
+                if shown_id in _tabs_line(tree):
+                    return "error", f"no element [{shown_id}] on screen; {shown_id} is a tab: switch_tab {shown_id} or close_tabs {shown_id}"
                 hint = _unnumbered_lines(tree)
                 verb = action["tool"]
                 return "error", f"no element [{shown_id}] on screen" + (
@@ -1098,11 +1182,21 @@ class Agent:
                 and not _TURN_OFF.search(self._request) and _words(el.name) & _words(self._request) - {"turn", "switch", "put", "enable"}:
             return "repeat", "not clicked: this is on already, and a click would turn it off. If that completes the " \
                              "request, use done; otherwise do the next part"
+        if tool == "click" and el is not None and el.role == "button" and _undoes(el.name, self._request):
+            return "repeat", f'not clicked: the button reads "{el.name[:40]}", which means that is already the current state ' \
+                             "(clicking it would undo it). If that completes the request, use done; otherwise do the next part"
         if tool in ("click", "double_click") and el is not None and (rows := await self._not_compared(el, tree, env)):
             return "repeat", rows
         wrong = self._wrong_pick(action, el, tree)
         if wrong:
             return "error", wrong
+        name = el.name if el is not None else str(action.get("text") or "")
+        if tool in ("click", "double_click") and self._called_wrong(name, el):
+            return "repeat", f'refused: "{name[:60]}" is the one the user just called wrong. Pick another'
+        kind = _control(action, el)
+        if kind in self._pressed and self._enough > NOT_AGAIN and not _MANY.search(self._request) and not self._mac_key_again(action):
+            return "repeat", "not repeated: this was done once and it worked; what is in front now is another one, " \
+                             "which the user didn't ask about. If that completes the request, use done"
         if tool in ("type", "type_submit"):
             sent = self._sent.get(_norm(action.get("text")))
             if sent and not _AGAIN.search(self._request):
@@ -1176,8 +1270,7 @@ class Agent:
                 tool = "key"
             else:
                 try:
-                    proc = await asyncio.create_subprocess_exec("/usr/bin/pbcopy", stdin=asyncio.subprocess.PIPE)
-                    await proc.communicate(text.encode())
+                    await self._to_clipboard(text)
                 except OSError as e:
                     return "error", f"could not copy: {e}"
                 return "ok", f"copied {len(text)} characters to the clipboard"
@@ -1262,6 +1355,8 @@ class Agent:
             self._spots.setdefault(_spot(tree, el), len(self._history_ref) + 1)
         if ok and tool == "close_tabs":
             self._closed += action["names"]
+        if ok and kind:
+            self._pressed.add(kind)
         if ok and tool in ("click", "double_click", "right_click"):
             self._screen_before[key] = _screen_key(tree.text())
             if el is not None and el.bounds:
@@ -1282,6 +1377,9 @@ class Agent:
 # tasks: 1 of 29 finished tasks held, 10 of 34 unfinished steps caught, the same anywhere from
 # 0.01 to 0.1. At 0.5 it held 8 finished ones and made the model redo (and undo) one of them.
 SURELY_NOT = 0.1
+ENOUGH = 0.75       # sure that what it did is all that was asked: stop
+NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
+MAX_TRIES = 3       # that did nothing, before it must say it can't
 SURELY_DONE = 0.7   # before "I'm stuck" is replaced by "That's done"
 _NOT_DONE = "I tried, but I couldn't get that done."
 _STUCK = "I seem to be stuck. Can you tell me more?"
@@ -1293,6 +1391,8 @@ WHY_MAX = 320  # characters of reasoning before it is cut (normal: median 75, 95
 # the model kept explaining ("The user wants to close AI tabs... I will first check...") until the
 # command failed with "I got confused".
 _ACTION_WORDS = tuple(sorted(TOOLS))
+_REPLIES = ("answer", "ask_user")
+_LOOKS = {"find", "scroll", "look", "read", "read_tabs", "hover", "copy"}   # these change nothing
 _ACTION_START = re.compile(r"^\s*(%s)\b(?!:\s*$)" % "|".join(sorted(TOOLS, key=len, reverse=True)))
 
 
@@ -1378,8 +1478,9 @@ _STOP = {"the", "a", "an", "to", "and", "or", "of", "in", "on", "for", "with", "
 
 _AGAIN = re.compile(r"\b(again|twice|times|repeat|resend|another)\b", re.I)
 # The request asks for something more than once ("add two slides", "next three times", "like all of them").
-_MANY = re.compile(r"\b(again|twice|thrice|times|repeat|resend|another|each|every|all|both|several|few|"
-                   r"two|three|four|five|six|seven|eight|nine|ten|\d+)\b", re.I)
+_MANY = re.compile(r"\b(twice|thrice|times|repeat|resend|another|each|every|all|both|several|few|"
+                   r"two|three|four|five|six|seven|eight|nine|ten|\d+|"
+                   r"and the next|and the other|one after|after it|after that|the rest)\b", re.I)
 _MAC_KEY = re.compile(r"(media)?_?(volume|sound|brightness|mute|unmute|play|pause|next_?track|previous_?track|prev_?track)", re.I)
 # "Can you try again?" asks for one more go at it, not for doing something more than once.
 _TRY_AGAIN = re.compile(r"\btry\b[^.?!]{0,20}?\bagain\b", re.I)
@@ -1686,6 +1787,41 @@ def _wants_more(text: str | None) -> bool:
 def _action_key(h: dict) -> tuple:
     a = h["action"]
     return a["tool"], h.get("target") or a.get("element_id"), a.get("text")
+
+
+def _undoes(name: str, request: str) -> bool:
+    """"Mute the video", and the button says Unmute: it's muted. The same for unfollow, unpin, unlike…"""
+    said = set(re.findall(r"[a-z]+", request.lower()))
+    return any(w[2:] in said and w not in said for w in re.findall(r"\bun[a-z]{3,}", name.lower()))
+
+
+def _went_out(before, tree) -> str:
+    """The text of a field that is empty now and stands elsewhere on the screen: it was sent."""
+    now = _norm(tree.text())
+    for e in getattr(before, "elements", {}).values():
+        text = _norm(e.value) if e.role in ("textbox", "textarea", "textfield", "searchbox") and isinstance(e.value, str) else ""
+        if len(text) > 1 and text in now and text not in _norm(before.text()).replace(text, "", 1) \
+                and not any(_norm(x.value) == text for x in tree.elements.values() if isinstance(x.value, str)):
+            return text
+    return ""
+
+
+def _control(a: dict, el) -> tuple | None:
+    """What kind of thing an action uses, wherever it is: every window's Close button is the same."""
+    if a["tool"] in ("click", "double_click") and (el is None or el.role in ("button", "menuitem")):
+        return "press", el.name if el is not None else a.get("text")
+    if a["tool"] == "key":
+        return "key", a.get("text")
+    return ("close",) if a["tool"] in ("close_tabs", "quit_app") else None
+
+
+def _last_turn(memory: str | None) -> dict:
+    """The command before this one, from the conversation so far (see Memory.text): what it `did`, and `asked`."""
+    turns = re.split(r'^- (?=")', memory or "", flags=re.M)[1:]
+    if not turns:
+        return {}
+    did = re.search(r'" -> did: (.*?)(?:; (?:asked|answered|said): "|$)', turns[-1], re.S)
+    return {k: v for k, v in (("did", did and did.group(1).strip()), ("asked", '; asked: "' in turns[-1] or None)) if v}
 
 
 def _looping(history: list[dict]) -> bool:

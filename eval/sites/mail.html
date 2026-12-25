@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Inbox - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Archiving or deleting an open email shows the next one. The newest isn't the first row: one is pinned. -->
+<main id="m"></main>
+<script>
+let mails = [["Omar Reyes", "Pinned: door code", "Nov 2"], ["Priya Shah", "Lunch Thursday?", "3:41 PM"], ["City Library", "Your book is due", "1:05 PM"],
+  ["Weekly Digest", "Newsletter: ten links", "11:20 AM"], ["Grace Hopper", "Compiler notes", "Dec 23"], ["Shoe Outlet", "Newsletter: winter sale", "Dec 23"],
+  ["Alan Turing", "Chess on Sunday", "Dec 22"], ["Garden Club", "Newsletter: frost tips", "Dec 21"], ["Ada Lovelace", "Old draft", "Dec 19"]];
+let cur = null; const m = document.getElementById("m"), name = x => x[1];
+function draw() {
+  m.innerHTML = cur ? `<button onclick="back()">Back to inbox</button><button onclick="gone('archive')">Archive</button><button onclick="gone('delete')">Delete</button>
+    <h1>${cur[1]}</h1><p>From ${cur[0]}, ${cur[2]}</p><p>Hello! See you soon.</p>` :
+    `<h1>Inbox</h1><table role="grid" aria-label="Emails">${mails.map((x, i) => `<tr class="row"><td><a href="#" onclick="show(${i});return false">${x[0]}: ${x[1]}</a></td>
+    <td>${x[2]}</td><td><button aria-label="Archive ${x[1]}" onclick="arch(${i})">Archive</button></td></tr>`).join("")}</table>`;
+}
+function show(i) { cur = mails[i]; did("open " + name(cur)); draw(); }
+function back() { cur = null; did("back"); draw(); }
+function arch(i) { did("archive " + name(mails[i])); mails.splice(i, 1); draw(); }
+function gone(how) { const i = mails.indexOf(cur); did(how + " " + name(cur)); mails.splice(i, 1); cur = mails[i] || null; draw(); }
+const o = new URLSearchParams(location.search).get("open"); if (o) cur = mails[+o];
+draw();
+</script></body></html>

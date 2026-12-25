@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Review - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- One thing at a time; dealing with it shows the next (?kind=photos, notes, requests, cards). -->
+<main id="m"></main>
+<script>
+const kinds = { photos: ["Photo", ["Delete", "Favorite"], ["Beach", "Blurry dog", "Blurry hand", "Sunset", "Receipt"]],
+  notes: ["Note", ["Delete", "Pin"], ["Groceries", "Trip ideas", "Gift list", "Book quotes"]],
+  requests: ["Follow request", ["Accept", "Decline"], ["Grace Hopper", "Alan Turing", "Ada Lovelace", "Omar Reyes"]],
+  cards: ["Flash card", ["Skip", "Known"], ["Mitosis", "Osmosis", "Enzyme", "Ribosome", "Neuron"]] };
+const [what, acts, left] = kinds[new URLSearchParams(location.search).get("kind") || "photos"];
+function draw() { document.getElementById("m").innerHTML = left.length ? `<p>${what}</p><h1>${left[0]}</h1>${acts.map(a => `<button onclick="act('${a}')">${a}</button>`).join("")}
+  <p>${left.length - 1} more after this</p>` : "<p>Nothing left.</p>"; }
+function act(a) { did(a.toLowerCase() + " " + left[0]); if (!/Favorite|Pin/.test(a)) left.shift(); draw(); }
+draw();
+</script></body></html>

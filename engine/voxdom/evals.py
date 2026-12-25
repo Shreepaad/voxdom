@@ -21,6 +21,14 @@ ROOT = Path(__file__).resolve().parents[2]
 SITE = "http://127.0.0.1:8765"
 
 
+_MAC_KEYS = re.compile(
+    r"(?:^|\+)\s*(?:meta|cmd|command)\s*\+\s*(?:.*\+\s*)?[pqhmcxv]\s*$|"
+    r"print[_ -]?screen|sys(?:tem)?[_ -]?print|sys[_ -]?rq|"
+    r"lock[_ -]?screen|screen[_ -]?lock|\bprint\b|power|eject|sleep|restart|shutdown",
+    re.I,
+)
+
+
 async def _check_any_tab(env, check: str) -> tuple[bool, str]:
     """The check holds in the current tab, or in any other open tab (real sites open new ones)."""
     pages = []
@@ -58,8 +66,22 @@ def load_tasks(pattern: str | None) -> list[dict]:
     files = sorted(glob.glob(pattern or str(ROOT / "eval" / "tasks" / "*.yaml")))
     tasks = []
     for f in files:
-        tasks += yaml.safe_load(Path(f).read_text())
+        for t in yaml.safe_load(Path(f).read_text()):
+            ways = t.pop("ways", None)
+            tasks += [dict(t, id=f'{t["id"]}/{i}', request=w) for i, w in enumerate(ways, 1)] if ways else [t]
     return tasks
+
+
+def did_only(t: dict, did: list[str] | None) -> str:
+    """What's wrong with everything that was done on the page (see eval/tasks/restraint.yaml): "" if nothing."""
+    if not ({"did", "did_one_of", "did_match", "did_set"} & t.keys()):
+        return ""
+    if did is None:
+        return "left the page"
+    fine = did in t.get("did_one_of", [t["did"]] if "did" in t else []) \
+        or ("did_match" in t and len(did) == len(t["did_match"]) and all(re.search(p, d) for p, d in zip(t["did_match"], did))) \
+        or ("did_set" in t and sorted(did) == sorted(t["did_set"]))
+    return "" if fine else f"did {did}"
 
 
 async def cmd_eval(args) -> int:
@@ -75,7 +97,7 @@ async def cmd_eval(args) -> int:
     tasks = load_tasks(args.tasks)
     if args.only:
         keep = set(args.only.split(","))
-        tasks = [t for t in tasks if t["id"] in keep]
+        tasks = [t for t in tasks if t["id"] in keep or t["id"].split("/")[0] in keep]
     via = getattr(args, "via_engine", None)
     if via:
         # Send each task to the running Voxdom (its own model, and the daemon's accessibility
@@ -94,7 +116,29 @@ async def cmd_eval(args) -> int:
         brain_agent.LOG_DIR, agent.notes = home / "logs", Notes(home / "notes.json")
         await agent.warm()
     env = await BrowserSession.connect()
+    await (await env.refresh_page()).send("Network.clearBrowserCache", {})   # test pages may have been edited
     results = []
+    act = env.execute
+
+    async def execute(action: dict):
+        """Nothing here may reach this Mac: not its apps, its clipboard, nor its power and print keys."""
+        tool = action.get("tool")
+        what = str(action.get("text") or action.get("keys") or "")
+        if tool == "open_app":   # the test page's own Dock, if it has one
+            page = env.page or await env.refresh_page()
+            opened = await page.evaluate("typeof launch === 'function' && apps.includes(%s) && (launch(%s), true)"
+                                         % (json.dumps(what), json.dumps(what)))
+            return A.ActionResult(bool(opened), f"opened {what}" if opened else f"no app named {what!r}")
+        if tool == "key":
+            combo = str(action.get("keys") or action.get("text") or "")
+            if _MAC_KEYS.search(combo):
+                return A.ActionResult(True, f"pressed {combo}")
+        if tool == "new_tab" and "://" in what and not what.lstrip().lower().startswith(("http://", "https://")):
+            return A.ActionResult(False, f"non-web URL {what!r}")
+        return await act(action)
+    env.execute = execute
+    if agent:
+        agent._to_clipboard = lambda text: asyncio.sleep(0)
     try:
         for t in tasks:
             # Each task starts with a single tab: a tab opened or switched to by an earlier
@@ -128,6 +172,8 @@ async def cmd_eval(args) -> int:
             # `requests`: several commands in a row, with the conversation memory between them
             # (like speaking them one after another), checked after the last one.
             memory = Memory()
+            for b in t.get("before") or []:
+                memory.remember(b["request"], b["status"], b["did"], b.get("said", ""))
             status, speech, steps = "timeout", "", []
             try:
                 for req in t.get("requests") or [t["request"]]:
@@ -140,11 +186,24 @@ async def cmd_eval(args) -> int:
             except asyncio.TimeoutError:
                 status = "timeout"
             wall = (time.perf_counter() - t0) * 1000
-            ok_check, err = await _check_any_tab(env, t["check"])
+            ok_check, err = await _check_any_tab(env, t.get("check", "true"))
             if err and not ok_check:
                 speech += f" [check error: {err}]"
             passed = ok_check
-            if t.get("tabs"):   # which of them are still open
+            open_pages = await env.browser.page_targets()
+            if "tabs_exact" in t:
+                left = sorted(x["title"] for x in open_pages)
+                passed = passed and left == sorted(t["tabs_exact"])
+                speech += "" if left == sorted(t["tabs_exact"]) else f" [left open: {left}]"
+            elif {"did", "did_one_of", "did_match", "did_set"} & t.keys():
+                here = [x for x in open_pages if x["url"].split("#")[0] == url]
+                page = await env.browser.attach(here[0]) if here else None
+                wrong = did_only(t, await page.evaluate("voxState.did") if page else None) or \
+                    ("opened another page" if len(open_pages) > 1 else "") or \
+                    (f"{len(steps)} steps" if len(steps) > t.get("max_steps", 99) else "")
+                passed = passed and not wrong
+                speech += f" [{wrong}]" if wrong else ""
+            elif t.get("tabs"):   # which of them are still open
                 left = {x["title"] for x in await env.browser.page_targets()} & set(t["tabs"])
                 keep, extra = set(t["tabs_left"]), left - set(t["tabs_left"])
                 fine = keep <= left and len(extra) <= t.get("tabs_missed_ok", 0)
@@ -164,7 +223,7 @@ async def cmd_eval(args) -> int:
             row = {"id": t["id"], "category": t["category"], "passed": passed, "status": status,
                    "steps": len(steps), "wall_ms": round(wall), "confirm_asked": asked,
                    "first_step_ttft_ms": first.get("ttft_ms"), "speech": speech,
-                   "actions": [s.get("raw") for s in steps]}
+                   "actions": [s.get("raw") for s in steps], "enough": [s.get("enough") for s in steps]}
             results.append(row)
             mark = "PASS" if passed else "FAIL"
             print(f"{mark}  {t['id']:30s} {status:9s} steps={len(steps):2d} {wall/1000:5.1f}s  {speech[:300] if not passed else speech[:60]}", flush=True)
@@ -179,6 +238,13 @@ async def cmd_eval(args) -> int:
     for c, rs in cats.items():
         summary[c] = f"{sum(r['passed'] for r in rs)}/{len(rs)}"
         print(f"{c:8s} {summary[c]}")
+    ways = {}
+    for r in results:
+        if "/" in r["id"]:
+            ways.setdefault(r["id"].split("/")[0], []).append(r["passed"])
+    if ways:   # reliable: however it's said
+        summary["every_way"] = f"{sum(all(w) for w in ways.values())}/{len(ways)}"
+        print(f"every way of saying it: {summary['every_way']}")
     ttfts = [r["first_step_ttft_ms"] for r in results if r["first_step_ttft_ms"]]
     if ttfts:
         summary["median_first_ttft_ms"] = statistics.median(ttfts)

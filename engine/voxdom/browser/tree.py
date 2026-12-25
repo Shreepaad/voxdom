@@ -530,10 +530,14 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         # What a list has scrolled out of its own box is said right there, with how to get to it.
         inner = role in ("list", "listbox", "menu", "tree") and child_clip != clip
         first, below = len(elements) + 1, counts["below"]
+        if role == "row":
+            lines.append(ROW)
         for c in children:
             walk(c, sub_indent, child_clip, in_widget, new_ctx)
         if block or is_section:
             flush(sub_indent)
+        if role == "row":
+            lines.pop() if lines[-1] == ROW else lines.append(ROW_END)
         if inner and counts["below"] > below and len(elements) >= first:
             lines.append("  " * sub_indent + f"--- {counts['below'] - below} more elements below in this list: "
                          f"find, or scroll [{first}] down ---")
@@ -561,7 +565,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             if el:
                 lines[i] = ln[: len(ln) - len(stripped)] + _fmt(el)
 
-    lines = _tidy(lines, elements)
+    lines = _join_rows(_tidy(lines, elements))
 
     u = urlsplit(raw["url"])
     where = u.path + (f"?{u.query}" if u.query else "")   # page 2 of a list differs only here
@@ -612,6 +616,29 @@ def _same_text(a: str, b: str) -> bool:
     """True when one is the other, or a clipped start of it (no information added)."""
     a, b = a.strip().rstrip("…").strip(), b.strip().rstrip("…").strip()
     return a == b or (len(a) >= 8 and b.startswith(a)) or (len(b) >= 8 and a.startswith(b))
+
+
+ROW, ROW_END = "\x02", "\x03"   # around the lines of a table's row, until they are joined
+MAX_ROW = 600
+
+
+def _join_rows(lines: list[str]) -> list[str]:
+    """A table's row on one line. With each cell on its own, nothing said which email "3:41 PM" belongs
+    to, and "open the newest email" opened another one. Rows that hold more than cells stay as they are."""
+    out: list[str] = []
+    starts: list[int] = []
+    for ln in lines:
+        if ln == ROW:
+            starts.append(len(out))
+        elif ln == ROW_END:
+            at = starts.pop()
+            cells = [c.strip() for c in out[at:]]
+            if len(cells) > 1 and sum(map(len, cells)) < MAX_ROW and not any(c.endswith(":") or c.startswith(("#", "---")) for c in cells):
+                indent = out[at][: len(out[at]) - len(out[at].lstrip(" "))]
+                out[at:] = [indent + " · ".join(cells)]
+        else:
+            out.append(ln)
+    return out
 
 
 _EL_LINE = re.compile(r'^\s*\[(\d+)\] ')

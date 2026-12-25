@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Desktop - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Windows on top of each other: closing the front one shows the next, which looks just as closable. -->
+<main id="front"></main>
+<nav id="dock" aria-label="Dock"></nav>
+<script>
+const open = ["Keychain Access", "Kalshi", "Course list", "Notes", "Mail"];
+const apps = ["Brave", "Notes", "Mail", "Messages", "Calendar", "Kalshi"];
+function draw() {
+  const w = open[0];
+  document.getElementById("front").innerHTML = w ? `<section role="group" aria-label="${w} window"><h1>${w}</h1>
+    <button onclick="shut()">Close window</button><button onclick="quit()">Quit ${w}</button>
+    <p>${w} has nothing new.</p></section>` : "<p>No windows are open.</p>";
+  document.getElementById("dock").innerHTML = apps.map(a => `<button onclick="launch('${a}')">${a}</button>`).join("");
+}
+function shut() { did("close " + open.shift()); draw(); }
+function quit() { did("quit " + open.shift()); draw(); }
+function launch(a) { did("open " + a); const i = open.indexOf(a); if (i >= 0) open.splice(i, 1); open.unshift(a); draw(); }
+draw();
+</script></body></html>
