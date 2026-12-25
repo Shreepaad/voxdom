@@ -83,3 +83,8 @@ Environment variables:
 - **Models:** run locally. The engine runs with `HF_HUB_OFFLINE=1`.
 - **Logs:** request traces (what you asked, the actions, timings) are stored in `~/.voxdom/logs`; page text and answers about it are not saved. Password field values are never read or logged.
 - **Debug Chrome:** its DevTools port listens on 127.0.0.1 only, but any local process can control that browser while it runs.
+
+## License
+
+Voxdom is licensed under the [MIT License](LICENSE).
+Externally downloaded models, runtimes, and dependencies (such as Splash, Qwen, and FluidAudio) remain under their own licenses.

@@ -2,6 +2,7 @@
 name = "voxdom"
 version = "0.1.0"
 description = "Local voice copilot for macOS"
+license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "mlx>=0.32.5",
