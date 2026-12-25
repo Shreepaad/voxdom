@@ -175,7 +175,7 @@ class SplashLLM(LLM):
 
     def prefill_screen(self, messages: list[dict], checkpoint_before=None, stop=None) -> int:
         full = self.render(messages)
-        text = full[: full[: full.index(self.SENTINEL)].rfind("\n") + 1]
+        text = full[: full[: full.rindex(self.SENTINEL)].rfind("\n") + 1]
         if not text or _stopped(stop):
             return 0
         toks = self.encode(text)

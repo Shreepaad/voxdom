@@ -126,15 +126,21 @@ async def cmd_eval(args) -> int:
         what = str(action.get("text") or action.get("keys") or "")
         if tool == "open_app":   # the test page's own Dock, if it has one
             page = env.page or await env.refresh_page()
-            opened = await page.evaluate("typeof launch === 'function' && apps.includes(%s) && (launch(%s), true)"
-                                         % (json.dumps(what), json.dumps(what)))
+            opened = await page.evaluate(
+                "typeof launch === 'function' && typeof apps !== 'undefined' && Array.isArray(apps)"
+                " && apps.includes(%s) && (launch(%s), true)"
+                % (json.dumps(what), json.dumps(what)))
             return A.ActionResult(bool(opened), f"opened {what}" if opened else f"no app named {what!r}")
         if tool == "key":
             combo = str(action.get("keys") or action.get("text") or "")
             if _MAC_KEYS.search(combo):
                 return A.ActionResult(True, f"pressed {combo}")
-        if tool == "new_tab" and "://" in what and not what.lstrip().lower().startswith(("http://", "https://")):
-            return A.ActionResult(False, f"non-web URL {what!r}")
+        if tool == "new_tab" and what.strip():
+            low = what.lstrip().lower()
+            if ("://" in low or re.match(r"^[a-z][a-z0-9+.-]*:", low)) \
+                    and not low.startswith(("http://", "https://", "about:blank")) \
+                    and not re.match(r"^localhost:\d", low) and not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d", low):
+                return A.ActionResult(False, f"non-web URL {what!r}")
         return await act(action)
     env.execute = execute
     if agent:

@@ -6,6 +6,7 @@ Layout (static parts first so their KV cache is computed once):
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 
 from .schema import format_output
@@ -343,10 +344,14 @@ def format_step(h: dict, sent: str = "") -> str:
                                f'"{str(a["text"])[:60]}"' if a.get("text") else "",
                                a.get("do") or "", f'"{a["button"]}"' if a.get("do") and a.get("button") else "") if x)
     if sent:
-        return out + f' (the message "{sent[:60]}" went out)'
+        is_send = a["tool"] == "type_submit" or (a["tool"] == "key" and a.get("text") == "Enter") \
+            or bool(re.search(r"\b(send|submit|post|reply)\b", str(h.get("target") or ""), re.I))
+        verb = f'the message "{sent[:60]}" was sent' if is_send else f'the text "{sent[:60]}" moved out of the field onto the page'
+        return out + f" ({verb})"
     what = [p for p in h.get("result", "").split("; ")[1:] if p.startswith(("now on", "gone:", "new:"))]
-    # What appeared where the old thing was ("Kalshi window") reads as if it were still to do.
-    what = [p for p in what if not p.startswith("new:")] or what
+    # Drop routine replacement clutter ("new: Photos window"), but keep dialogs, alerts, and errors.
+    keep_new = lambda p: not p.startswith("new:") or bool(re.search(r"\b(dialog|alertdialog|alert|error)\b", p, re.I))
+    what = [p for p in what if keep_new(p)] or what
     return out + (" -> " + "; ".join(what) if what else "")
 
 
@@ -355,13 +360,13 @@ def kind_question(request: str, did: str) -> list[dict]:
     On 49 made-up sentences 47 right, and none of the eval's 107 requests was taken for talk."""
     return [{"role": "user", "content": "A voice assistant controls the user's computer. It just did: "
              f"""{did or "nothing yet"}\nNow the user says: "{request}"\nWhat the user says\n"""
-             "1. asks for something: to do it, undo it, fix it, or find something out\n"
-             "2. only talks about what the assistant did: complains, corrects it without saying what to do instead, "
-             "asks why, or thanks it\n"
+             "1. asks or tells the assistant to do something now: to do it, undo it, fix it, or find something out\n"
+             "2. only talks about what the assistant did: complains, says it was wrong without telling it what to do "
+             "instead, asks why, or thanks it\n"
              "3. makes no sense as a request: a scrap of talk, or misheard words\n"
-             'Examples: "no, the other one" 1. "you opened the wrong one" 2. "that was not the newest one" 2. '
-             '"that\'s the wrong email" 2. "no, open the newest one" 1. "why did you do that" 2. "so then he was" 3. '
-             '"put it back" 1. "I didn\'t say to do that" 2.\nAnswer with the number.'}]
+             'Examples: "no, the second tab" 1. "that was the wrong file" 2. "why did you close that" 2. '
+             '"so then he was" 3. "put it back" 1. "next" 1. "undo" 1. "I did not ask you to do that" 2.\n'
+             'Answer with the number.'}]
 
 
 def wrong_question(request: str, did: str) -> list[dict]:
@@ -377,12 +382,19 @@ def enough_question(request: str, steps: list[str]) -> list[dict]:
              "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no."}]
 
 
-def which_items(request: str, fits: str) -> list[dict]:
+def which_items(request: str, fits: str, context: list[str] | None = None) -> list[dict]:
     """Asks of one item of a list whether it fits (see LLM.yes_each)."""
+    if context:
+        listing = "Here is the full list:\n" + "\n".join(f"- {c.replace('{item}', 'item')}" for c in context) + "\n\n"
+        return [{"role": "user", "content": listing + f'The user said: "{request}"\nFor that, each item is checked: '
+                 f'{fits}\nCompared with the other items, does the item below clearly fit? Judge strictly by what it '
+                 'is about: answer yes only if it clearly matches; answer no if it is ambiguous, only loosely related, '
+                 'or you are unsure. Answer yes or no.\n'
+                 'Item: "{item}"'}]
     return [{"role": "user", "content": f'The user said: "{request}"\nFor that, each item of a list is checked: '
              f'{fits}\nDoes the item below clearly fit? Judge strictly by what it is about: answer yes only if it '
-             'clearly matches; answer no if it is ambiguous, merely looks like a personal or work message or note '
-             'rather than what was asked, or you are unsure. Answer yes or no.\nItem: "{item}"'}]
+             'clearly matches; answer no if it is ambiguous, only loosely related, or you are unsure. '
+             'Answer yes or no.\nItem: "{item}"'}]
 
 
 def lasting(request: str, question: str, answer: str) -> list[dict]:
@@ -449,10 +461,9 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
                      "screen now (element numbers above are still valid):\n"
                      + changes if changes else "Screen now: the same as the Screen above.")
     # After the screen: they change with every command, and what follows a change is read again.
-    # Today sits after CHECKPOINT ("Steps so far") so a date rollover never invalidates cached screen states,
-    # and before notes/memory so Request: stays right after memory (and prefill_screen still reads it).
+    # Today sits after CHECKPOINT ("Steps so far") so a date rollover never invalidates cached screen states.
     today = date.today()
-    parts.append(f"Today: {today.strftime('%a %b')} {today.day}")
+    parts.append(f"Today: {today.strftime('%a %b')} {today.day} (times without a date are today)")
     parts += ["", "What the user told you before:", notes] if notes else []
     parts += ["", "Earlier in this conversation (oldest first):", memory] if memory else []
     parts.append(f"Request: {request}")

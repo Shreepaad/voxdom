@@ -94,6 +94,8 @@ class Agent:
         self._handled: set[tuple] = set()           # (item, what was done) by `each`
         self._item_links: dict[int, tuple] = {}     # numbers given to list items that aren't on screen
         self._compared = False                      # the items of a list were shown together
+        self._compared_url: str = ""
+        self._compared_step: int | None = None
         self._each_say = ""                         # the last `each` in a sentence, if nothing else is said
         self._partial = ""                          # it couldn't do all of them: never just "done"
         self._opens_one = _opens_one(request)       # what "open the talk page" names, for _arrived
@@ -181,23 +183,22 @@ class Agent:
                     if any("expanded" in e.states and e.role == last_h.get("role") and _describe(tree, e.id) == last_h["target"]
                            for e in getattr(tree, "elements", {}).values()):
                         self._opened.add(_action_key(last_h))
-                    if not change and not re.search("not clicked(?: yet,|:)|click it again$", last_h["result"]) and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
+                    if not change and not last_h["result"].startswith("repeat") and not re.search("not clicked(?: yet,|:)|click it again$", last_h["result"]) and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
                                     changes, sounds_like(request, _names(tree)), self.notes.text())
                 wrong_page = False
-                if step > 0 and self._compared and re.search(r"\bopen\b", request, re.I) \
+                prev_url = _url_key(prev_tree)
+                compared_here = self._compared and (not prev_url or not self._compared_url or prev_url == self._compared_url)
+                if step > 0 and compared_here and re.search(r"\bopen\b", request, re.I) \
                         and _new_page(history[-1], prev_tree, tree):
                     if await self._arrived(history[-1], tree, msgs):
                         result = AgentResult("done", "" if spoke_ack else "It's open.")   # the one it chose from the list
                         break
                     if history[-1]["action"]["tool"] in ("click", "double_click", "navigate"):
                         wrong_page, self._enough = True, 0.0
-                        history[-1]["result"] += "; this page does not seem to match the request — use back to return to the list and pick again"
-                        msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                            changes, sounds_like(request, _names(tree)), self.notes.text())
                 if step > 0 and not wrong_page and await self._was_all(history, tree):
                     result = AgentResult("done", "" if spoke_ack else "Done.")
                     break
@@ -366,7 +367,7 @@ class Agent:
                 if redos >= 2 or already >= 2:
                     # It keeps wanting to redo something that already worked (or undo a state that's already set):
                     # because the screen didn't visibly change, or it doubts an inverted label like "Unmute".
-                    worked = any("it worked" in (h.get("result") or "") for h in history[-3:])
+                    worked = any(h["result"].startswith("ok") and "no visible change" not in h["result"] and h["action"]["tool"] not in _LOOKS for h in history[-3:])
                     if self._partial:
                         result = AgentResult("stuck", self._partial)
                     elif _WANTS_ANSWER.search(request):
@@ -490,7 +491,7 @@ class Agent:
                 self._spots.get(_spot(tree, e)) == len(history) and not (done[-1].get("target") or "").startswith(e.name)
                 for e in getattr(tree, "elements", {}).values() if e.bounds and e.name):
             return False   # Mute became Unmute: a video that starts muted was turned on by that, so it has to look
-        listed = next((i for i, h in enumerate(history) if "to compare, " in h["result"] + str(h.get("detail"))), len(history))
+        listed = self._compared_step if self._compared_step is not None else len(history)
         steps = [prompt.format_step(h, h.get("sent") or "") +
                  (" (picked after comparing the whole list)" if h in history[listed + 1:] and h["action"]["tool"] in
                   ("click", "double_click", "navigate") else "") for h in done]
@@ -543,6 +544,10 @@ class Agent:
             if e is not None:
                 shown = self._view.to_model.get(e.id, e.id)
                 return f'typing only narrowed the list down; "{e.name[:40]}" is [{shown}] in it and not picked yet'
+            if h.get("role") == "combobox" and not h["action"].get("submit"):
+                combo = next((x for x in els if x.role == "combobox" and h.get("target") in (x.name, _describe(tree, x.id))), None)
+                if (combo is not None and "expanded" in combo.states) or any(x.role in ("listbox", "option") for x in els):
+                    return f'typing only filtered the dropdown; pick an option or press Enter to select "{h["action"]["text"][:40]}"'
         elif h["action"]["tool"] == "click" and h.get("target") is not None:
             e = next((e for e in els if e.role == h.get("role") and "expanded" in e.states and e.role in _LISTS
                       and h["target"] in (e.name, _describe(tree, e.id))), None)
@@ -865,6 +870,9 @@ class Agent:
         items = [i for i in (final.get("then") or []) if isinstance(i, dict)][:MAX_THEN]
         prev = final
         orig = tree  # the numbers in the batch refer to this screen
+        orig_head = prev_head = _section_head(orig)
+        prev_real_id = self._view.real_id(orig, final.get("element_id")) if final.get("element_id") is not None else None
+        prev_el = orig.find(prev_real_id) if prev_real_id is not None and hasattr(orig, "find") else None
         for n, item in enumerate(items):
             left = len(items) - n
             if self._cancel.is_set():
@@ -882,17 +890,30 @@ class Agent:
                 if new_id is None:
                     return done, f"the screen changed; {left} extra action(s) not run, plan them again"
                 a["element_id"] = new_id
+            next_el = fresh.find(a["element_id"]) if a.get("element_id") is not None and hasattr(fresh, "find") else None
+            fresh_head = _section_head(fresh)
+            if fresh_head != orig_head or fresh_head != prev_head:
+                same_control = (
+                    a["tool"] == prev["tool"]
+                    and prev_el is not None
+                    and next_el is not None
+                    and (next_el.role, next_el.name) == (prev_el.role, prev_el.name)
+                )
+                if not same_control:
+                    return done, f"the screen changed; {left} extra action(s) not run, plan them again"
             tree = fresh
+            prev_head = fresh_head
             _emit(emit, {"type": "action_planned", "action": a, "step": None,
                          "target": _target_name(tree, a.get("element_id"))})
             status, detail = await self._act(a, tree, env, emit, confirm)
-            el = tree.find(a["element_id"]) if a.get("element_id") is not None else None
+            el = tree.find(a["element_id"]) if a.get("element_id") is not None and hasattr(tree, "find") else None
             done.append({"action": a, "status": status, "detail": detail, "role": el.role if el else None, "target": _describe(tree, a.get("element_id"))})
             if status not in ("ok", "repeat"):
                 return done, f"stopped; {left - 1} extra action(s) not run" if left > 1 else ""
             if a["tool"] == "type_submit" or _is_submit_key(a):
                 break  # the page probably changes after a submit
             prev = a
+            prev_el = el
         return done, ""
 
     # ------------------------------------------------------------------ a whole list at once
@@ -913,18 +934,23 @@ class Agent:
         first = "first " if page and getattr(env, "items_more", False) else ""   # the list goes on past the limit
         if not rows:
             return "error", "no list on this screen; use read, or go to where the items are listed"
-        number = number or self._numbers(rows, tree)
         if _BEST.search(action["text"]) or (do and _BEST.search(self._request) and not _EVERY.search(self._request)):
             # The cheapest can't be told from one item alone: give all of them to compare.
-            return "ok", self._to_compare(rows, number, first)
+            cur_url = _url_key(tree)
+            if cur_url and self._compared_url and cur_url != self._compared_url:
+                self._item_links.clear()
+            number = number or self._numbers(rows, tree)
+            return "ok", self._to_compare(rows, number, first, tree=tree)
+        number = number or self._numbers(rows, tree)
         # Without the button's own label: "Lunch Thursday? Archive" passed for a newsletter to archive.
         judged = [re.sub(rf"\W*\b{re.escape(button)}\W*$", "", r["text"], flags=re.I) if button else r["text"] for r in rows]
+        ctx = [t[:300] for t in judged] if len(judged) <= 50 and sum(min(len(t), 300) for t in judged) <= 6000 else None
         fits: list[bool] = []
         for i in range(0, len(rows), 40):   # a part at a time, so Esc stops a long list
             if self._cancel.is_set():
                 return "cancelled", "stopped"
             fits += await asyncio.wrap_future(self.worker.submit(
-                self.llm.yes_each, prompt.which_items(self._request, action["text"]), [t[:300] for t in judged[i:i + 40]]))
+                self.llm.yes_each, prompt.which_items(self._request, action["text"], context=ctx), [t[:300] for t in judged[i:i + 40]]))
         picked = [r for r, fit in zip(rows, fits) if fit]
         shown = lambda rs, n: "; ".join(r["text"][:n] for r in rs)
         if do is None:
@@ -998,21 +1024,32 @@ class Agent:
         return ("ok" if done else "error"), f'clicked "{button}" for {len(done)} of the {n} items that fit' \
             + (f" ({gone} more were gone from the list by then)" if gone else "") + why + (f": {shown(done, 60)}" if done else "")
 
-    def _to_compare(self, rows: list[dict], number, first: str = "") -> str:
+    def _to_compare(self, rows: list[dict], number, first: str = "", tree=None) -> str:
         self._compared = True
-        return f"to compare, {'the first' if first else 'all'} {len(rows)} items (to use one without a number: click \"its name\"):\n- " + \
+        self._compared_step = len(self._history_ref)
+        head = ""
+        if tree is not None:
+            self._compared_url = _url_key(tree)
+            head = (tree.text().split("\n", 1)[0] or "").strip()[:80]
+        where = f" on {head}" if head else ""
+        return f"to compare{where}, {'the first' if first else 'all'} {len(rows)} items (to use one without a number: click \"its name\"):\n- " + \
             "\n- ".join(number(r) + r["text"][:max(50, 9000 // len(rows))] for r in rows)
 
     async def _not_compared(self, el, tree, env) -> str | None:
         """"Open the cheapest": a click on one item of a list before the items were compared gets the list first."""
-        if self._compared or not hasattr(env, "items") or len(el.name or "") < 4 or not \
+        cur_url = _url_key(tree)
+        if (self._compared and (not cur_url or not self._compared_url or cur_url == self._compared_url)) \
+                or not hasattr(env, "items") or len(el.name or "") < 4 or not \
                 (_COMPARES.search(self._request) or   # or guessed wrong before
                  self._not_these and el.role != "button" and _BEST.search(self._request)):
             return None
         rows = await _safe(env.items()) or []
         if len(rows) < 3 or not any(_norm(el.name).rstrip("… .") in _norm(r["text"]) for r in rows):
             return None
-        return "not clicked yet, " + self._to_compare(rows, self._numbers(rows, tree), "first" if getattr(env, "items_more", False) else "")
+        if cur_url and self._compared_url and cur_url != self._compared_url:
+            self._item_links.clear()
+        return "not clicked yet, " + self._to_compare(
+            rows, self._numbers(rows, tree), "first" if getattr(env, "items_more", False) else "", tree=tree)
 
     def _numbers(self, rows: list[dict], tree):
         """For an item that's on screen, the number of its link or row: "[12] "."""
@@ -1161,7 +1198,8 @@ class Agent:
             if el is None:
                 was = self._view.names.get(shown_id)
                 if was:   # it's in the screen text the model was given first: say that it isn't there any more
-                    moved = any("now on Page:" in h.get("result", "") for h in self._history_ref)
+                    moved = any("now on Page:" in h.get("result", "") or "now on App:" in h.get("result", "")
+                                for h in self._history_ref[-2:])
                     back_to = "list" if self._compared else "previous page"
                     hint = f"Use back to return to the {back_to}, or use a number from the latest screen" \
                         if self._compared or moved else "Open that again, or use a number from the latest screen"
@@ -1448,6 +1486,20 @@ def _screen_key(text: str) -> int:
     return hash(_FOCUS.sub("", text))
 
 
+def _section_head(tree) -> str:
+    """The current page/window header and front section label, ignoring element IDs and focus."""
+    head = section = dialog = ""
+    for raw in tree.text().splitlines():
+        ln = _IDS.sub("", _FOCUS.sub("", raw)).strip()
+        if not head and ln.startswith(("Page:", "App:")):
+            head = ln
+        elif not dialog and re.match(r"^(?:dialog|alertdialog)\b", ln):
+            dialog = ln
+        elif not section and (re.match(r"^#+\s", ln) or re.match(r'^group\s+"', ln)):
+            section = ln
+    return "\n".join(x for x in (head, section, dialog) if x)
+
+
 def screen_change(before: str, after: str, limit: int = 2) -> str:
     """A short note on what an action changed: lines that disappeared or appeared.
     Element numbers are ignored (they shift when a row disappears), and so is focus."""
@@ -1480,7 +1532,7 @@ _AGAIN = re.compile(r"\b(again|twice|times|repeat|resend|another)\b", re.I)
 # The request asks for something more than once ("add two slides", "next three times", "like all of them").
 _MANY = re.compile(r"\b(twice|thrice|times|repeat|resend|another|each|every|all|both|several|few|"
                    r"two|three|four|five|six|seven|eight|nine|ten|\d+|"
-                   r"and the next|and the other|one after|after it|after that|the rest)\b", re.I)
+                   r"and the next|and the other|one after)\b", re.I)
 _MAC_KEY = re.compile(r"(media)?_?(volume|sound|brightness|mute|unmute|play|pause|next_?track|previous_?track|prev_?track)", re.I)
 # "Can you try again?" asks for one more go at it, not for doing something more than once.
 _TRY_AGAIN = re.compile(r"\btry\b[^.?!]{0,20}?\bagain\b", re.I)
@@ -1789,18 +1841,37 @@ def _action_key(h: dict) -> tuple:
     return a["tool"], h.get("target") or a.get("element_id"), a.get("text")
 
 
+def _url_key(tree) -> str:
+    """Page URL for comparing lists: strips #anchor fragments, keeps #/... SPA routes."""
+    u = getattr(tree, "url", "") or ""
+    if "#" not in u:
+        return u
+    base, frag = u.split("#", 1)
+    return u if frag.startswith("/") else base
+
+
+_NOT_UNDO_VERBS = {"unread", "unpaid", "unsent", "unresolved", "unknown", "untitled", "unnamed"}
+
+
 def _undoes(name: str, request: str) -> bool:
     """"Mute the video", and the button says Unmute: it's muted. The same for unfollow, unpin, unlike…"""
-    said = set(re.findall(r"[a-z]+", request.lower()))
-    return any(w[2:] in said and w not in said for w in re.findall(r"\bun[a-z]{3,}", name.lower()))
+    m = re.match(r"^(un[a-z]{3,})\b", name.strip().lower())
+    if not m or m.group(1) in _NOT_UNDO_VERBS:
+        return False
+    w, req = m.group(1), request.lower()
+    said = set(re.findall(r"[a-z]+", req))
+    if w in said or w[2:] not in said:
+        return False
+    return not re.search(rf"\b(?:don't|dont|do not|not|never|stop)\s+{re.escape(w[2:])}\b", req)
 
 
 def _went_out(before, tree) -> str:
     """The text of a field that is empty now and stands elsewhere on the screen: it was sent."""
     now = _norm(tree.text())
     for e in getattr(before, "elements", {}).values():
-        text = _norm(e.value) if e.role in ("textbox", "textarea", "textfield", "searchbox") and isinstance(e.value, str) else ""
-        if len(text) > 1 and text in now and text not in _norm(before.text()).replace(text, "", 1) \
+        text = _norm(e.value) if e.role in ("textbox", "textarea", "textfield") and isinstance(e.value, str) else ""
+        pat = rf"(?<!\w){re.escape(text)}(?!\w)" if text else ""
+        if len(text) > 2 and re.search(pat, now) and not re.search(pat, _norm(before.text()).replace(text, "", 1)) \
                 and not any(_norm(x.value) == text for x in tree.elements.values() if isinstance(x.value, str)):
             return text
     return ""

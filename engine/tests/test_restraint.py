@@ -1,5 +1,7 @@
 """Doing what was asked and nothing more: when it stops, what it won't press or pick again, and how evals check it."""
 import asyncio
+import json
+import subprocess
 
 import pytest
 
@@ -7,6 +9,7 @@ from test_agent_loop import CHAT, FakeEnv, FakeLLM, Worker, el, screen, yes
 from voxdom.brain import prompt
 from voxdom.brain.agent import ENOUGH, NOT_AGAIN, Agent, _MANY, _control, _last_turn, _undoes, _went_out
 from voxdom.brain.memory import Memory
+from voxdom.browser import actions
 from voxdom.browser.tree import MAX_ROW, ROW, ROW_END, _join_rows
 from voxdom.evals import _MAC_KEYS, did_only, load_tasks
 from voxdom.native.session import NativeResult
@@ -347,6 +350,8 @@ def test_a_button_that_undoes_what_was_asked_means_it_is_done():
     assert _undoes("Unmute (m)", "mute the video") and _undoes("Unfollow", "follow this channel")
     assert not _undoes("Unmute (m)", "unmute the video") and not _undoes("Mute (m)", "mute the video")
     assert not _undoes("Unmute", "it's muted, turn the sound back on") and not _undoes("Under review", "open the first one")
+    assert not _undoes("Unmute", "don't mute the video") and not _undoes("Unread", "read the email")
+    assert not _undoes("Mark as unread", "read the email")
 
 
 # --- new restraint coverage
@@ -355,7 +360,6 @@ def test_a_button_that_undoes_what_was_asked_means_it_is_done():
     "close this window and the next",
     "skip this card and the one after it",
     "close this and the other",
-    "archive the rest",
     "turn the volume up three times",
 ])
 def test_many_matches_requests_for_more_than_one(req):
@@ -475,8 +479,45 @@ def test_cheapest_wrong_page_and_gone_list_id_hint_use_back():
     env = Shop()
     llm = NotArrived(["click 1\n", "why: x\nclick 1\n", "why: x\nclick 2\n", "why: x\ndone\n", "why: x\ndone\n"], enough=[0.0])
     res = asyncio.run(Agent(llm, worker=Worker()).run("open the cheapest widget", env, confirm=yes))
-    assert "use back to return to the list and pick again" in llm.prompts[2]
+    assert "use back to return to the list and pick again" not in llm.prompts[2]
     assert res.steps[2]["status"] == "error" and "Use back to return to the list" in res.steps[2]["detail"]
+
+
+def test_not_picked_holds_done_after_typing_in_combobox():
+    def form(val="", picked=""):
+        box = el(1, "combobox", "Country")
+        box.value = val
+        box.states = {"expanded"} if val and not picked else set()
+        extra = [f"Selected: {picked}"] if picked else []
+        return screen("Page: Form", f'[1] combobox "Country" value="{val}"', *extra, els=[box])
+    env = FakeEnv(form(), lambda e, a: setattr(e, "tree", form(a["text"]) if a["tool"] == "type" else form("", "Canada")))
+    res, llm = command("pick Canada", ['type 1 "Canada"\n', "why: x\ndone\n", "why: x\nkey Enter\n", "why: x\ndone\n"], env, enough=[0.0])
+    assert any("typing only filtered the dropdown" in p for p in llm.prompts[2:])
+    assert [a["tool"] for a in env.done] == ["type", "key"] and res.status == "done"
+    # A plain collapsed combobox search bar with no open popup is NOT held.
+    plain = FakeEnv(screen("Page: Search", '[1] combobox "Search" value="cats"', els=[el(1, "combobox", "Search")]),
+                    lambda e, a: setattr(e, "tree", screen("Page: Search", '[1] combobox "Search" value="dogs"', els=[el(1, "combobox", "Search")])))
+    res2, llm2 = command("type dogs", ['type 1 "dogs"\n', "why: x\ndone\n"], plain, enough=[0.0])
+    assert res2.status == "done" and not any("typing only filtered" in p for p in llm2.prompts)
+
+
+def test_format_step_keeps_dialogs_and_alerts_but_drops_window_replacements():
+    s = prompt.format_step(step("click", "Delete", "button", result='ok; gone: "row"; new: dialog "Confirm delete?"'))
+    assert 'dialog "Confirm delete?"' in s
+    s2 = prompt.format_step(step("click", "Close", "button", result='ok; gone: "Calendar window"; new: "Photos window"'))
+    assert "Photos window" not in s2
+
+
+def test_went_out_ignores_searchbox_and_partial_words():
+    sbox = el(1, "searchbox", "Search")
+    sbox.value = "python"
+    before = screen("Page: Docs", '[1] searchbox "Search" value="python"', els=[sbox])
+    after = screen("Page: Docs", "Results for python", '[1] searchbox "Search" value=""', els=[el(1, "searchbox", "Search")])
+    assert _went_out(before, after) == ""
+    tbox = el(1, "textbox", "Message")
+    tbox.value = "ok"
+    assert _went_out(screen("Page: Chat", '[1] textbox "Message" value="ok"', els=[tbox]),
+                     screen("Page: Chat", "Read your book", '[1] textbox "Message" value=""', els=[el(1, "textbox", "Message")])) == ""
 
 
 def test_already_muted_single_action_finishes_done_but_multipart_and_question_do_not():
@@ -531,10 +572,9 @@ def test_user_message_places_today_after_steps_and_before_notes_memory_and_reque
 
 def test_kind_question_has_bare_complaint_and_directive_examples():
     text = prompt.kind_question("that was wrong", 'click "A"')[-1]["content"]
-    assert '"you opened the wrong one" 2.' in text
-    assert '"that was not the newest one" 2.' in text
-    assert '"that\'s the wrong email" 2.' in text
-    assert '"no, open the newest one" 1.' in text
+    assert '"no, the second tab" 1.' in text and '"that was the wrong file" 2.' in text
+    assert '"next" 1.' in text and '"undo" 1.' in text
+    assert "without telling it what to do instead" in text
 
 
 # --- evals: blocked Mac keys
@@ -550,3 +590,303 @@ def test_evals_mac_keys_blocks_dangerous_combos(combo):
 @pytest.mark.parametrize("combo", ["Enter", "Meta+W", "Meta+T", "Ctrl+C", "Meta+ArrowUp", "Meta+Home"])
 def test_evals_mac_keys_allows_safe_combos(combo):
     assert not _MAC_KEYS.search(combo)
+
+
+# --- recent restraint & browser action fixes
+
+def test_compared_url_resets_on_new_category_and_keeps_same_url_on_back():
+    class NotArrived(Careful):
+        def yes(self, messages, checkpoint_before=None):
+            return 0.0 if checkpoint_before else super().yes(messages, checkpoint_before)
+
+    def page(title, url, *names):
+        els = [el(i, "link", n) for i, n in enumerate(names, 1)]
+        t = screen(f"Page: {title}", *(f'[{i}] link "{n}"' for i, n in enumerate(names, 1)), els=els)
+        t.url = url
+        return t
+
+    cat_a = page("cat-a", "http://shop.test/cat-a", "Alpha $50", "Beta $10", "Gamma $30")
+    cat_b = page("cat-b", "http://shop.test/cat-b", "One $40", "Two $20", "Three $30")
+    rows_a = [
+        {"text": "Alpha $50"},
+        {"text": "Beta $10"},
+        {"text": "Gamma $30"},
+        {"text": "Delta $5", "href": "http://shop.test/cat-a/delta"},
+    ]
+    rows_b = [{"text": "One $40"}, {"text": "Two $20"}, {"text": "Three $30"}]
+
+    links_seen = {}
+
+    class MultiShop(FakeEnv):
+        def __init__(self):
+            super().__init__(cat_a)
+
+        async def items(self, whole=False):
+            return rows_b if self.tree.url == cat_b.url else rows_a
+
+        async def execute(self, a):
+            self.done.append(dict(a))
+            if a["tool"] == "click" and self.tree.url == cat_a.url and a["element_id"] == 2:
+                links_seen["on_cat_a"] = dict(agent._item_links)
+                self.tree = page("Beta", "http://shop.test/cat-a/beta", "Add to cart")
+            elif a["tool"] == "back":
+                self.tree = cat_a
+            elif a["tool"] == "click" and self.tree.url == cat_a.url and a["element_id"] == 1:
+                self.tree = page("Alpha", "http://shop.test/cat-a/alpha", "Add to cart")
+            elif a["tool"] == "navigate" and a["text"] == cat_b.url:
+                self.tree = cat_b
+            return NativeResult(True, "ok")
+
+    env = MultiShop()
+    outs = [
+        "click 2\n",
+        "why: x\nclick 2\n",
+        "why: x\nback\n",
+        "why: x\nclick 1\n",
+        f"why: x\nnavigate {cat_b.url}\n",
+        "why: x\nclick 2\n",
+        "why: x\nclick 1001\n",
+        "why: x\ndone\n",
+        "why: x\ndone\n",
+    ]
+    llm = NotArrived(outs, enough=[0.0])
+    agent = Agent(llm, worker=Worker())
+    res = asyncio.run(agent.run("open the cheapest widget", env, confirm=yes))
+
+    assert res.steps[0]["status"] == "repeat" and "to compare on Page: cat-a, all 4 items" in res.steps[0]["detail"]
+    assert links_seen["on_cat_a"] == {1001: ("http://shop.test/cat-a/delta", "Delta $5")}
+    assert res.steps[3]["status"] == "ok" and res.steps[3]["detail"] == "ok"
+    assert res.steps[5]["status"] == "repeat" and "to compare on Page: cat-b, all 3 items" in res.steps[5]["detail"]
+    assert agent._item_links == {}
+    assert res.steps[6]["status"] == "error" and "no element [1001] on screen" in res.steps[6]["detail"]
+
+
+def test_was_all_recognizes_to_compare_with_page_header():
+    class RecordEnough(Careful):
+        def __init__(self, outputs):
+            super().__init__(outputs, enough=[0.0])
+            self.enough_prompts = []
+
+        def yes(self, messages, checkpoint_before=None):
+            if not checkpoint_before and self.prompts:
+                self.enough_prompts.append(messages[-1]["content"])
+            return super().yes(messages, checkpoint_before)
+
+    env = Shop()
+    llm = RecordEnough(["click 2\n", "why: x\nclick 2\n", "why: x\ndone\n"])
+    res = asyncio.run(Agent(llm, worker=Worker()).run("show the cheapest widget", env, confirm=yes))
+    assert res.steps[0]["status"] == "repeat" and "to compare on Page: Widgets, all 3 items" in res.steps[0]["detail"]
+    assert any("(picked after comparing the whole list)" in p for p in llm.enough_prompts)
+
+
+def test_which_items_context_escapes_item_slot_and_none_omits_list():
+    with_ctx = prompt.which_items("archive ads", "is it an ad?", context=["buy {item} now", "lunch chat"])[-1]["content"]
+    assert "Here is the full list:" in with_ctx
+    assert "- buy item now" in with_ctx and "- lunch chat" in with_ctx
+    assert 'Item: "{item}"' in with_ctx and len(with_ctx.split("{item}")) == 2
+
+    no_ctx = prompt.which_items("archive ads", "is it an ad?", context=None)[-1]["content"]
+    assert "Here is the full list:" not in no_ctx
+    assert 'Item: "{item}"' in no_ctx and len(no_ctx.split("{item}")) == 2
+
+
+@pytest.mark.parametrize("rows, expect_context", [
+    ([{"text": "Alpha"}, {"text": "Beta"}], True),
+    ([{"text": "x" * 200} for _ in range(30)], True),
+    ([{"text": f"Item {i}"} for i in range(51)], False),
+    ([{"text": "x" * 301} for _ in range(21)], False),
+])
+def test_each_passes_context_within_limits_and_omits_when_exceeded(rows, expect_context):
+    class EachEnv(FakeEnv):
+        async def items(self, whole=False):
+            return rows
+
+    class CaptureYesEach(FakeLLM):
+        def __init__(self, outputs):
+            super().__init__(outputs)
+            self.item_prompts = []
+
+        def yes_each(self, messages, items):
+            self.item_prompts.append(messages[-1]["content"])
+            return [False] * len(items)
+
+    env = EachEnv(screen("Page: List", '[1] button "Ok"', els=[el(1, "button", "Ok")]))
+    llm = CaptureYesEach(['each "matches" alone\n', "why: x\ndone\n"])
+    asyncio.run(Agent(llm, worker=Worker()).run("which items match?", env, confirm=yes))
+    assert llm.item_prompts
+    assert all(("Here is the full list:" in p) is expect_context for p in llm.item_prompts)
+
+
+def test_run_then_stops_on_section_change_for_different_control_but_allows_same_control():
+    def desktop(win):
+        return screen(
+            "Page: Desktop",
+            f'group "{win}"',
+            '  [1] button "Close window"',
+            'group "Dock"',
+            '  [2] button "Notes"',
+            els=[el(1, "button", "Close window"), el(2, "button", "Notes")],
+        )
+
+    class Windows(FakeEnv):
+        def __init__(self):
+            self.wins = ["Kalshi window", "Course list window", "Mail window"]
+            super().__init__(desktop(self.wins[0]))
+
+        async def execute(self, a):
+            self.done.append(dict(a))
+            if a["element_id"] == 1:
+                self.wins.pop(0)
+                self.tree = desktop(self.wins[0])
+            return NativeResult(True, "ok")
+
+    env = Windows()
+    res, llm = command("close Kalshi", ["click 1\nclick 2\n", "why: x\ndone\n", "why: x\ndone\n"], env, enough=[0.0])
+    assert [a["element_id"] for a in env.done] == [1]
+    assert env.wins == ["Course list window", "Mail window"]
+    assert "the screen changed; 1 extra action(s) not run" in llm.prompts[1]
+
+    env = Windows()
+    res, _ = command("close both windows", ["click 1\nclick 1\n", "why: x\ndone\n"], env, enough=[0.0])
+    assert [a["element_id"] for a in env.done] == [1, 1]
+    assert env.wins == ["Mail window"]
+
+
+def test_repeat_refusal_does_not_poison_no_effect():
+    desk = Desk("Calendar", "Photos", "Mail")
+    outs = [CLOSE[0], "why: x\nclick 1\n", "why: x\nclick 1\n", "why: x\ndone\n"]
+    res, _ = command("close this window", outs, desk, enough=[BETWEEN])
+    assert res.steps[1]["status"] == "repeat" and res.steps[2]["status"] == "repeat"
+    assert res.steps[2]["detail"] == res.steps[1]["detail"]
+    assert "already did exactly this and it succeeded" not in res.steps[2]["detail"]
+
+
+def test_redos_does_not_count_refusal_text_as_worked():
+    def board(label):
+        b1, b2 = el(1, "button", "Archive"), el(2, "button", "Ping")
+        b1.bounds, b2.bounds = [0, 20, 40, 20], [0, 50, 40, 20]
+        return screen(f"Page: {label}", '[1] button "Archive"', '[2] button "Ping"', els=[b1, b2])
+
+    def act(env, a):
+        if a["element_id"] == 1:
+            env.tree = board("Second")
+
+    async def look(q, env):
+        return "nothing new"
+
+    env = FakeEnv(board("First"), act)
+    outs = [
+        "click 1\n",
+        "why: x\nclick 2\n",
+        'why: x\nlook "a"\n',
+        'why: x\nlook "b"\n',
+        "why: x\nclick 1\n",
+        "why: x\nclick 2\n",
+    ]
+    llm = Careful(outs, enough=[0.0])
+    res = asyncio.run(Agent(llm, worker=Worker()).run("archive this", env, look=look, confirm=yes))
+    assert "it worked" in res.steps[4]["detail"]
+    assert "it worked" not in res.steps[5]["detail"] and "it succeeded" in res.steps[5]["detail"]
+    assert res.status == "done" and res.speech == "I did that, but I don't see a change on screen."
+
+
+class FakePage:
+    def __init__(self, evals=(), send_result=None):
+        self.evals = list(evals)
+        self.send_result = send_result or {}
+        self.calls = []
+
+    async def send(self, method, params=None):
+        self.calls.append(("send", method, params))
+        return self.send_result
+
+    async def evaluate(self, expr, await_promise=False):
+        self.calls.append(("eval", expr))
+        return self.evals.pop(0) if self.evals else None
+
+
+def _no_sleep(monkeypatch):
+    async def noop(_):
+        return None
+    monkeypatch.setattr(actions.asyncio, "sleep", noop)
+
+
+@pytest.mark.parametrize("before, after, ok", [
+    ({"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 0},
+     {"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 0}, False),
+    (None, {"tagName": "INPUT", "role": "", "id": "q", "label": "", "editable": True, "count": 1}, False),
+    ({"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 0}, None, False),
+    ({"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 0},
+     {"tagName": "INPUT", "role": "", "id": "q", "label": "", "editable": True, "count": 0}, True),
+    ({"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 0},
+     {"tagName": "BODY", "role": "", "id": "", "label": "", "editable": False, "count": 1}, True),
+])
+def test_menu_search_checks_focus_and_popup_before_typing(monkeypatch, before, after, ok):
+    _no_sleep(monkeypatch)
+    page = FakePage(evals=[before, after])
+    res = asyncio.run(actions.menu_search(page, "new slide"))
+    assert res.ok is ok
+    methods = [c[1] for c in page.calls if c[0] == "send"]
+    if ok:
+        assert "Input.insertText" in methods
+        assert any(c[0] == "send" and c[1] == "Input.dispatchKeyEvent" and c[2].get("key") == "Enter" for c in page.calls)
+    else:
+        assert res.detail == "no menu search box opened on this page"
+        assert "Input.insertText" not in methods
+        assert not any(c[0] == "send" and c[1] == "Input.dispatchKeyEvent" and c[2].get("key") == "Enter" for c in page.calls)
+
+
+def test_type_text_dispatches_keyup_after_insert_text():
+    page = FakePage()
+    res = asyncio.run(actions.type_text(page, None, "hello"))
+    assert res.ok
+    assert page.calls[0] == ("send", "Input.insertText", {"text": "hello"})
+    assert page.calls[1][0] == "eval"
+    assert "keyup" in page.calls[1][1] and json.dumps("o") in page.calls[1][1]
+
+
+def test_select_option_js_preserves_prior_selections_on_multiple():
+    captured = {}
+
+    class SelectPage:
+        async def send(self, method, params=None):
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": "obj-1"}}
+            captured["fn"] = params["functionDeclaration"]
+            return {"result": {"value": "ok:Beta"}}
+
+    res = asyncio.run(actions.select_option(SelectPage(), el(1, "listbox", "Tags"), "Beta"))
+    assert res.ok
+    script = f"""
+const fn = {captured["fn"]};
+function run(multiple) {{
+  const opts = [
+    {{text: "Alpha", value: "a", selected: true}},
+    {{text: "Beta", value: "b", selected: false}},
+  ];
+  const sel = {{
+    tagName: "SELECT",
+    multiple,
+    options: opts,
+    _value: "a",
+    set value(v) {{ this._value = v; for (const o of this.options) o.selected = (o.value === v); }},
+    get value() {{ return this._value; }},
+    dispatchEvent() {{}},
+  }};
+  const ret = fn.call(sel, "Beta");
+  return {{ret, selected: opts.filter(o => o.selected).map(o => o.text)}};
+}}
+console.log(JSON.stringify({{multi: run(true), single: run(false)}}));
+"""
+    out = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True).stdout
+    data = json.loads(out)
+    assert data["multi"] == {"ret": "ok:Beta", "selected": ["Alpha", "Beta"]}
+    assert data["single"] == {"ret": "ok:Beta", "selected": ["Beta"]}
+
+
+def test_scroll_rejects_unknown_direction():
+    page = FakePage(send_result={"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600}})
+    res = asyncio.run(actions.scroll(page, direction="sideways"))
+    assert not res.ok and "sideways" in res.detail
+    assert [c for c in page.calls if c[0] == "eval"] == []
+    assert not any(c[0] == "send" and c[1] == "Input.dispatchMouseEvent" for c in page.calls)

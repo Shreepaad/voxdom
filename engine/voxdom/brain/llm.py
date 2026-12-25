@@ -144,7 +144,7 @@ class LLM:
         early, when nobody needs it any more; what was read until then is kept.
         """
         full = self.render(messages)
-        head = full[: full.index(self.SENTINEL)]
+        head = full[: full.rindex(self.SENTINEL)]
         nl = head.rfind("\n")
         if nl < 0:
             return 0

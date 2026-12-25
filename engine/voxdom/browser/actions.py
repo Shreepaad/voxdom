@@ -309,6 +309,16 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
         await press_key(page, "Backspace")
     if text:
         await page.send("Input.insertText", {"text": text})
+        last_key = "Enter" if text[-1] in ("\n", "\r") else text[-1]
+        try:
+            await page.evaluate(
+                "(() => { const a = document.activeElement;"
+                " if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable"
+                " || a.getAttribute('role') === 'combobox'))"
+                f" a.dispatchEvent(new KeyboardEvent('keyup', {{key: {json.dumps(last_key)}, bubbles: true, composed: true}})); }})()"
+            )
+        except CDPError:
+            pass
     if submit:
         await press_key(page, "Enter")
         note += " and pressed Enter" + (await _after_submit(page, el) if el is not None else "")
@@ -404,7 +414,8 @@ async def select_option(page: Page, el: Element, option: str) -> ActionResult:
             const o = opts.find(o => o.text.trim().toLowerCase() === w)
                    || opts.find(o => o.text.toLowerCase().includes(w));
             if (!o) return 'no-match';
-            this.value = o.value;
+            if (this.multiple) o.selected = true;
+            else this.value = o.value;
             this.dispatchEvent(new Event('input', {bubbles: true}));
             this.dispatchEvent(new Event('change', {bubbles: true}));
             return 'ok:' + o.text;
@@ -482,6 +493,8 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
         dy = -dy
     elif direction in ("left", "right"):
         dx, dy = (vp["clientWidth"] * amount) * (1 if direction == "right" else -1), 0.0
+    elif direction != "down":
+        return ActionResult(False, f"unknown scroll direction {direction!r}")
     # Scroll the scrollable area under the point directly: instant, no animation to wait for.
     try:
         moved = await page.evaluate(SCROLL_JS % (x, y, dx, dy))
@@ -664,7 +677,9 @@ FIND_JS = """((q, onScreenFirst) => {""" + STARTS_JS + """
                    : el.closest("a,button,[role=button],[role=tab],summary,label") ? 1 : 0;
         // A choice in a list that is open now, before the same word in closed lists and elsewhere.
         const list = el.closest("[role=listbox],ul,ol"), box = list && list.getBoundingClientRect();
-        const open = box && box.height && a !== document.body && list.scrollHeight > list.clientHeight + 1
+        const scrollable = list && (list.getAttribute("role") === "listbox" || list.scrollHeight > list.clientHeight + 1
+            || /^(auto|scroll)$/.test(getComputedStyle(list).overflowY));
+        const open = box && box.height && a !== document.body && scrollable
             && seen(list) && Math.abs(box.top - a.getBoundingClientRect().bottom) < 120 ? 50 : 0;
         const score = open + (t === Q ? 3 : word.test(t) ? 2 : 1) * 3 + kind + (onScreenFirst && seen(el) ? 100 : 0);
         if (score > bestScore) { best = el; bestScore = score; }
@@ -713,10 +728,39 @@ async def go_back(page: Page) -> ActionResult:
     return ActionResult(True, "went back")
 
 
+MENU_SEARCH_STATE_JS = """(() => {
+    const a = document.activeElement;
+    const tagName = a && a.tagName ? a.tagName.toUpperCase() : "";
+    const role = a && a.getAttribute ? (a.getAttribute("role") || "").toLowerCase() : "";
+    const editable = !!(a && (tagName === "INPUT" || tagName === "TEXTAREA" || a.isContentEditable || role === "combobox"));
+    const count = [...document.querySelectorAll(
+        "[role=menu],[role=listbox],[role=combobox],[role=dialog],input,textarea"
+    )].filter(e => e.getClientRects().length > 0).length;
+    return {
+        tagName,
+        role,
+        id: a ? (a.id || "") : "",
+        label: a && a.getAttribute ? (a.getAttribute("aria-label") || "") : "",
+        editable,
+        count,
+    };
+})()"""
+
+
 async def menu_search(page: Page, command: str) -> ActionResult:
     """Google Docs/Slides/Sheets 'Search the menus' (Option+/)."""
+    before = await page.evaluate(MENU_SEARCH_STATE_JS)
     await press_key(page, "Alt+/")
     await asyncio.sleep(0.35)
+    after = await page.evaluate(MENU_SEARCH_STATE_JS)
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return ActionResult(False, "no menu search box opened on this page")
+    before_active = (before.get("tagName"), before.get("role"), before.get("id"), before.get("label"))
+    after_active = (after.get("tagName"), after.get("role"), after.get("id"), after.get("label"))
+    focused_entry = bool(after.get("editable")) and (not before.get("editable") or after_active != before_active)
+    popup_opened = (after.get("count") or 0) > (before.get("count") or 0)
+    if not focused_entry and not popup_opened:
+        return ActionResult(False, "no menu search box opened on this page")
     await page.send("Input.insertText", {"text": command})
     await asyncio.sleep(0.7)
     await press_key(page, "Enter")
