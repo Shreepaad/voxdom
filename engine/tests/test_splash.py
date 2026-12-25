@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from voxdom.brain import llm as L
 from voxdom.brain import splash
 
 
@@ -107,25 +106,14 @@ def test_stop_ends_an_answer_and_a_wait(model):
     answer["hold"].set()
 
 
-def test_splash_only_runs_when_asked_for(tmp_path, monkeypatch):
-    monkeypatch.setenv("VOXDOM_HOME", str(tmp_path))
-    monkeypatch.delenv("VOXDOM_LLM", raising=False)
-    assert L.engine_name() == "mlx"
-    (tmp_path / "config.json").write_text('{"llm": "splash"}')
-    assert L.engine_name() == "splash"
-    monkeypatch.setenv("VOXDOM_LLM", "mlx")
-    assert L.engine_name() == "mlx"
-    assert splash._alive(os.getpid())
-
-
-def test_mlx_takes_over_if_splash_cannot_start(monkeypatch):
+def test_the_engine_uses_splash(monkeypatch):
     import asyncio
 
     from voxdom.ipc import server
 
-    class Mlx:
+    class Fake:
         def __init__(self, model_id):
-            self.model_id = model_id
+            pass
 
         def warm_prefix(self, messages):
             return 0
@@ -133,11 +121,15 @@ def test_mlx_takes_over_if_splash_cannot_start(monkeypatch):
         def stream(self, messages, max_tokens=0):
             return "", None
 
-    def broken(model_id):
-        raise FileNotFoundError("Splash isn't downloaded")
-
-    monkeypatch.setattr(server, "load_llm", broken)
-    monkeypatch.setattr(server, "LLM", Mlx)
+    monkeypatch.setattr(server, "SplashLLM", Fake)
     engine = server.Engine("m", speech=False, vision=False)
     asyncio.run(engine.load())
-    assert isinstance(engine.llm, Mlx) and engine.ready.is_set()
+    assert isinstance(engine.llm, Fake) and engine.ready.is_set()
+
+
+def test_a_missing_splash_says_what_to_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(splash, "DIR", tmp_path)
+    m = splash.SplashLLM.__new__(splash.SplashLLM)
+    with pytest.raises(FileNotFoundError, match="get-splash.sh"):
+        m._start_server()
+    assert splash._alive(os.getpid())

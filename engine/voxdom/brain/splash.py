@@ -1,7 +1,6 @@
 """The same LLM interface as llm.py, with Splash (github.com/incoai/splash) running the model.
 
-Optional: scripts/get-splash.sh downloads it, then "llm": "splash" in ~/.voxdom/config.json (or
-VOXDOM_LLM=splash) turns it on. Splash is a separate program that Voxdom starts and stops. It
+scripts/get-splash.sh downloads it. Splash is a separate program that Voxdom starts and stops. It
 listens on a socket file only this user can open, and keeps nothing on disk.
 
 Splash keeps the state of the model at the end of every prompt it was sent, so what llm.py does

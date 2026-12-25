@@ -1,6 +1,6 @@
 # Voxdom
 
-A local voice copilot for macOS. Hold Right Option, say what you want, and it acts in the app in front of you. It works in native Mac apps through the Accessibility API and in Chrome through the DevTools Protocol. Everything runs on-device with MLX.
+A local voice copilot for macOS. Hold Right Option, say what you want, and it acts in the app in front of you. It works in native Mac apps through the Accessibility API and in Chrome through the DevTools Protocol. Everything runs on-device: [Splash](https://github.com/incoai/splash) runs the main model, MLX the vision model.
 
 > **Experimental. It controls your computer.** Voxdom clicks, types, sends messages and closes things in your real apps and accounts, and it sometimes gets things wrong. It asks before actions it recognises as risky, but don't rely on that to catch everything. Watch what it does, press **Esc** to stop it, and use it at your own risk.
 
@@ -76,8 +76,7 @@ cd ../daemon && swift build
 ```
 
 Environment variables:
-- `VOXDOM_MODEL` (default `mlx-community/Qwen3.6-35B-A3B-4bit`, ~21 GB; `mlx-community/Qwen3.5-4B-4bit` uses ~4 GB)
-- `VOXDOM_LLM=splash` (or `"llm": "splash"` in `~/.voxdom/config.json`): run the same model with [Splash](https://github.com/incoai/splash) instead of MLX. Optional and faster; get it first with `./scripts/get-splash.sh`. If it can't start, MLX is used.
+- `VOXDOM_MODEL` (default `mlx-community/Qwen3.6-35B-A3B-4bit`, ~24 GB; another model also needs its own Splash draft model)
 
 ## Privacy
 

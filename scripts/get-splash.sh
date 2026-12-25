@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Download Splash, an optional and faster way to run Voxdom's model (about 1.4 GB with its draft
+# Download Splash, the program that runs Voxdom's model (about 1.4 GB with its draft
 # model), to ~/.voxdom/splash. Nothing is installed: delete that folder to remove it.
-# Then set "llm": "splash" in ~/.voxdom/config.json and restart Voxdom.
+# scripts/install.sh runs this too.
 set -euo pipefail
 VERSION=1.9.1   # also in engine/voxdom/brain/splash.py; splash_addon.py uses names inside it
 SHA=67166819ab453bf2ffa222d77ff50bfbe1e08e7b7c54a100a3606fe1c158df94

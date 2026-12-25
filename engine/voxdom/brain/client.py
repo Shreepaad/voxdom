@@ -51,10 +51,11 @@ async def cmd_ask(args) -> int:
 async def _ask_local(request: str, args) -> int:
     from ..browser.session import BrowserSession
     from .agent import Agent
-    from .llm import DEFAULT_MODEL, MLXWorker, load_llm
+    from .llm import DEFAULT_MODEL, MLXWorker
+    from .splash import SplashLLM
 
     worker = MLXWorker.get()
-    llm = await asyncio.wrap_future(worker.submit(load_llm, args.model or DEFAULT_MODEL))
+    llm = await asyncio.wrap_future(worker.submit(SplashLLM, args.model or DEFAULT_MODEL))
     agent = Agent(llm, worker=worker)
     await agent.warm()
     env = await BrowserSession.connect()

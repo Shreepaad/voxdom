@@ -6,7 +6,7 @@ Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 
 
 | What | Used for | Where | Size |
 |---|---|---|---|
-| Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, MLX) | Hugging Face cache, see below | ~20 GB |
+| Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, Splash) | Hugging Face cache, see below | ~20 GB |
 | Qwen3.5-4B 4-bit (`mlx-community/Qwen3.5-4B-4bit`) | vision (screenshots), loaded on first use | Hugging Face cache | ~2.5 GB |
 | Kokoro-82M, Core ML (FluidAudio, legacy chain) | spoken replies, **Neural Engine**, in the app | `~/.cache/fluidaudio/Models/kokoro-82m-coreml/ANE` (+ `…/Models/kokoro`, 15 MB) | 128 MB |
 | Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | **not used any more** (old GPU voice path, removed 2026-12-21); safe to delete | Hugging Face cache | ~0.3 GB |
@@ -31,7 +31,7 @@ Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Re
 | Engine install (Python venv + code) | `~/.voxdom/engine` | ~1 GB |
 | Logs and step traces (timings, no screen text) | `~/.voxdom/logs` | small |
 | Settings | `~/.voxdom/config.json` | — |
-| Splash 1.9.1 and its draft model (`incoai/Qwen3.6-35B-A3B-DFlash2`): optional, runs the same model file faster. `scripts/get-splash.sh` gets it, `"llm": "splash"` in the settings turns it on, deleting the folder removes it | `~/.voxdom/splash` | ~1.4 GB |
+| Splash 1.9.1 and its draft model (`incoai/Qwen3.6-35B-A3B-DFlash2`): runs the agent's model. `scripts/get-splash.sh` gets it (`install.sh` runs that) | `~/.voxdom/splash` | ~1.4 GB |
 | Test browser profile (`scripts/chrome-debug.sh --headless`) | `~/.voxdom/chrome-eval` | ~850 MB |
 | Everyday debug browser profile (`scripts/chrome-debug.sh`) | `~/.voxdom/chrome-profile` | not created yet |
 | The app | `~/Applications/Voxdom.app` | — |

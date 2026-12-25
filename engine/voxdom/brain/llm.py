@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
-import json
 import os
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
 DEFAULT_MODEL = os.environ.get("VOXDOM_MODEL", "mlx-community/Qwen3.6-35B-A3B-4bit")
@@ -263,6 +261,11 @@ class LLM:
         p = st.marks.get("first_p", 1.0)
         return p if out.strip().lower() == "yes" else 1 - p
 
+    def choose(self, messages: list[dict], options: tuple[str, ...]) -> tuple[str, float]:
+        """Which of the options (one token each) it answers with, and how likely that is."""
+        out, st = self.stream(messages, max_tokens=1, first_words=options)
+        return out.strip(), st.marks.get("first_p", 1.0)
+
     def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
         """The same yes/no question about each item (written where `slot` is in the last message).
         What comes before the item is read once. Each is asked on its own: answered in one long
@@ -352,21 +355,3 @@ class LLM:
             if last is not None:
                 st.gen_tokens = last.generation_tokens
             return "".join(out), st
-
-
-def load_llm(model_id: str = DEFAULT_MODEL) -> LLM:
-    """The model, run by MLX in this process, or by Splash if VOXDOM_LLM or "llm" in config.json says so."""
-    if engine_name() != "splash":
-        return LLM(model_id)
-    from .splash import SplashLLM
-    return SplashLLM(model_id)
-
-
-def engine_name() -> str:
-    if name := os.environ.get("VOXDOM_LLM"):
-        return name
-    try:
-        config = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "config.json"
-        return json.loads(config.read_text()).get("llm") or "mlx"
-    except (OSError, ValueError, AttributeError):
-        return "mlx"

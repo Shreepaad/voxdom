@@ -16,8 +16,9 @@ import traceback
 
 from ..brain import dictation, prompt
 from ..brain.agent import Agent
-from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker, load_llm
+from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
+from ..brain.splash import SplashLLM
 from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
 from ..browser.session import BrowserSession
@@ -97,14 +98,10 @@ class Engine:
 
     async def load(self) -> None:
         t0 = time.perf_counter()
-        try:
-            self.llm = await self._mlx(load_llm, self.model_id)
-        except Exception as e:  # noqa: BLE001
-            log.warning("%s: %s; running the model with MLX instead", type(e).__name__, e)
-            self.llm = await self._mlx(LLM, self.model_id)
+        self.llm = await self._mlx(SplashLLM, self.model_id)
         self.agent = Agent(self.llm, worker=self.worker)
         await self.agent.warm()
-        log.info("LLM %s (%s) ready in %.1fs", self.model_id, type(self.llm).__name__, time.perf_counter() - t0)
+        log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
         if self.vision_enabled:
             from ..vision.vlm import Vision
             self.vision = Vision(self.worker)  # loads lazily on first use
@@ -648,6 +645,11 @@ async def cmd_engine(args) -> int:
         if SOCKET_PATH.exists():
             SOCKET_PATH.unlink()
         os._exit(0)  # model loading runs on a worker thread that can't be interrupted
+    if e := loading.exception():
+        log.error("couldn't load the model: %s: %s", type(e).__name__, e)
+        if SOCKET_PATH.exists():
+            SOCKET_PATH.unlink()
+        os._exit(1)
     log.info("engine ready")
     await stop.wait()
     watcher.cancel()

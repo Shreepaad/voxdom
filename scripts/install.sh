@@ -28,6 +28,8 @@ APP_DEST="$HOME/Applications/Voxdom.app"
 BUNDLE_ID="dev.voxdom.daemon"
 
 install_engine() {
+  echo "==> Splash (runs the model)"
+  "$ROOT/scripts/get-splash.sh"
   echo "==> engine → $ENGINE_ENV"
   UV_PROJECT_ENVIRONMENT="$ENGINE_ENV" uv sync --project "$ROOT/engine" --frozen --no-dev --no-editable --reinstall-package voxdom --quiet
   mkdir -p "$HOME_DIR/logs" "$HOME_DIR/state"
