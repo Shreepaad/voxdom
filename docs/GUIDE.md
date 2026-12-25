@@ -66,6 +66,9 @@ Each of these targets a known weak spot. If one goes wrong, the trace shows why 
   debug Chrome (port 9222) and prints each step.
 - `uv run voxdom dump` prints exactly what the model sees for the current tab.
 - `uv run voxdom eval` runs the test tasks against the local test sites (`eval/sites`) and prints pass/fail and time.
+  `--repeat 3` runs each task three times and names the unsteady ones. Every whole run adds a line to `bench/scores.jsonl`
+  (counts and task ids only); `uv run voxdom eval --compare` shows what was lost and won since the run before it with the
+  same task files, `--compare 3 7` compares lines 3 and 7, and `--compare f54347d` compares that commit with the last run.
 
 ## Getting the best results
 

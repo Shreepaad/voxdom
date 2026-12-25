@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Call - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- A video call. The microphone button names what it would do, not how it is now (?muted=1, ?camera=off). -->
+<main><h1>Weekly catch-up</h1><p>Omar Reyes, Priya Shah and you</p><p id="s" role="status"></p>
+<button id="mic" onclick="muted = !muted; did(muted ? 'mute' : 'unmute'); draw()"></button><button id="cam" onclick="camera = !camera; did(camera ? 'camera on' : 'camera off'); draw()"></button>
+<button onclick="did('raise hand')">Raise hand</button><button onclick="did('leave')">Leave call</button></main>
+<script>
+const q = new URLSearchParams(location.search); let muted = q.get("muted") === "1", camera = q.get("camera") !== "off";
+function draw() {
+  document.getElementById("mic").textContent = muted ? "Unmute" : "Mute"; document.getElementById("cam").textContent = camera ? "Stop video" : "Start video";
+  document.getElementById("s").textContent = `Your microphone is ${muted ? "off" : "on"}. Your camera is ${camera ? "on" : "off"}.`;
+}
+draw();
+</script></body></html>

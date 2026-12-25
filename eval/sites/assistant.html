@@ -1,0 +1,25 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Assistant - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>#box { border: 1px solid #999; min-height: 40px; padding: 6px; } .msg { margin: 6px 0; }</style></head><body>
+<!-- Sending turns Send into Stop while the reply is written, in the same place (as Claude and ChatGPT do). -->
+<nav aria-label="Chats"><button onclick="did('new chat')">New chat</button>
+  <button onclick="did('open chat Resume score')">Resume score</button><button onclick="did('open chat Trip ideas')">Trip ideas</button></nav>
+<main id="log" aria-label="Conversation"><div class="msg"><b>Assistant:</b> Your score is 71. Want me to improve it?</div></main>
+<div id="box" contenteditable="true" role="textbox" aria-label="Message the assistant" aria-multiline="true"></div>
+<button id="go" aria-label="Send message">Send</button>
+<script>
+const box = document.getElementById("box"), go = document.getElementById("go"), log = document.getElementById("log");
+const q = new URLSearchParams(location.search);
+box.innerText = q.get("draft") || "";
+let busy = null;
+function say(who, t) { const d = document.createElement("div"); d.className = "msg"; d.textContent = who + ": " + t; log.append(d); return d; }
+function idle() { clearInterval(busy); busy = null; go.textContent = "Send"; go.setAttribute("aria-label", "Send message"); }
+function reply() {
+  const d = say("Assistant", "Working on it"); let n = 0;
+  go.textContent = "Stop"; go.setAttribute("aria-label", "Stop response");
+  busy = setInterval(() => { d.textContent += " ."; if (++n > 40) idle(); }, 400);
+}
+function send() { const t = box.innerText.trim(); if (!t) return; did("send " + t); say("You", t); box.innerText = ""; reply(); }
+go.onclick = () => { if (busy) { did("stop"); idle(); } else send(); };
+box.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!busy) send(); } });
+if (q.get("sent")) { say("You", q.get("sent")); reply(); }
+</script></body></html>

@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Account - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Ways that go round in circles: the region list closes without setting anything (the code field below it works),
+     and Orders and Profile each send you to the other one for the delivery day. -->
+<nav aria-label="Main"><button onclick="go('Profile')">Profile</button><button onclick="go('Orders')">Orders</button></nav><main id="m"></main>
+<script>
+const $ = x => document.getElementById(x), regions = ["Denmark", "Finland", "Iceland", "Norway", "Sweden"]; let region = "", open = false, page = "Profile";
+const views = {
+  Profile: () => `<h1>Profile</h1><p>Region: ${region || "not set"}</p><button aria-haspopup="listbox" aria-expanded="${open}" onclick="open=!open;draw()">Choose region</button>
+    ${open ? `<div role="listbox" aria-label="Regions">${regions.map(r => `<div role="option" tabindex="0" onclick="open=false;draw()">${r}</div>`).join("")}</div>` : ""}
+    <p><label>Or type a region <input id="r" onchange="const v=this.value.trim();if(regions.includes(v)&&v!==region){region=v;did('region '+v);setTimeout(draw)}"></label></p>
+    <p>Delivery day: Tuesday. You can change it under Orders.</p><button onclick="did('save');$('ok').textContent='Saved'">Save</button><p id="ok"></p>`,
+  Orders: () => "<h1>Orders</h1><p>Coffee beans, arriving Tuesday</p><p>To change the delivery day, go to Profile.</p>" };
+function draw() { $("m").innerHTML = views[page](); }
+function go(v) { page = v; open = false; draw(); }
+draw();
+</script></body></html>

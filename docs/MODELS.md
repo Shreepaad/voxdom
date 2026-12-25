@@ -6,7 +6,7 @@ Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 
 
 | What | Used for | Where | Size |
 |---|---|---|---|
-| Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, MLX) | Hugging Face cache, see below | ~20 GB |
+| Qwen3.6-35B-A3B 4-bit (`mlx-community/Qwen3.6-35B-A3B-4bit`) | the agent's model (GPU, Splash) | Hugging Face cache, see below | ~20 GB |
 | Qwen3.5-4B 4-bit (`mlx-community/Qwen3.5-4B-4bit`) | vision (screenshots), loaded on first use | Hugging Face cache | ~2.5 GB |
 | Kokoro-82M, Core ML (FluidAudio, legacy chain) | spoken replies, **Neural Engine**, in the app | `~/.cache/fluidaudio/Models/kokoro-82m-coreml/ANE` (+ `…/Models/kokoro`, 15 MB) | 128 MB |
 | Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | **not used any more** (old GPU voice path, removed 2026-12-21); safe to delete | Hugging Face cache | ~0.3 GB |
@@ -19,7 +19,8 @@ links; the weights themselves are in the shared store `~/.cache/huggingface/hub/
 `hf cache rm model/<name>` (removing only its `models--…` folder leaves the weights behind).
 
 Deleted after testing (no longer on disk): Nex-N2.5-mini, Holo4, Ornith 1.5, Nemotron 3.5 Lightning, GLM-4.7-Flash, Muse Glimmer 1.5
-(`bench/model-comparison-2026-12-21.md`), Agents-A1, Qwen4 (and its SSD lookup table),
+(`bench/model-comparison-2026-12-21.md`), Agents-A1, Qwen4 (and its SSD lookup table;
+again on Splash, with Agent-Venus-35BA3B: `bench/splash-2026-12-24.md`),
 Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Results: `bench/model-comparison-2026-12-18.md`,
 `bench/stt/RESULTS.md`, `bench/tts/RESULTS.md`.
 
@@ -30,6 +31,7 @@ Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Re
 | Engine install (Python venv + code) | `~/.voxdom/engine` | ~1 GB |
 | Logs and step traces (timings, no screen text) | `~/.voxdom/logs` | small |
 | Settings | `~/.voxdom/config.json` | — |
+| Splash 1.9.1 and its draft model (`incoai/Qwen3.6-35B-A3B-DFlash2`): runs the agent's model. `scripts/get-splash.sh` gets it (`install.sh` runs that) | `~/.voxdom/splash` | ~1.4 GB |
 | Test browser profile (`scripts/chrome-debug.sh --headless`) | `~/.voxdom/chrome-eval` | ~850 MB |
 | Everyday debug browser profile (`scripts/chrome-debug.sh`) | `~/.voxdom/chrome-profile` | not created yet |
 | The app | `~/Applications/Voxdom.app` | — |

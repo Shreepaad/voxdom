@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Files - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Files with nearly the same name. Opening one shows it, with a way back. -->
+<main id="m"></main>
+<script>
+const files = [["Budget 2025", "40 KB"], ["Budget 2026 (copy)", "52 KB"], ["Budget 2026", "61 KB"], ["Meeting notes May 30", "12 KB"], ["Meeting notes May 3", "9 KB"], ["Holiday photos", "840 MB"]];
+const m = document.getElementById("m");
+function list() { m.innerHTML = `<h1>Files</h1><table aria-label="Files">${files.map(([n, s], i) => `<tr class="row"><td><a href="#" onclick="show(${i});return false">${n}</a></td>
+  <td>${s}</td><td><button aria-label="Delete ${n}" onclick="did('delete ${n}')">Delete</button></td></tr>`).join("")}</table>`; }
+function show(i) { did("open " + files[i][0]); m.innerHTML = `<button onclick="did('back'); list()">Back to files</button><h1>${files[i][0]}</h1><p>This file is open.</p>`; }
+list();
+</script></body></html>

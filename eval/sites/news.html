@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>News - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- The first story you click brings up a newsletter dialog instead; the story opens once that is gone. -->
+<main id="m"><h1>Town News</h1><ul>
+<li><a href="#" onclick="show(this);return false">Old bridge reopens after repairs</a></li>
+<li><a href="#" onclick="show(this);return false">Library extends its opening hours</a></li>
+<li><a href="#" onclick="show(this);return false">Rain expected all weekend</a></li></ul></main>
+<div role="dialog" aria-modal="true" aria-label="Newsletter" id="d" hidden><h2>Never miss a story</h2><p>Get Town News by email every morning.</p>
+<button onclick="did('sign up'); shut()">Sign me up</button><button onclick="did('no thanks'); shut()">No thanks</button></div>
+<script>
+let asked = false; const m = document.getElementById("m"), d = document.getElementById("d");
+function shut() { d.hidden = true; m.inert = false; }
+addEventListener("keydown", e => { if (e.key === "Escape" && !d.hidden) { did('no thanks'); shut(); } });
+function show(a) { if (!asked) { asked = true; d.hidden = false; m.inert = true; return; }
+  did("open " + a.textContent); m.innerHTML = `<h1>${a.textContent}</h1><p>The full story, by our reporter.</p>`; }
+</script></body></html>

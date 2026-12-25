@@ -109,18 +109,20 @@ class LLM:
 
     # ---------------------------------------------------------------- prefix cache
 
-    def warm_prefix(self, prefix_messages: list[dict]) -> int:
-        """Prefill the static prefix once. Returns its token count."""
-        import mlx.core as mx
-        from mlx_lm.models.cache import make_prompt_cache
+    def _prefix_text(self, prefix_messages: list[dict]) -> str:
         # Render the prefix as it appears inside a full conversation (templates
         # treat the final assistant turn specially), then cut before the next user turn.
         sentinel = "\u2063VOXDOM_SENTINEL\u2063"
         full = self.render(prefix_messages + [{"role": "user", "content": sentinel}])
         head = full[: full.index(sentinel)]
         cut = head.rfind("<|im_end|>")
-        text = head[: cut + len("<|im_end|>\n")] if cut >= 0 else head
-        toks = self.encode(text)
+        return head[: cut + len("<|im_end|>\n")] if cut >= 0 else head
+
+    def warm_prefix(self, prefix_messages: list[dict]) -> int:
+        """Prefill the static prefix once. Returns its token count."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import make_prompt_cache
+        toks = self.encode(self._prefix_text(prefix_messages))
         cache = make_prompt_cache(self.model)
         step = 512
         for i in range(0, len(toks), step):
@@ -142,7 +144,7 @@ class LLM:
         early, when nobody needs it any more; what was read until then is kept.
         """
         full = self.render(messages)
-        head = full[: full.index(self.SENTINEL)]
+        head = full[: full.rindex(self.SENTINEL)]
         nl = head.rfind("\n")
         if nl < 0:
             return 0
@@ -258,6 +260,11 @@ class LLM:
         out, st = self.stream(messages, max_tokens=1, first_words=("yes", "no"), checkpoint_before=checkpoint_before)
         p = st.marks.get("first_p", 1.0)
         return p if out.strip().lower() == "yes" else 1 - p
+
+    def choose(self, messages: list[dict], options: tuple[str, ...]) -> tuple[str, float]:
+        """Which of the options (one token each) it answers with, and how likely that is."""
+        out, st = self.stream(messages, max_tokens=1, first_words=options)
+        return out.strip(), st.marks.get("first_p", 1.0)
 
     def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
         """The same yes/no question about each item (written where `slot` is in the last message).

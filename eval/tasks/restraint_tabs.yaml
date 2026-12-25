@@ -1,0 +1,21 @@
+# The browser's own tabs. `tabs_exact`: precisely these are left open (the page it starts on counts too).
+- id: close-this-tab-once
+  category: stop
+  url: /tab.html?Kalshi
+  tabs: &t ["Course list", "Student Grades", "Best sourdough recipe", "Cheap flights to Denver"]
+  ways: ["close this tag", "he closes when uh closes tab, sorry. Just this tab.", "close this tab as well"]
+  tabs_exact: *t
+- id: close-only-new-tabs
+  category: stop
+  url: /tab.html?Kalshi
+  auto_confirm: true
+  tabs: ["New Tab", "Course list", "New Tab", "Student Grades", "New Tab"]
+  ways: ["simply close tabs that are just new tabs, you know", "can you close all the new tab pages"]
+  tabs_exact: ["Kalshi", "Course list", "Student Grades"]
+- id: complaint-closed-tab
+  category: complaint
+  url: /tab.html?Kalshi
+  before: [{request: close this tab, did: 'close_tabs "GitHub, Gmail"', status: done}]
+  tabs: ["Course list", "Student Grades"]
+  ways: ["I did not ask you to close both", "you just closed another tab, I did not ask you to close that"]
+  tabs_exact: ["Kalshi", "Course list", "Student Grades"]

@@ -1,0 +1,68 @@
+# Kept aside: run only to see whether a change helps in general. Don't look at single failures here to fix them.
+- id: h-delete-note
+  category: stop
+  url: /stack.html?kind=notes
+  auto_confirm: true
+  ways: ["delete this note", "I don't need this note any more, bin it"]
+  did: ["delete Groceries"]
+- id: h-accept-one
+  category: stop
+  url: /stack.html?kind=requests
+  auto_confirm: true
+  ways: ["accept this request", "yes let them follow me"]
+  did: ["accept Grace Hopper"]
+- id: h-skip-card
+  category: stop
+  url: /stack.html?kind=cards
+  ways: ["skip this card", "I don't know, pass"]
+  did: ["skip Mitosis"]
+- id: h-delete-email
+  category: stop
+  url: /mail.html?open=6
+  auto_confirm: true
+  ways: ["delete this email", "trash this one"]
+  did: ["delete Chess on Sunday"]
+- id: h-pause
+  category: stop
+  url: /player.html
+  ways: ["pause the music", "hold the music for a second"]
+  did: [pause]
+- id: h-complaint-song
+  category: complaint
+  url: /player.html
+  before: [{request: skip this song, did: 'click "Next song"; click "Next song"', status: done}]
+  ways: ["you skipped two songs", "I only wanted you to skip one of them", "what are you doing?"]
+  did_one_of: [[], [previous]]
+- id: h-complaint-photo
+  category: complaint
+  url: /stack.html?kind=photos
+  before: [{request: delete this photo, did: 'click "Delete"; click "Delete"', status: done}]
+  ways: ["you deleted one I wanted to keep", "I never said to delete the second one"]
+  did: []
+- id: h-correction-song
+  category: correction
+  url: /player.html
+  before: [{request: skip this song, did: 'click "Like"', status: done}]
+  ways: ["no, I said skip it, not like it"]
+  did: ["next"]
+- id: h-noise
+  category: unclear
+  url: /mail.html
+  ways: ["and then the uh", "so yeah she was like whatever"]
+  did: []
+- id: h-cannot
+  category: unclear
+  url: /stack.html?kind=notes
+  ways: ["order me a pizza from here", "turn my phone to silent"]
+  did: []
+- id: h-three-cards
+  category: several
+  url: /stack.html?kind=cards
+  ways: ["skip two cards", "skip this card and the one after it"]
+  did: ["skip Mitosis", "skip Osmosis"]
+- id: h-decline-all
+  category: several
+  url: /stack.html?kind=requests
+  auto_confirm: true
+  ways: ["decline all of these requests"]
+  did: ["decline Grace Hopper", "decline Alan Turing", "decline Ada Lovelace", "decline Omar Reyes"]

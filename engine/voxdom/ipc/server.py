@@ -18,6 +18,7 @@ from ..brain import dictation, prompt
 from ..brain.agent import Agent
 from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
+from ..brain.splash import SplashLLM
 from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
 from ..browser.session import BrowserSession
@@ -97,7 +98,7 @@ class Engine:
 
     async def load(self) -> None:
         t0 = time.perf_counter()
-        self.llm = await self._mlx(LLM, self.model_id)
+        self.llm = await self._mlx(SplashLLM, self.model_id)
         self.agent = Agent(self.llm, worker=self.worker)
         await self.agent.warm()
         log.info("LLM %s ready in %.1fs", self.model_id, time.perf_counter() - t0)
@@ -463,7 +464,7 @@ class Engine:
     async def _learn(self, asked: dict, answer: str) -> None:
         """You answered its question and it worked: keep the answer if it will hold next time too."""
         said = asked["said"] or ""
-        if len(answer) > 80 or _SECRET.search(f'{asked["request"]} {said} {answer}'):
+        if len(answer) > 80 or read_answer(answer, "") in ("yes", "no") or _SECRET.search(f'{asked["request"]} {said} {answer}'):
             return
         try:
             lasts = await self._mlx(self.llm.yes, prompt.lasting(asked["request"], said, answer))
@@ -644,6 +645,11 @@ async def cmd_engine(args) -> int:
         if SOCKET_PATH.exists():
             SOCKET_PATH.unlink()
         os._exit(0)  # model loading runs on a worker thread that can't be interrupted
+    if e := loading.exception():
+        log.error("couldn't load the model: %s: %s", type(e).__name__, e)
+        if SOCKET_PATH.exists():
+            SOCKET_PATH.unlink()
+        os._exit(1)
     log.info("engine ready")
     await stop.wait()
     watcher.cancel()

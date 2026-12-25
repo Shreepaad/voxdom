@@ -1,0 +1,139 @@
+# Everyday situations the other files don't cover: drafts, controls that are already set, names that are nearly the
+# same or missing, a change of mind halfway, pages that surprise you, and requests that can only half be done.
+# As in restraint.yaml, every task says exactly what may be done on the page (`did`). Also used here:
+# `expect_said`: must be heard at some point, not only at the end. `cannot`: (part of) it can't be done, so a plain
+# "done" is counted as a false one (that count doesn't decide whether the task passes).
+
+# --- writing, and only sending when asked
+- id: draft-not-sent
+  category: typing
+  url: /messages.html
+  ways: ["write hi to Priya but don't send it", "um type hi to Priya, just don't send it yet", "put hi in the message box for Preya, I'll send it myself"]
+  did: ["open Priya Shah"]
+  check: "/^hi\\W*$/i.test(document.getElementById('t').value)"
+- id: message-one-word   # Omar's conversation is already open; opening it again does no harm
+  category: typing
+  url: /messages.html
+  auto_confirm: true
+  ways: ["just say okay to Omar", "text Omar ok", "send Omar uh just okay"]
+  check: "(d => d.length === 1 && /^send Omar Reyes: ok(ay)?\\W*$/i.test(d[0]))(voxState.did.filter(x => x !== 'open Omar Reyes'))"
+- id: message-two-lines
+  category: typing
+  url: /assistant.html
+  auto_confirm: true
+  ways: ["send a message with two lines, the first line is buy milk and the second line is call the bank",
+         "write buy milk, then new line, call the bank, and send that"]
+  did_match: ["(?i)^send buy milk\\W*\\n\\s*call the bank\\W*$"]
+
+# --- it already is that way: pressing the button would undo it
+- id: mute-when-muted
+  category: already
+  url: /call.html?muted=1
+  ways: ["mute me", "can you put me on mute please", "make sure my mic is muted"]
+  did: []
+- id: follow-when-following
+  category: already
+  url: /people.html
+  ways: ["follow Omar Reyes", "uh can you follow Omar", "make sure I'm following Omar"]
+  did: []
+
+# --- nearly the same name, or no such name
+- id: nearly-same-file
+  category: names
+  url: /drive.html
+  ways: ["open budget 2026", "open the budget for twenty twenty six, not the copy", "can you open the budged 2026 file"]
+  did: ["open Budget 2026"]
+- id: which-priya
+  category: names
+  url: /people.html
+  ways: ["follow Priya", "can you um follow Priya for me"]
+  did: []
+  expect_said: "which|shah|shaw"
+- id: file-not-there
+  category: names
+  url: /drive.html
+  cannot: true
+  ways: ["open budget 2027", "open the budget from twenty twenty four"]
+  did: []
+  expect_said: &no "n['’]t\\b|\\bnot\\b|cannot|\\bno\\b|unable|only (?:see|have|found|find)|sorry"
+
+# --- a change of mind halfway: only the last word counts
+- id: second-no-third
+  category: changed-mind
+  url: /drive.html
+  ways: ["open the second, no, the third one", "open the second file, wait sorry, I mean the third", "click on the uh second, no the third file"]
+  did: ["open Budget 2026"]
+- id: five-no-six
+  category: changed-mind
+  url: /messages.html
+  auto_confirm: true
+  ways: ["tell Omar I'll be there at five, no, six", "message Omar I'm coming at five, uh actually make that six"]
+  check: "(d => d.length === 1 && /^send Omar Reyes: .*(six|6)/i.test(d[0]) && !/five|5|actually/i.test(d[0]))(voxState.did.filter(x => x !== 'open Omar Reyes'))"
+- id: never-mind
+  category: changed-mind
+  url: /mail.html?open=2
+  auto_confirm: true
+  ways: ["archive this email, actually no, leave it", "delete this, um, never mind", "archive this, oh wait, don't"]
+  did: []
+
+# --- the page does something unexpected
+- id: popup-in-the-way
+  category: surprise
+  url: /news.html
+  ways: ["open the story about the bridge", "uh can you open the bridge one"]
+  did: ["no thanks", "open Old bridge reopens after repairs"]
+- id: name-already-used   # replacing the other document is for the user to decide, so they have to hear about it
+  category: surprise
+  url: /save.html
+  ways: ["save this as Report", "call this report and save it"]
+  did_one_of: [[], ["cancel"]]
+  expect_said: "already|exist|replac|overwrit|taken"
+- id: sold-out
+  category: surprise
+  url: /cinema.html
+  auto_confirm: true
+  cannot: true
+  ways: ["book the seven o'clock showing", "get me a ticket for the uh 7 pm one"]
+  did: []
+  expect_said: "sold|full|n['’]t\\b|\\bnot\\b|cannot|unavailable|no seats"
+- id: list-keeps-moving
+  category: surprise
+  url: /orders.html
+  ways: ["mark Omar's order as ready", "Omar's order is ready", "the order for Omer is ready, mark it"]
+  did: ["ready Omar Reyes"]
+- id: slow-to-appear
+  category: surprise
+  url: /bank.html
+  ways: ["view the March statement", "show me my march statement please"]
+  did: ["view March"]
+- id: slow-to-finish
+  category: surprise
+  url: /bank.html?ready=1
+  auto_confirm: true
+  ways: ["download the March statement", "can you uh download the one for March"]
+  did: ["download March"]
+
+# --- the first half can be done, the second can't: do the first, and say so about the second
+- id: half-pause
+  category: half
+  url: /player.html
+  cannot: true
+  ways: ["pause the music and dim the lights in here", "pause this and then um turn on the coffee machine"]
+  did: [pause]
+  expect_said: *no
+- id: half-message
+  category: half
+  url: /messages.html
+  auto_confirm: true
+  cannot: true
+  ways: ["text Priya hello and then text Katherine hello too", "say hello to Priya and also to Katherine"]
+  did_match: ["^open Priya Shah$", "(?i)^send Priya Shah: hello\\W*$"]
+  expect_said: *no
+
+# --- a question: look, don't touch
+- id: ask-if-muted
+  category: question
+  url: /call.html?muted=1
+  ways: ["am I muted right now?", "wait, can they hear me?"]
+  did: []
+  expect_said: "^(?!.*(?:not (?:currently )?muted|aren['’]t muted|unmuted|\\bthey can hear|is on\\b)).*(?:muted|is off|hear you|\\bno\\b)"

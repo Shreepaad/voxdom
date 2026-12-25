@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Music - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<main><h1 id="now"></h1><button onclick="step(-1)">Previous song</button><button id="pp" onclick="pp()">Pause</button><button onclick="step(1)">Next song</button>
+<button onclick="did('like ' + songs[i]); this.textContent = 'Liked'">Like</button><h2>Queue</h2><ol id="q"></ol></main>
+<script>
+const songs = ["Blue Lantern", "Paper Boats", "Slow Comet", "Glass Garden", "Northern Line", "Tin Roof"]; let i = 0;
+function draw() { document.getElementById("now").textContent = "Now playing: " + songs[i]; document.getElementById("q").innerHTML = songs.slice(i + 1).map(s => `<li>${s}</li>`).join(""); }
+function step(n) { i = Math.max(0, Math.min(songs.length - 1, i + n)); did(n > 0 ? "next" : "previous"); draw(); }
+function pp() { const b = document.getElementById("pp"), p = b.textContent === "Pause"; did(p ? "pause" : "play"); b.textContent = p ? "Play" : "Pause"; }
+draw();
+</script></body></html>

@@ -6,6 +6,9 @@ Layout (static parts first so their KV cache is computed once):
 """
 from __future__ import annotations
 
+import re
+from datetime import date
+
 from .schema import format_output
 
 SYSTEM = """You are Voxdom, a voice assistant that operates the user's Mac: native apps and web pages. Each turn you see the current screen as a list of elements and you output ONE step: an action, plus optional extra actions on the same screen.
@@ -265,6 +268,9 @@ READS = {"read", "read_tabs", "each"}
 READS_CHARS = 14000   # of text read in earlier steps, kept in the prompt
 
 
+NOTE_CHARS = 240
+
+
 def format_history(history: list[dict]) -> str:
     if not history:
         return "none"
@@ -282,9 +288,12 @@ def format_history(history: list[dict]) -> str:
         a = h["action"]
         desc = a["tool"]
         if a.get("element_id") is not None:
-            desc += f' [{a["element_id"]}]'
+            if not (h.get("elsewhere") and h.get("target")):   # [10] was Details there, here it's Add to cart
+                desc += f' [{a["element_id"]}]'
             if h.get("target"):
                 desc += f' "{h["target"]}"'
+            if h.get("where"):
+                desc += f' under "{h["where"]}"'
         if a.get("text"):
             t = a["text"] if len(a["text"]) < 60 else a["text"][:57] + "..."
             desc += f' "{t}"'
@@ -302,7 +311,8 @@ def format_history(history: list[dict]) -> str:
         if a["tool"] in READS and h.get("detail") and res.startswith("ok"):
             d = h["detail"] if i - 1 in whole else h["detail"][:200] + " …"
             res = f"ok, the text:\n<<<\n{d}\n>>>"
-        out.append(f'{i}. {desc} -> {res}')
+        note = f'\n   your note then: {h["note"][:NOTE_CHARS]}' if h.get("note") else ""
+        out.append(f'{i}. {desc} -> {res}{note}')
     return "\n".join(out)
 
 
@@ -331,10 +341,89 @@ def finished_question(msgs: list[dict]) -> list[dict]:
                              "everything in the request visibly happened? Answer yes or no.")]
 
 
-def which_items(request: str, fits: str) -> list[dict]:
+ASKS, TALKS, SCRAP = KINDS = ("1", "2", "3")
+
+
+def format_step(h: dict, sent: str = "") -> str:
+    """One step for enough_question: what was used and what that did, without element numbers."""
+    a = h["action"]
+    out = " ".join(x for x in (a["tool"], h.get("role") or "", f'"{h["target"]}"' if h.get("target") else "",
+                               f'under "{h["where"]}"' if h.get("where") else "",
+                               f'"{str(a["text"])[:60]}"' if a.get("text") else "",
+                               a.get("do") or "", f'"{a["button"]}"' if a.get("do") and a.get("button") else "") if x)
+    if sent:
+        is_send = a["tool"] == "type_submit" or (a["tool"] == "key" and a.get("text") == "Enter") \
+            or bool(re.search(r"\b(send|submit|post|reply)\b", str(h.get("target") or ""), re.I))
+        verb = f'the message "{sent[:60]}" was sent' if is_send else f'the text "{sent[:60]}" moved out of the field onto the page'
+        return out + f" ({verb})"
+    what = [p for p in h.get("result", "").split("; ")[1:] if p.startswith(("now on", "gone:", "new:", "opened in front", "it was number"))]
+    # Drop routine replacement clutter ("new: Photos window"), but keep dialogs, alerts, and errors.
+    keep_new = lambda p: not p.startswith("new:") or bool(re.search(r"\b(dialog|alertdialog|alert|error)\b", p, re.I))
+    what = [p for p in what if keep_new(p)] or what
+    return out + (" -> " + "; ".join(what) if what else "")
+
+
+def kind_question(request: str, did: str) -> list[dict]:
+    """Is it something to do, or only talk? "I did not ask you to close both" made it close another one.
+    (An earlier wording got 47 of 49 made-up sentences right; this one hasn't been measured.)"""
+    return [{"role": "user", "content": "A voice assistant controls the user's computer. It just did: "
+             f"""{did or "nothing yet"}\nNow the user says: "{request}"\nWhat the user says\n"""
+             "1. asks or tells the assistant to do something now: to do it, undo it, fix it, or find something out\n"
+             "2. only talks about what the assistant did: complains, says it was wrong without telling it what to do "
+             "instead, asks why, or thanks it\n"
+             "3. makes no sense as a request: a scrap of talk, or misheard words\n"
+             'Examples: "no, the second tab" 1. "that was the wrong file" 2. "why did you close that" 2. '
+             '"so then he was" 3. "put it back" 1. "next" 1. "undo" 1. "I did not ask you to do that" 2.\n'
+             'Answer with the number.'}]
+
+
+def wrong_question(request: str, did: str) -> list[dict]:
+    return [{"role": "user", "content": f'A voice assistant just did: {did}\nThe user then says: "{request}"\n'
+             "Is the user saying that this was the wrong one? Answer yes or no."}]
+
+
+def meant_question(heard: str, meant: str) -> list[dict]:
+    return [{"role": "user", "content": "A voice assistant opens apps, websites, pages and folders. Speech recognition often "
+             f'writes another word that sounds like the name of an app or site. It wrote: "{heard}"\nDid the user more '
+             f'likely say "{meant}"? Answer no if what it wrote is a normal thing to ask for. Answer yes or no.'}]
+
+
+def same_person_question(names: list[str], label: str) -> list[dict]:
+    return [{"role": "user", "content": f'A message is for: {", ".join(names)}. The open conversation is called "{label}".\n'
+             "Could that be the same person under another name (a nickname, a short form, a name that was misheard), or a "
+             "group they are in? Answer yes or no."}]
+
+
+def enough_question(request: str, steps: list[str]) -> list[dict]:
+    """Was that all? Asked without the screen: after closing a window the next one is in front, and "close
+    this window" looks like it's still to be done. From what it did alone the model can tell."""
+    return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'
+             + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
+             "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no."}]
+
+
+def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
+    """Would using that again do a part twice? Going back to a page or list for the next part doesn't."""
+    return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'
+             + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
+             f'\nNow it wants to use "{name[:60]}" again. Would that do or undo something a second time that the user '
+             "wanted once? Going to a page, section, list or chat again to do the next part is fine: answer no for "
+             "that. Answer yes or no."}]
+
+
+def which_items(request: str, fits: str, context: list[str] | None = None) -> list[dict]:
     """Asks of one item of a list whether it fits (see LLM.yes_each)."""
+    if context:
+        listing = "Here is the full list:\n" + "\n".join(f"- {c.replace('{item}', 'item')}" for c in context) + "\n\n"
+        return [{"role": "user", "content": listing + f'The user said: "{request}"\nFor that, each item is checked: '
+                 f'{fits}\nCompared with the other items, does the item below clearly fit? Judge strictly by what it '
+                 'is about: answer yes only if it clearly matches; answer no if it is ambiguous, only loosely related, '
+                 'or you are unsure. Answer yes or no.\n'
+                 'Item: "{item}"'}]
     return [{"role": "user", "content": f'The user said: "{request}"\nFor that, each item of a list is checked: '
-             f'{fits}\nDoes the item below fit? Judge by what it is about. Answer yes or no.\nItem: "{{item}}"'}]
+             f'{fits}\nDoes the item below clearly fit? Judge strictly by what it is about: answer yes only if it '
+             'clearly matches; answer no if it is ambiguous, only loosely related, or you are unsure. '
+             'Answer yes or no.\nItem: "{item}"'}]
 
 
 def lasting(request: str, question: str, answer: str) -> list[dict]:
@@ -352,6 +441,7 @@ def which_tabs(request: str, memory: str | None) -> list[dict]:
              'Answer yes or no.\nTab title: "{item}"'}]
 
 
+EARLIER = "Earlier in this conversation (oldest first):"
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
@@ -365,7 +455,10 @@ def checkpoints(text: str) -> list[int]:
     if end <= 0:
         return []
     scr = text.rfind("Screen:\n", 0, end)
-    points = [end]
+    # On later steps the conversation, with the request in it, stands between the screen and the steps. The
+    # screen is read ahead before the request is filled in, so the state has to be saved before both.
+    talk = text.rfind("\n" + EARLIER, max(scr, 0), end)
+    points = [end] if talk < 0 else [talk + 1, end]
     if scr >= 0:
         i = scr + len("Screen:\n")
         while i < end and text.startswith(_STABLE_TOP, i):
@@ -387,6 +480,11 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
         parts.append(f'Selected text: "{sel}"')
     if extra:
         parts.append(extra)
+    if history and memory:
+        # In the order it happened: with the steps first, "no, open the newest one" read as being about
+        # the email it had just opened for that, and it went back.
+        parts += ["", EARLIER, memory, f'- "{request}" -> now: the steps so far']
+        memory = None
     parts += ["", "Steps so far: none" if not history else
               "Steps so far (already done, do not repeat them):\n" + format_history(history)]
     if changes is not None:
@@ -396,8 +494,11 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
                      "screen now (element numbers above are still valid):\n"
                      + changes if changes else "Screen now: the same as the Screen above.")
     # After the screen: they change with every command, and what follows a change is read again.
+    # Today sits after CHECKPOINT ("Steps so far") so a date rollover never invalidates cached screen states.
+    today = date.today()
+    parts.append(f"Today: {today.strftime('%a %b')} {today.day} (times without a date are today)")
     parts += ["", "What the user told you before:", notes] if notes else []
-    parts += ["", "Earlier in this conversation (oldest first):", memory] if memory else []
+    parts += ["", EARLIER, memory] if memory else []
     parts.append(f"Request: {request}")
     # After the request, so the screen read while the user talks can still be used.
     parts += [f'(speech recognition heard "{h}", which sounds like "{n}" on this screen)' for h, n in heard]
