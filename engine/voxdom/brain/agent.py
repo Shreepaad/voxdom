@@ -113,11 +113,12 @@ class Agent:
         t_start = time.perf_counter()
         errors = 0
         blocked = 0
-        repeats = resends = redos = already = 0
+        repeats = resends = redos = already = refusals = 0
         tree = None
         self._worked: dict[tuple, int] = {}         # action -> step number where it succeeded
         self._read_left = ""                        # the unread rest of the last read
         self._amb_warned: set = set()
+        self._not_named_warned: set = set()
         self._view = ScreenView()                   # whole screen, or earlier screen + changes
         self._sent: dict[str, int] = {}             # text already sent this command -> step
         self._sent_to: dict[str, set[str]] = {}     # the same text -> whose conversations it went to, where known
@@ -154,6 +155,10 @@ class Agent:
         self._been: set[int] = set()                # screens seen so far
         self._idle = 0                              # steps in a row that led to nothing new
         self._own_up = False                        # it can't go on: it has to say what isn't done
+        self._failed_on: dict[tuple, str] = {}      # action -> the screen it failed on last
+        self._hopeless: set[tuple] = set()          # those of them that can't work there
+        self._same_error: dict[tuple, int] = {}     # (page, action without its numbers, error) -> times
+        self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
 
         try:
             first_tree = first_tree if first_tree is not None else await env.snapshot()
@@ -162,6 +167,7 @@ class Agent:
             if reply is None and (only_talk := await self._only_talk(request, memory)) and self._scrap:
                 reply = AgentResult("answer", "Sorry, I didn't catch that.")
             trace["kind"] = self._kind
+            trace["start_ms"] = round((time.perf_counter() - t_start) * 1000)   # questions before the first step
             for step in range(self.max_steps):
                 if reply is not None:
                     result = reply
@@ -212,7 +218,7 @@ class Agent:
                     if any("expanded" in e.states and e.role == last_h.get("role") and _describe(tree, e.id) == last_h["target"]
                            for e in getattr(tree, "elements", {}).values()):
                         self._opened.add(_action_key(last_h))
-                    if not change and not last_h["result"].startswith("repeat") and not re.search("not clicked(?: yet,|:)|click it again$", last_h["result"]) and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
+                    if not change and not last_h["result"].startswith(("repeat", "error")) and not re.search("not clicked(?: yet,|:)|click it again$", last_h["result"]) and last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED:
                         # On this screen it won't be run again (see _act).
                         self._no_effect.setdefault(_action_key(last_h), set()).add(_screen_key(tree.text()))
                 self._count_idle(history, tree)
@@ -305,6 +311,7 @@ class Agent:
                             "wait_ms": round(stats.marks.get("wait_ms", 0)),
                             "read": getattr(tree, "timings", None) or None,
                             "reasoning_cut": bool(stats.marks.get("reasoning_cut")),
+                            "rewritten": bool(stats.marks.get("rewritten")),
                             "changes_only": changes is not None, "page_wait_ms": page_wait_ms,
                             "raw": out, "status": status, "detail": detail, "then": batch,
                             "url": getattr(tree, "url", ""), "app": getattr(tree, "app", None) or getattr(tree, "front_app", None)}
@@ -403,6 +410,8 @@ class Agent:
                             self._lost = _norm(h["action"].get("text"))
                         self._fails[_action_key(h)] = self._fails.get(_action_key(h), 0) + 1
                 repeats = repeats + 1 if status == "repeat" else 0
+                refusals = refusals + 1 if status == "repeat" and detail.startswith("refused:") else 0
+                self._refused = (self._asked_for(final, tree), tree.text()) if refusals else (None, "")
                 resends = resends + 1 if status == "repeat" and detail.startswith("not sent again") else resends
                 if resends >= 2:
                     # It keeps trying to send what already went out: the sending part is done, it just
@@ -428,6 +437,13 @@ class Agent:
                         result = AgentResult("done", "Done." if already >= 2 or worked or "it worked" in detail else
                                              "I did that, but I don't see a change on screen.")
                     break
+                if refusals >= 2 and not self._own_up:   # more tries got nowhere either: say what isn't done
+                    if self._not_all() or self._may_be_done(history) and await self._surely_done(msgs):
+                        left = self._not_all()
+                        result = AgentResult("stuck" if left else "done", left or "That's done.")
+                        break
+                    self._own_up = True
+                    continue
                 if repeats >= 3:
                     if self._must_own_up():
                         continue
@@ -623,7 +639,7 @@ class Agent:
 
     async def _as_meant(self, request: str, memory: str | None, tree) -> tuple[str, AgentResult | None]:
         """The request with a misheard name put right, or a question about it if that's unsure or can't be undone."""
-        here = [*prompt.APPS, *apps.RUNNING, *(getattr(tree, "apps", None) or [])]
+        here = [*prompt.APPS, *(getattr(tree, "apps", None) or [])]
         known = [*sites.SEARCH, *(a for a in sites.ALIASES if " " not in a)]
         if asked := _DID_YOU_MEAN.search(memory or ""):   # the last thing it said
             if _NO.match(request):
@@ -675,6 +691,12 @@ class Agent:
         return any(name == n and (el is None or el.role != "button") or
                    " " in n and name != n and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", name) for n in self._not_these)
 
+    def _asks_next(self, h: dict) -> bool:
+        """Whether _was_all will most likely ask after this step, as far as that's known before the next screen."""
+        return hasattr(self.llm, "choose") and h["result"].startswith("ok") and h["action"]["tool"] not in _LOOKS \
+            and not (self._compared or _WANTS_ANSWER.search(self._request)
+                     or self._several and _WRITES.search(self._request) and not self._sent)
+
     async def _was_all(self, history, tree) -> bool:
         """Whether what worked so far is all that was asked for, so nothing more may be done."""
         if not hasattr(self.llm, "choose") or _WANTS_ANSWER.search(self._request):
@@ -691,7 +713,7 @@ class Agent:
         if self._several and _WRITES.search(self._request) and not self._sent:
             self._enough = 0.0   # "... and tell Priya": opening her chat counted as telling her
             return False
-        if not done[-1].get("sent") and any(
+        if not done[-1].get("sent") and not prompt.MEDIA_NOTE.search(done[-1]["result"]) and any(
                 self._spots.get(_spot(tree, e)) == len(history) and not (done[-1].get("target") or "").startswith(e.name)
                 for e in getattr(tree, "elements", {}).values() if e.bounds and e.name):
             return False   # Mute became Unmute: a video that starts muted was turned on by that, so it has to look
@@ -869,6 +891,30 @@ class Agent:
             return why + f'Use find "{re.sub(r"[0-9]+$", n, numbered[0])}"'
         return why + "What fits on this screen: " + ", ".join(f'"{x[:40]}"' for x in (there or good)[:5])
 
+    def _not_the_named(self, action: dict, el, tree) -> str | None:
+        """They said "Grace Hopper 9" and this is the button of Grace Hopper 1, or of the row below hers.
+        Said once for each button: it may be right after all ("... and the one below")."""
+        if el is None or not el.context or action["tool"] not in ("click", "double_click", "type", "type_submit") \
+                or not hasattr(tree, "elements"):
+            return None
+        flat = lambda t: " ".join(re.findall(r"\w+", t.lower()))
+        request, this = f" {flat(self._request)} ", flat(el.context)
+        said = lambda t: bool(t) and f" {t} " in request
+        key = (this, el.role, el.name)
+        if not this or said(this) or key in self._not_named_warned:
+            return None
+        named = next((e.context for e in tree.elements.values() if e.context and e.name == el.name and e.role == el.role
+                      and " " in flat(e.context) and said(flat(e.context))), None)
+        name, _, number = this.rpartition(" ")
+        if not named and name and number.isdigit() and (m := re.search(rf" {re.escape(name)} (\d{{1,3}}) ", request)):
+            named = re.sub(r"\d+\W*$", m[1], el.context)
+        if not named:
+            return None
+        self._not_named_warned.add(key)
+        at = next((e for e in tree.elements.values() if e.context == named and e.name == el.name and e.role == el.role), None)
+        return f'not done: this is in "{el.context[:40]}", but they said "{named[:40]}". ' + (
+            f"That one is [{self._view.to_model.get(at.id, at.id)}]" if at is not None else f'Use find "{named[:40]}"')
+
     def _ambiguous(self, action: dict, el, tree) -> str | None:
         """'message Grace' with Grace Hopper 1..12 on screen: picking one is a guess. Say which
         items also match (once per command), so the model asks instead of guessing."""
@@ -909,8 +955,10 @@ class Agent:
     async def _settle_and_preread(self, env, kind, last, request, history, extra, memory) -> None:
         """Wait for the app to settle. The model is idle meanwhile, so part-way through the
         wait the screen is read and fed to it early. If the screen changes after that, the
-        next step just doesn't match the early read and reads the screen normally."""
-        if kind == "none" or last.get("tool") in _SWITCHES:
+        next step just doesn't match the early read and reads the screen normally.
+        Not when "was that all?" comes next: that short question would wait for a new page to be read (3 s and
+        more; stopping it takes 2 s and loses what was read), and after a yes nobody needs the page."""
+        if kind == "none" or last.get("tool") in _SWITCHES or self._asks_next(history[-1]):
             await env.settle(kind)
             return
         settle = asyncio.ensure_future(env.settle(kind))
@@ -971,7 +1019,7 @@ class Agent:
         speak = False
         first_line, first_done, rambling = prefix, False, False
         rest, rest_checked = "", False
-        wrote = False
+        wrote = again = False
         self._held, ending = None, False
         while True:
             piece = await q.get()
@@ -1018,10 +1066,15 @@ class Agent:
                     tool = val["tool"]
                     if tool not in TOOLS:
                         continue
+                    if not words and self._refused[0] == (key := self._asked_for(val, tree)) and self._still_so(key, self._refused[1], tree):
+                        # What was refused a moment ago, word for word: it has to write another tool.
+                        again = rambling = True
+                        stop_evt.set()
+                        break
                     # Speak the acknowledgement of the first step and any final reply.
                     speak = (step == 0 and not spoke_ack) or tool in ("answer", "ask_user") or \
                             (tool == "done" and step > 1)
-                    if tool in ("done", "ask_user"):
+                    if tool in ("done", "ask_user") and not self._own_up:
                         self._held = self._hold(dict(val, thought=parser.thought), tree)
                     ending = tool == "done" and not self._held   # say it once it's checked
                     if self._held:
@@ -1036,7 +1089,7 @@ class Agent:
                     _emit(emit, {"type": "action_planned", "action": val, "step": step + 1,
                                  "target": _target_name(tree, self._view.real_id(tree, val.get("element_id")))})
                     if tool not in ("done", "answer", "ask_user"):
-                        act_task = asyncio.ensure_future(self._act(val, tree, env, emit, confirm))
+                        act_task = asyncio.ensure_future(self._try(val, tree, env, emit, confirm))
                         self._running.append(act_task.cancel)
                 elif kind == "speech":
                     if not line_spoken:
@@ -1052,12 +1105,14 @@ class Agent:
         # with 0.5 s of model time because Activity Monitor's screen was being read.
         stats.marks["wait_ms"] = max(0.0, (time.perf_counter() - t_sub) * 1000 - stats.total_ms)
         if rambling:
+            first_line = first_line.split("\n", 1)[0] if again else first_line
             cut = first_line if len(first_line) <= WHY_MAX else _cut_reasoning(first_line)
+            other = tuple(w for w in _ACTION_WORDS if w.split("_")[0] != tool.split("_")[0]) if again else ()
             out2, stats2, final, act_task, speech = await self._generate(
-                msgs, tree, env, emit, confirm, step, spoke_ack, prefix=cut + "\n", action_next=True)
+                msgs, tree, env, emit, confirm, step, spoke_ack, prefix=cut + "\n", action_next=True, words=other)
             stats2.total_ms += stats.total_ms
             stats2.first_token_ms += stats.total_ms
-            stats2.marks["reasoning_cut"] = True
+            stats2.marks["rewritten" if again else "reasoning_cut"] = True
             return cut[len(prefix):] + "\n" + out2, stats2, final, act_task, speech
         if ending:
             if not await self._finished(msgs):
@@ -1115,7 +1170,7 @@ class Agent:
             prev_head = fresh_head
             _emit(emit, {"type": "action_planned", "action": a, "step": None,
                          "target": _target_name(tree, a.get("element_id"))})
-            status, detail = await self._act(a, tree, env, emit, confirm)
+            status, detail = await self._try(a, tree, env, emit, confirm)
             el = tree.find(a["element_id"]) if a.get("element_id") is not None and hasattr(tree, "find") else None
             done.append({"action": a, "status": status, "detail": detail, "role": el.role if el else None, "target": _describe(tree, a.get("element_id"))})
             if status not in ("ok", "repeat"):
@@ -1343,6 +1398,41 @@ class Agent:
 
     # ------------------------------------------------------------------ execution
 
+    def _asked_for(self, action: dict, tree) -> tuple:
+        """The action as the model wrote it, by the name of its element where there is one."""
+        return _action_key({"action": action, "target": _describe(tree, self._view.real_id(tree, action.get("element_id")))})
+
+    async def _try(self, action: dict, tree, env, emit, confirm) -> tuple[str, str]:
+        """_act, but not when it's known to fail: the reason is still there, or it failed twice already
+        (on this page also with other numbers, if the error was the same)."""
+        key, now = self._asked_for(action, tree), tree.text()
+        like = now.split("\n", 1)[0], key[0], key[1] if isinstance(key[1], str) else None, re.sub(r"\d+", "#", key[2] or "")
+        why = "just failed on this same screen, and it would fail again" if key in self._hopeless and self._still_so(key, self._failed_on[key], tree) else \
+            "already failed twice" if self._fails.get(key, 0) >= 2 and not self._came_up(key, self._failed_on.get(key, now), now) else \
+            "failed twice with this same error" if any(k[:-1] == like and n >= 2 for k, n in self._same_error.items()) \
+            and not self._came_up(key, self._failed_on.get(key, now), now) else ""
+        if why:
+            return "repeat", f"refused: this exact action {why}. Do something different " \
+                             "(another element, find, click \"text\", search, look) or ask_user"
+        status, detail = await self._act(action, tree, env, emit, confirm)
+        if status == "error":
+            same = *like, _IDS.sub("", detail)
+            self._same_error[same] = self._same_error.get(same, 0) + 1
+            self._failed_on[key] = now
+            (self._hopeless.discard if _MAY_PASS.search(detail) else self._hopeless.add)(key)
+        return status, detail
+
+    @staticmethod
+    def _came_up(key: tuple, was: str, now: str) -> bool:
+        """What the action names is on the screen now: on another one than it failed on, or new there."""
+        name = _norm((key[1] if isinstance(key[1], str) else key[2] or "").split(" (in: ")[0])
+        new = _new_lines(was, now)
+        return bool(name) and any(name in _norm(ln) for ln in (now.splitlines() if new is None else new))
+
+    def _still_so(self, key: tuple, was: str, tree) -> bool:
+        """The screen that action failed on is still there, but for a clock or a counter."""
+        return _new_lines(was, tree.text()) is not None and not self._came_up(key, was, tree.text())
+
     async def _act(self, action: dict, tree, env, emit, confirm) -> tuple[str, str]:
         tool = action["tool"]
         el = None
@@ -1365,8 +1455,9 @@ class Agent:
             ids = nums if tab_names else [self._view.real_id(tree, n) for n in nums]
             # The browser's own tabs, not ones drawn on the page.
             own = getattr(tree, "window_id", lambda i: i)
-            tab_names = tab_names or {e.id: e.name for e in tree.elements.values()
-                                      if e.role in ("tab", "radio", "window") and own(e.id) is not None}
+            # Another window only if they said so: "close the video tabs" would close a whole one with that name.
+            kinds = ("tab", "radio", "window") if re.search(r"\bwindows?\b", self._request, re.I) else ("tab", "radio")
+            tab_names = tab_names or {e.id: e.name for e in tree.elements.values() if e.role in kinds and own(e.id) is not None}
             if not _BY_NUMBER.search(self._request) and hasattr(self.llm, "yes_each"):
                 # Which ones they mean is asked title by title, not taken from the numbers.
                 fits = await asyncio.wrap_future(self.worker.submit(
@@ -1434,6 +1525,9 @@ class Agent:
         if tool == "click" and el is not None and el.role == "button" and _undoes(el.name, self._request):
             return "repeat", f'not clicked: the button reads "{el.name[:40]}", which means that is already the current state ' \
                              "(clicking it would undo it). If that completes the request, use done; otherwise do the next part"
+        if so := _is_so(action, el, self._request, tree):
+            return "repeat", f"not clicked: {so}, which is already the current state (this would change it back). If that " \
+                             "completes the request, use done; otherwise do the next part"
         if tool in ("click", "double_click") and el is not None and (rows := await self._not_compared(el, tree, env)):
             return "repeat", rows
         wrong = self._wrong_pick(action, el, tree)
@@ -1458,9 +1552,6 @@ class Agent:
                 return "repeat", f'not sent again: step {sent} already sent this exact text (it went out, it ' \
                                  'should be in the conversation now). If that was the request, use done'
         key = _action_key({"action": action, "target": _describe(tree, action.get("element_id"))})
-        if self._fails.get(key, 0) >= 2:
-            return "repeat", "refused: this exact action already failed twice. Do something different " \
-                             "(another element, find, click \"text\", search, look) or ask_user"
         if _screen_key(tree.text()) in self._no_effect.get(key, ()) and not self._mac_key_again(action):
             if key in self._worked:
                 return "repeat", f"not repeated: step {self._worked[key]} already did exactly this and it " \
@@ -1468,7 +1559,7 @@ class Agent:
                                  "request, use done; otherwise do the next part"
             return "repeat", "refused: this exact action already did nothing on this same screen. Do something " \
                              "different (another element, find, click \"text\", search, look) or ask_user"
-        many = self._reopens(key, el) or (self._new_text and el is not None and el.role == "button") or _MANY.search(_TRY_AGAIN.sub("", self._request)) or _STEPPER.search(key[1] if isinstance(key[1], str) else "")
+        many = self._reopens(key, el) or (self._new_text and el is not None and el.role == "button") or _MANY.search(_TRY_AGAIN.sub("", self._request)) or _steps(el)
         if tool == "back":   # from another page than last time
             many = many or next((h["action"]["tool"] for h in reversed(self._history_ref) if h["result"].startswith("ok")), "back") != "back"
         before = self._worked.get(key) or (self._spots.get(_spot(tree, el)) if el is not None and el.bounds else None)
@@ -1487,7 +1578,7 @@ class Agent:
             return "repeat", "refused: scrolling back and forth isn't finding it. Use find \"words\" to jump to " \
                              "it, click a link to it (e.g. in the page's contents), or ask_user"
         if tool in ("click", "double_click") and el is not None and el.bounds and not many \
-                and not _STEPPER.search(el.name or "") and _spot(tree, el) in self._spots \
+                and not _steps(el) and _spot(tree, el) in self._spots \
                 and _spot(tree, el) not in self._spot_warned and not self._undone(_spot(tree, el), tree):
             # Said once; if it clicks again anyway it may be correcting a wrong first click
             # (YouTube starts muted: the first click on "mute" turned sound on).
@@ -1518,6 +1609,8 @@ class Agent:
             app = _app_for(action.get("text") or "", self._request)
             if app:
                 action, tool = {"tool": "open_app", "element_id": None, "text": app}, "open_app"
+        if other := self._not_the_named(action, el, tree):
+            return "repeat", other   # not an error: those aren't tried again on the same screen
         amb = self._ambiguous(action, el, tree)
         if amb:
             return "error", amb
@@ -1596,21 +1689,21 @@ class Agent:
             else:
                 r = await env.execute(action)
         except Exception as e:  # noqa: BLE001
-            _emit(emit, {"type": "action_result", "ok": False, "detail": str(e)})
-            return "error", str(e)
+            why = str(e) or type(e).__name__   # a timeout has no message
+            _emit(emit, {"type": "action_result", "ok": False, "detail": why})
+            return "error", why
         ok = getattr(r, "ok", True)
         detail = getattr(r, "detail", "")
         if detail.startswith("not repeated:"):
             return "repeat", detail
+        if tool not in ("read", "read_tabs") and tree is self._view.tree:
+            # The model knows elements by their shown numbers (stable numbering); "clicked [14]"
+            # for its [47] made it think something else was clicked.
+            detail = _renumbered(detail, self._view.to_model)
         if tool == "find" and not ok:
             box = next((e for e in getattr(tree, "elements", {}).values() if e.role in _SEARCH_ROLES), None)
             if box is not None:   # a table or list that only shows part of itself
                 detail += f"; [{self._view.to_model.get(box.id, box.id)}] {box.role} \"{box.name[:30]}\" can search for it"
-        real = action.get("element_id")
-        if shown_id is not None and real is not None and real != shown_id:
-            # The model knows this element by its shown number (stable numbering); "clicked [14]"
-            # for its [47] made it think something else was clicked.
-            detail = detail.replace(f"[{real}]", f"[{shown_id}]")
         if ok and tool in ("scroll", "navigate", "back", "search", "switch_tab", "new_tab", "find", "open_app"):
             self._spots.clear()  # what sits at a position is different now
         if ok and tool in ("click", "double_click") and el is not None and el.bounds:
@@ -1644,6 +1737,8 @@ class Agent:
 # tasks: 1 of 29 finished tasks held, 10 of 34 unfinished steps caught, the same anywhere from
 # 0.01 to 0.1. At 0.5 it held 8 finished ones and made the model redo (and undo) one of them.
 SURELY_NOT = 0.1
+# Errors that may be over a moment later: these get another try. Not "is not on this page", or "takes no text".
+_MAY_PASS = re.compile(r"\btimed?[- ]?out|\bbusy\b|\bin front of it\b|\bfailed\b|\bcould(?:n't| not)\b|^stopped|\bnot visible\b|\bno position\b", re.I)
 MAX_IDLE = 6        # steps in a row that led to nothing new, before it must say what it couldn't do
 ENOUGH = 0.75       # sure that what it did is all that was asked: stop
 NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
@@ -1716,6 +1811,12 @@ _NO_SCREEN_CHANGE_EXPECTED = {"close_tabs", "open_tabs", "read_tabs", "each", "l
 
 
 _IDS = re.compile(r"\[\d+\]\s?")
+_ID_OR_QUOTE = re.compile(r'''"[^"]*"|(?<!\w)'[^']*'(?!\w)|\[(\d+)\]''')
+
+
+def _renumbered(detail: str, to_model: dict[int, int]) -> str:
+    """The element numbers in our own words, not in quotes: those are from the screen."""
+    return _ID_OR_QUOTE.sub(lambda m: f"[{to_model.get(int(m[1]), m[1])}]" if m[1] else m[0], detail)
 _FOCUS = re.compile(r"\s?\(focused\)|\bfocused,?\s?|^Focused: .*$", re.M)
 
 
@@ -1735,6 +1836,17 @@ def _screen_key(text: str) -> int:
     return hash(_FOCUS.sub("", text))
 
 
+def _new_lines(was: str, now: str) -> set[str] | None:
+    """What is new on a screen that is otherwise the same: a video's time, a counter, an ad. None: it's another screen."""
+    lines = lambda t: {x for ln in _IDS.sub("", _FOCUS.sub("", t)).splitlines() if (x := ln.strip())}
+    a, b = lines(was), lines(now)
+    changed = max(len(a - b), len(b - a))
+    bare = lambda ls: {re.sub(r"\d+", "#", ln) for ln in ls}
+    same = was.split("\n", 1)[0] == now.split("\n", 1)[0] and (
+        changed <= 0.1 * len(a) or changed <= 2 and bare(a) == bare(b))
+    return b - a if same else None
+
+
 def _section_head(tree) -> str:
     """The current page/window header and front section label, ignoring element IDs and focus."""
     head = section = dialog = ""
@@ -1749,6 +1861,29 @@ def _section_head(tree) -> str:
     return "\n".join(x for x in (head, section, dialog) if x)
 
 
+def _media(text: str) -> list[dict]:
+    """What the page's `Media:` line says of each player on it. Empty: no such line."""
+    line = re.search(r"^Media: (.+)$", text, re.M)
+    out = []
+    for one in line[1].split("; ") if line else []:
+        kind, rest = one.split(" ", 1) if " " in one else (one, "")
+        speed = re.search(r"speed ([\d.]+)x", rest)
+        out.append({"kind": kind, "state": "playing" if rest.startswith("playing") else "paused",
+                    "sound": "off" if "muted" in rest else "on", "captions": "on" if "captions on" in rest else "off",
+                    "speed": speed[1] if speed else "1"})
+    return out
+
+
+def media_change(before: str, after: str) -> list[str]:
+    """What started, stopped or changed in a player, in words: a button's label says what a click does, not what is so."""
+    was, now = _media(before), _media(after)
+    if before.split("\n", 1)[0] != after.split("\n", 1)[0] or [m["kind"] for m in was] != [m["kind"] for m in now]:
+        # Another page or player. (Paused may only mean that it hasn't started yet.)
+        return [f'the {m["kind"]} is playing now' for m in now if m["state"] == "playing"][:1]
+    say = {"state": "the {kind} is {} now", "sound": "its sound is {} now", "captions": "its captions are {} now", "speed": "its speed is {}x now"}
+    return list(dict.fromkeys(say[k].format(n[k], kind=n["kind"]) for w, n in zip(was, now) for k in say if w[k] != n[k]))
+
+
 def screen_change(before: str, after: str, limit: int = 2) -> str:
     """A short note on what an action changed: lines that disappeared or appeared.
     Element numbers are ignored (they shift when a row disappears), and so is focus."""
@@ -1759,10 +1894,10 @@ def screen_change(before: str, after: str, limit: int = 2) -> str:
     if b == a:
         return ""
     sb, sa = set(b), set(a)
-    gone = [ln for ln in b if ln not in sa and not ln.startswith(("Page:", "App:", "Tabs:", "---"))]
-    new = [ln for ln in a if ln not in sb and not ln.startswith(("Page:", "App:", "Tabs:", "---"))]
+    gone = [ln for ln in b if ln not in sa and not ln.startswith(("Page:", "App:", "Tabs:", "Media:", "---"))]
+    new = [ln for ln in a if ln not in sb and not ln.startswith(("Page:", "App:", "Tabs:", "Media:", "---"))]
     clip = lambda ln: ln if len(ln) <= 70 else ln[:67] + "…"
-    parts = []
+    parts = media_change(before, after)
     if b[0:1] != a[0:1] and a[0:1] and a[0].startswith(("Page:", "App:")):
         parts.append(f"now on {clip(a[0])}")
     if front := next((ln for ln in new if re.match(r"(?:dialog|alertdialog)\b", ln)), None):
@@ -1814,6 +1949,12 @@ _LISTS = {"combobox", "popup", "PopUpButton", "menubutton", "button", "clickable
 _STEPPER = re.compile(r"\b(next|previous|prev|back|forward|more|increase|decrease|increment|decrement|zoom|"
                       r"undo|redo|sort(?:ed|ing)?|up|down|left|right|skip|refresh|reload|retry|try again|continue|ok|close|"
                       r"dismiss|expand|collapse|page \d+)\b|^\W{1,2}(\s|$)", re.I)
+
+
+def _steps(el) -> bool:
+    """By its own label, and only a short one: "Catch up on the news", or a row it stands in, isn't such a control."""
+    name = (el.name or "") if el is not None else ""
+    return len(name.split()) <= 4 and bool(_STEPPER.search(name))
 
 
 def _spot(tree, el) -> tuple:
@@ -1999,7 +2140,7 @@ def _scroll_reversals(history: list[dict]) -> int:
         a = h["action"]
         if a["tool"] != "scroll" or not h["result"].startswith("ok"):
             break
-        dirs.append("up" if "up" in (a.get("text") or "").lower() else "down")
+        dirs.append("up" if re.search("up|top", (a.get("text") or "").lower()) else "down")
     return sum(1 for x, y in zip(dirs, dirs[1:]) if x != y)
 BROWSERS = {"Brave Browser", "Google Chrome", "Safari", "Arc", "Microsoft Edge", "Vivaldi", "Opera", "Chromium",
             "Firefox", "Google Chrome Canary", "Orion", "Zen"}
@@ -2142,6 +2283,36 @@ def _undoes(name: str, request: str) -> bool:
                          rf"\b(?:off|disable|toggle|remove|undo|cancel)\s+(?:(?:the|my|this|that|of)\s+)?{w[2:]}\b", req)
 
 
+# Nothing but playing or pausing what is there ("play the next song" is something else).
+_MEDIA_ONLY = re.compile(r"^\W*(?:(?:can|could|would|will|you|please|just|now|ok|okay|hey|so|um|uh|go ahead and)\b\W*)*"
+                         r"(pause|stop|play|resume|unpause|mute|unmute)\b\W*(?:(?:playing|the|this|that|it|my|video|movie|film|clip|"
+                         r"music|song|track|audio|sound|podcast|playback|now|please|for me|thanks|thank you)\b\W*)*$", re.I)
+_PLAY_CONTROL = re.compile(r"^(?:play|pause|resume|unpause|stop)\b", re.I)
+_SOUND_CONTROL = re.compile(r"^(?:un)?mute\b", re.I)
+
+
+def _is_so(action: dict, el, request: str, tree) -> str:
+    """"Pause the video", and the page itself says it's paused: what is so already, if this action would undo it."""
+    m = _MEDIA_ONLY.match(request)
+    if not m or not (players := _media(tree.text())):
+        return ""
+    verb = m[1].lower()
+    what, want, control = ("sound", "off" if verb == "mute" else "on", _SOUND_CONTROL) if "mute" in verb else \
+        ("state", "playing" if verb in ("play", "resume", "unpause") else "paused", _PLAY_CONTROL)
+    if any(p[what] != want for p in players):
+        return ""
+    label = ((el.name if el is not None else action.get("text")) or "").strip()
+    kind = players[0]["kind"]
+    if action["tool"] == "key":
+        # The key may be meant for a music app behind a page with a paused video on it.
+        elsewhere = verb in ("pause", "stop") and kind == "video" and re.search(r"\b(?:music|song|track|podcast)\b", request, re.I)
+        if what != "state" or elsewhere or not re.fullmatch(r"(?:media)?_?play_?pause|space", action.get("text") or "", re.I):
+            return ""
+    elif action["tool"] not in ("click", "double_click") or len(label.split()) > 4 or not control.match(label):
+        return ""
+    return f"the {kind} is {want}" if what == "state" else f"the {kind}'s sound is {want}"
+
+
 def _went_out(before, tree) -> str:
     """The text of a field that is empty now and stands elsewhere on the screen: it was sent."""
     now = _norm(tree.text())
@@ -2179,7 +2350,7 @@ def _looping(history: list[dict]) -> bool:
         return False
     key = _action_key
     a, b = history[-1], history[-2]
-    if key(a) != key(b):
+    if key(a) != key(b) or a.get("result", "").startswith("error"):   # (a third try at what fails is refused, see _try)
         return False
     if a["action"]["tool"] in ("scroll", "key"):
         return a.get("screen") == b.get("screen")

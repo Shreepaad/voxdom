@@ -25,12 +25,40 @@ def _shares_a_word(a: str, b: str) -> bool:
     return not words(a) or bool(words(a) & words(b))
 
 
+# "example.co.uk": the name comes before both parts.
+_SECOND_LEVEL = {"co", "com", "org", "net", "ac", "gov", "edu", "ne", "or", "go"}
+
+
+def _says(text: str, name: str) -> bool:
+    """The name is in the text as words of its own, however it is spaced: "Acme Corp" says "acmecorp"."""
+    letters = [re.escape(c) for c in name.lower() if c.isalnum()]
+    return bool(letters) and re.search(r"(?<![^\W_])" + r"[\W_]*".join(letters) + r"(?![^\W_])", text.lower()) is not None
+
+
+def _host(tab: dict) -> str:
+    """The site a tab is on. Nothing for blank and browser pages, and for a bare address, which names no site."""
+    u = urlsplit(tab.get("url") or "")
+    host = (u.hostname or "").removeprefix("www.") if u.scheme in ("http", "https") else ""
+    return "" if ":" in host or re.fullmatch(r"[\d.]+", host) else host
+
+
+def with_site(title: str, tab: dict) -> str:
+    """A tab's title as shown, with its site when the title doesn't say it: "Open roles (careers.example.com)".
+    People ask for a tab by whose page it is, and many titles leave that out."""
+    host = _host(tab)
+    parts = host.split(".")
+    if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL:
+        parts.pop()
+    return title if not host or _says(title, parts[-2] if len(parts) > 1 else host) else f"{title} ({host})".strip()
+
+
 class BrowserSession:
     def __init__(self, browser: Browser):
         self.browser = browser
         self.page: Page | None = None
         self.tree: TreeSnapshot | None = None
         self._tabs: list[dict] = []   # as numbered in the last "Tabs:" line
+        self.shown_as: dict[int, str] = {}   # those numbers as the screen gives them, where it numbers tabs itself
         self.items_more = False   # the list goes on after what the last items() gave
         self._links: dict[str, str] = {}   # list items' own links, to know one again when its text changed
 
@@ -58,8 +86,9 @@ class BrowserSession:
             self.tree.lines.insert(1, f"Media: {media}")
         # With several tabs open, list them so "switch to my GitHub tab" works.
         targets = self._tabs = await self.browser.page_targets()
+        self.shown_as = {i: str(i) for i in range(1, len(targets) + 1)}
         if len(targets) > 1:
-            tabs = " · ".join(f'{i + 1}. {t["title"][:45]}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
+            tabs = " · ".join(f'{i + 1}. {with_site(t["title"][:45], t)}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
                               for i, t in enumerate(targets))
             self.tree.lines.insert(1, f"Tabs: {tabs}")
         return self.tree
@@ -99,7 +128,10 @@ class BrowserSession:
     async def execute(self, action: dict) -> A.ActionResult:
         """Run one agent action. Raises ActionError on invalid input."""
         if action.get("tool") not in ("type", "type_submit", "key", "replace_selection"):
-            return await self._execute(action)
+            r = await self._execute(action)
+            if not r.ok and "is not on this page" in r.detail:
+                r.detail += self._in_other_tabs(action.get("text") or "")
+            return r
         # Key presses only reach a page whose window has focus: with the browser behind another
         # app, Enter / Cmd+A were silently dropped (the field was never cleared, the message never
         # sent). Focus emulation makes the page take them; it is switched off again right after so
@@ -258,6 +290,15 @@ class BrowserSession:
         raise A.ActionError(f"unknown tool {tool!r}")
 
     # ------------------------------------------------------------- other tabs, whole lists
+
+    def _in_other_tabs(self, text: str) -> str:
+        """For words that aren't on the page: the open tabs whose title or site has them."""
+        bare = lambda s: re.sub(r"[\W_]+", "", s.lower())
+        fits = lambda s: _says(s, text) or (len(bare(text)) > 3 and bare(text) in bare(s))
+        found = [f'; tab {self.shown_as[i]} "{with_site(t["title"][:45], t)}" matches: switch_tab {self.shown_as[i]}'
+                 for i, t in enumerate(self._tabs, 1) if i in self.shown_as and (fits(t["title"]) or fits(_host(t)))
+                 and (self.page is None or t["targetId"] != self.page.target_id)]
+        return "".join(found[:3])
 
     TABS_CHARS = 12000   # of text from all the tabs read at once
 

@@ -14,6 +14,19 @@ labels on screen, recent sites. That targets exactly the misses seen in real use
 Partly covered since 2026-12-21: heard words that aren't English are matched by sound to names on
 screen and the model is told (`brain/soundalike.py`). That fixes the choice, not the transcript.
 
+## Set the cutoffs again for another model (2026-12-25)
+Voxdom asks the model how sure it is and acts on the number: `ENOUGH`, `NOT_AGAIN`, `SURELY_NOT`,
+`NOT_MEANT` and `WAS_MEANT` in `brain/agent.py`. They were set with Qwen3.6-35B-A3B 4-bit. Another model, or
+another compression of the same one, can judge as well and still give other numbers, and then does too much
+or stops too early.
+- Seen: both 3-bit versions got 43-44 of 50 on "not doing more than asked", the 4-bit one 47-48. How much of
+  that is the cutoffs isn't known.
+- Seen: Qwen4 3-bit named three tabs to close and four or five were closed, probably by the yes/no question for each title
+  (tab tasks 35 of 45, against 45 of 45). Otherwise it did better than the model in use on longer tasks.
+- Test: log those numbers over the restraint and flows tasks for both models, see where finished and
+  unfinished steps separate, set the cutoffs there, and run both again. Check on tasks they weren't set with.
+- Worth it for a model that is good at everything but restraint, or if 3-bit's 3.6-6.5 GB are needed.
+
 ## Keep the screen text live (tabled 2026-12-19)
 Instead of asking the app for every element each step, keep the last tree in memory and re-read
 only the parts the app reports changed (AXObserver notifications, already used for

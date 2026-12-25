@@ -17,6 +17,7 @@ public struct ActionResult {
 /// Executes agent actions against native apps using the last snapshot's element refs.
 public final class AXActions {
     let scraper: AXScraper
+    var typedInto: AXUIElement?   // the last field text was typed into
 
     public init(scraper: AXScraper) { self.scraper = scraper }
 
@@ -251,14 +252,26 @@ public final class AXActions {
     /// The other text field holding the keyboard focus instead of `el`, if the app reports one.
     /// Focus on `el` itself, inside it or around it counts as `el` (a search field's inner editor).
     func focusElsewhere(_ el: AXUIElement) -> String? {
-        let app = AXUIElementCreateApplication(AX.pid(el))
-        guard let f = AX.element(app, kAXFocusedUIElementAttribute) else { return nil }
-        if related(f, el) { return nil }
+        guard let cursor = cursorField(AX.pid(el)), !related(cursor.el, el) else { return nil }
+        return cursor.name
+    }
+
+    /// The text field with the cursor and what the screen calls it, if the app reports one.
+    func cursorField(_ pid: pid_t) -> (el: AXUIElement, name: String)? {
+        guard let f = AX.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return nil }
         let role = AX.string(f, kAXRoleAttribute) ?? ""
-        guard ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) else { return nil }
+        guard AXScraper.fieldRoles.contains(role) else { return nil }
+        let id = scraper.last.flatMap { AXScraper.focusedId(f, isField: true, in: $0) { AX.element($0, kAXParentAttribute) } }
         let name = AX.string(f, kAXDescriptionAttribute) ?? AX.string(f, kAXTitleAttribute)
             ?? AX.string(f, kAXPlaceholderValueAttribute) ?? ""
-        return "\(AXScraper.shortRole(role))" + (name.isEmpty ? "" : " \"\(name.clipped(40))\"")
+        return (f, Self.fieldName(id, role: id.flatMap { scraper.last?.elements[$0]?.role } ?? AXScraper.shortRole(role), name))
+    }
+
+    /// `[7] searchfield "Search"`, with how to write there: told only that the cursor stayed in the
+    /// search field, the model tried the same thing four times.
+    static func fieldName(_ id: Int?, role: String, _ name: String) -> String {
+        (id.map { "[\($0)] " } ?? "") + role + (name.isEmpty ? "" : " \"\(name.clipped(40))\"")
+            + (id.map { " (type into [\($0)], or type without a number, writes there)" } ?? " (type without a number writes there)")
     }
 
     func related(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
@@ -288,9 +301,14 @@ public final class AXActions {
             if AX.string(el, kAXSubroleAttribute) == "AXSecureTextField" {
                 return ActionResult(false, "refusing to type into a password field")
             }
+            let role = AX.string(el, kAXRoleAttribute) ?? ""
+            let id = scraper.last?.number(of: el), shown = id.flatMap { scraper.last?.elements[$0]?.role }
+            if Self.isPressed(role, shown: shown) {
+                return ActionResult(false, Self.notAField(id, shown ?? AXScraper.shortRole(role), cursor: cursorField(AX.pid(el))?.name))
+            }
+            typedInto = el
             // Look at what is already in the field. Typing used to add to it blindly:
             // "transcription modelgithub.com", the same message typed twice.
-            let role = AX.string(el, kAXRoleAttribute) ?? ""
             let current = (AX.valueText(AX.attr(el, kAXValueAttribute)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let wasFocused = (AX.attr(el, kAXFocusedAttribute) as? Bool) ?? false
             if !clear, !text.isEmpty, Self.alreadyHas(current, text) {
@@ -334,6 +352,18 @@ public final class AXActions {
         return ActionResult(true, "typed \(text.count) chars" + note + (submit ? " and pressed Enter" + sent : ""))
     }
 
+    /// Used by pressing it: asked to type there, focusing it ends in a real click on it (a window's
+    /// close button). `shown`: a plain group can be listed as a row.
+    static func isPressed(_ role: String, shown: String?) -> Bool {
+        !takesText(role, editable: true) || shown == "row" || shown == "option"
+            || ["AXMenuItem", "AXMenuBarItem", "AXDisclosureTriangle", "AXDockItem", "AXColorWell"].contains(role)
+    }
+
+    static func notAField(_ id: Int?, _ role: String, cursor: String?) -> String {
+        "nothing typed: " + (id.map { "[\($0)]" } ?? "this") + " is \("aeiou".contains(role.first ?? "x") ? "an" : "a") \(role), not a text field; type into a text field "
+            + "(if this opens one, click it first)" + (cursor.map { "; the cursor is in \($0)" } ?? "")
+    }
+
     static func alreadyHas(_ current: String, _ text: String) -> Bool {
         let norm = { (s: String) in s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased() }
         let t = norm(text), c = norm(current)
@@ -359,13 +389,19 @@ public final class AXActions {
             ? "; the field is empty now (sent)" : "; the text is still in the field"
     }
 
+    static let directions = ["up", "down", "left", "right", "top", "bottom"]
+
     func scroll(_ el: AXUIElement?, _ direction: String) throws -> ActionResult {
+        let way = direction.lowercased().trimmingCharacters(in: .whitespaces)
+        guard Self.directions.contains(way) else {
+            return ActionResult(false, "can't scroll \"\(direction)\": use \(Self.directions.joined(separator: ", "))")
+        }
         var p: CGPoint?
         var amount: Int32 = 400
+        var up = el
         if let el {
             p = center(el)
             // Over the part of it that shows, and less than the area's height so nothing is skipped.
-            var up: AXUIElement? = el
             for _ in 0..<8 where up != nil && AX.string(up!, kAXRoleAttribute) != kAXScrollAreaRole { up = AX.element(up!, kAXParentAttribute) }
             if let area = up.flatMap(AX.frame), let f = AX.frame(el), let s = Self.scrollSpot(f, in: area) { (p, amount) = s }
         }
@@ -374,13 +410,71 @@ public final class AXActions {
             if let w = AX.element(appEl, kAXFocusedWindowAttribute), let f = AX.frame(w) { p = CGPoint(x: f.midX, y: f.midY) }
         }
         guard let p else { return ActionResult(false, "nothing to scroll") }
-        switch direction.lowercased() {
+        if way == "top" || way == "bottom" { return scrollToEnd(way, at: p, area: up, pid: el.map(AX.pid)) }
+        switch way {
         case "up": Input.scroll(at: p, dy: amount)
         case "left": Input.scroll(at: p, dy: 0, dx: amount)
         case "right": Input.scroll(at: p, dy: 0, dx: -amount)
         default: Input.scroll(at: p, dy: -amount)
         }
-        return ActionResult(true, "scrolled \(direction)")
+        return ActionResult(true, "scrolled \(way)")
+    }
+
+    /// To the very top or bottom: with the area's scroll bar, else with the wheel until nothing moves.
+    func scrollToEnd(_ end: String, at p: CGPoint, area known: AXUIElement?, pid: pid_t?) -> ActionResult {
+        guard let pid = pid ?? scraper.last?.pid else { return ActionResult(false, "nothing to scroll") }
+        let app = AXUIElementCreateApplication(pid)
+        var area = known ?? AX.at(p, in: app)
+        for _ in 0..<20 where area != nil && AX.string(area!, kAXRoleAttribute) != kAXScrollAreaRole { area = AX.element(area!, kAXParentAttribute) }
+        let goal = end == "top" ? 0.0 : 1.0
+        if let bar = area.flatMap({ AX.element($0, kAXVerticalScrollBarAttribute) }), AX.isSettable(bar, kAXValueAttribute) {
+            let r = Self.untilStill(seconds: 2, stopped: { Stop.asked }) {   // again if more was loaded at the end
+                let before = AX.number(bar, kAXValueAttribute)
+                guard AX.set(bar, kAXValueAttribute, goal as CFNumber) == .success else { return false }
+                usleep(150_000)
+                return before.map { abs($0 - goal) > 0.001 }
+            }
+            if r == .stopped || abs((AX.number(bar, kAXValueAttribute) ?? -1) - goal) < 0.01 { return Self.ended(r, end) }
+        }
+        let box = area.flatMap(AX.frame)
+        let points = [0, -0.25, 0.25].map { CGPoint(x: p.x, y: p.y + (box?.height ?? 0) * $0) }
+        return Self.ended(Self.untilStill(stopped: { Stop.asked }) {
+            let seen = points.compactMap { AX.at($0, in: app) }
+            let before = seen.map(AX.frame)
+            Input.scroll(at: p, dy: end == "top" ? 4000 : -4000)
+            usleep(150_000)
+            return Self.moved(before, seen.map(AX.frame), in: box)
+        }, end)
+    }
+
+    /// Did what was under the pointer move? Nil: can't tell (only something as big as the area itself is there).
+    static func moved(_ before: [CGRect?], _ after: [CGRect?], in area: CGRect?) -> Bool? {
+        let known = zip(before, after).filter { $0.0 != nil }
+        if known.contains(where: { $0.0 != $0.1 }) { return true }
+        return known.contains { b, _ in area.map { b!.height < $0.height } ?? true } ? false : nil
+    }
+
+    enum End { case reached, stopped, unsure }
+
+    /// Repeats `step` until it moved nothing twice in a row, with a limit: some pages never end.
+    static func untilStill(seconds: TimeInterval = 4, stopped: () -> Bool, step: () -> Bool?) -> End {
+        let until = Date().addingTimeInterval(seconds)
+        var still = 0
+        while Date() < until {
+            if stopped() { return .stopped }
+            guard let moved = step() else { continue }
+            still = moved ? 0 : still + 1
+            if still == 2 { return .reached }
+        }
+        return .unsure
+    }
+
+    static func ended(_ r: End, _ end: String) -> ActionResult {
+        switch r {
+        case .reached: return ActionResult(true, "scrolled to the \(end)")
+        case .stopped: return ActionResult(false, "stopped while scrolling to the \(end)")
+        case .unsure: return ActionResult(true, "scrolled far towards the \(end), but couldn't tell if this is the end")
+        }
     }
 
     static func scrollSpot(_ f: CGRect, in area: CGRect) -> (CGPoint, Int32)? {
@@ -394,16 +488,74 @@ public final class AXActions {
         switch locate(query, pid: pid) {
         case .failure(let why): return ActionResult(false, why.detail)
         case .success(let best):
-            // Scroll it into view: the element itself, or the nearest ancestor that supports it.
-            var el: AXUIElement? = best.el
-            for _ in 0..<6 {
-                guard let e = el else { break }
-                if AX.actions(e).contains("AXScrollToVisible") { _ = AX.perform(e, "AXScrollToVisible"); break }
-                el = AX.element(e, kAXParentAttribute)
-            }
             let more = best.matches > 1 ? " (\(best.matches) matches; showing the closest)" : ""
-            return ActionResult(true, "found \"\(best.text)\" and scrolled to it\(more)")
+            return Self.foundIt(best.text, shown: reveal(best.el), more)
         }
+    }
+
+    static func foundIt(_ text: String, shown: Bool?, _ more: String) -> ActionResult {
+        switch shown {
+        case true?: return ActionResult(true, "found \"\(text)\" and scrolled to it\(more)")
+        case false?: return ActionResult(false, "found \"\(text)\", but couldn't scroll to it\(more)")
+        case nil: return ActionResult(true, "found \"\(text)\", but couldn't tell if it is in view\(more)")
+        }
+    }
+
+    /// Scrolls the element into view: with its own action or that of the nearest ancestor that has
+    /// it, else with the scroll bars around it (native tables have no such action). Whether it is
+    /// in view now; nil if it doesn't say where it is.
+    func reveal(_ el: AXUIElement) -> Bool? {
+        var around: [(area: AXUIElement, content: AXUIElement)] = [], window: AXUIElement?
+        var up: AXUIElement? = el, below = el, asked = false
+        for hop in 0..<40 {
+            guard let e = up else { break }
+            if hop < 6, !asked, AX.actions(e).contains("AXScrollToVisible") { asked = AX.perform(e, "AXScrollToVisible") == .success }
+            let role = AX.string(e, kAXRoleAttribute)
+            if role == kAXWindowRole { window = e; break }
+            if role == kAXScrollAreaRole, hop > 0 { around.append((e, below)) }
+            (below, up) = (e, AX.element(e, kAXParentAttribute))
+        }
+        let boxes = around.map(\.area) + (window.map { [$0] } ?? [])
+        let shown = { AX.frame(el).flatMap { $0.height > 0 ? Self.isShown($0, in: boxes.compactMap(AX.frame)) : nil } }
+        if Self.wait(asked ? 0.5 : 0, { shown() == true }) { return true }
+        for (area, content) in around { bring(el, into: area, content: content) }
+        return shown()
+    }
+
+    /// Moves the area's scroll bar until the element shows. How far the content moves per step of the
+    /// bar comes from its height at first, then from how far the element really moved.
+    func bring(_ el: AXUIElement, into area: AXUIElement, content: AXUIElement) {
+        guard let bar = AX.element(area, kAXVerticalScrollBarAttribute), AX.isSettable(bar, kAXValueAttribute) else { return }
+        var travel = (AX.frame(content)?.height ?? 0) - (AX.frame(area)?.height ?? 0)
+        for _ in 0..<5 {
+            guard !Stop.asked, let f = AX.frame(el), let box = AX.frame(area), !Self.isShown(f, in: [box]),
+                  let v = AX.number(bar, kAXValueAttribute) else { return }
+            let to = Self.barValue(v, showing: f, in: box, travel: travel)
+            guard to != v, AX.set(bar, kAXValueAttribute, to as CFNumber) == .success else { return }
+            _ = Self.wait(0.3) { AX.frame(el)?.minY != f.minY }
+            if let g = AX.frame(el), let now = AX.number(bar, kAXValueAttribute),
+               let t = Self.travel(moved: f.minY - g.minY, by: now - v) { travel = t }
+        }
+    }
+
+    /// The scroll bar value (0 top, 1 bottom) that puts the element in the middle of the area.
+    /// `travel`: how far the content moves from 0 to 1; not known yet (0), a tenth of the way is tried.
+    static func barValue(_ now: Double, showing f: CGRect, in area: CGRect, travel: CGFloat) -> Double {
+        let off = f.midY - area.midY
+        return min(1, max(0, now + Double(off / (travel > 1 ? travel : abs(off) * 10))))
+    }
+
+    static func travel(moved: CGFloat, by step: Double) -> CGFloat? {
+        guard abs(step) > 0.0001, moved / step > 1 else { return nil }
+        return moved / step
+    }
+
+    /// All of it is inside every box, or for something taller than the space, enough to fill half of it.
+    static func isShown(_ f: CGRect, in boxes: [CGRect]) -> Bool {
+        guard let first = boxes.first else { return true }
+        let box = boxes.dropFirst().reduce(first) { $0.intersection($1) }, part = f.intersection(box)
+        guard !part.isNull, part.width > 0 else { return false }
+        return part.height >= (f.height <= box.height ? f.height - 2 : box.height / 2)
     }
 
     /// Click the thing showing this text: for items the screen lists without an ID
@@ -423,7 +575,7 @@ public final class AXActions {
                     el = AX.element(e, kAXParentAttribute)
                 }
             }
-            if AX.actions(best.el).contains("AXScrollToVisible") { _ = AX.perform(best.el, "AXScrollToVisible"); usleep(80_000) }
+            _ = reveal(best.el)
             guard let p = center(best.el) else { return ActionResult(false, "\"\(best.text)\" has no position on screen") }
             activateTarget(pid)
             Input.click(at: p, count: count)
@@ -449,18 +601,25 @@ public final class AXActions {
         let keys = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXChildrenAttribute] as [String]
         var rows: [AXUIElement] = []
         var queue = [win], head = 0, matches = 0
-        var best: (el: AXUIElement, score: Int, text: String)?
+        var best: (el: AXUIElement, score: Int, text: String)?, typed: (el: AXUIElement, score: Int, text: String)?
         let deadline = Date().addingTimeInterval(1.5)
         search: while head < queue.count && head < 8000 && Date() < deadline {
             let el = queue[head]; head += 1
-            let v = AX.multi(el, keys + [kAXRoleAttribute])
+            let v = AX.multi(el, keys + [kAXRoleAttribute, kAXSubroleAttribute, kAXFocusedAttribute])
+            let typing = Self.isTyping(v[kAXRoleAttribute] as? String ?? "", subrole: v[kAXSubroleAttribute] as? String ?? "",
+                                       focused: (v[kAXFocusedAttribute] as? NSNumber)?.boolValue ?? false,
+                                       typedInto: typedInto.map { CFEqual($0, el) } ?? false)
             if v[kAXRoleAttribute] as? String == kAXRowRole { rows.append(el) }
             for key in keys.dropLast() {
                 guard let s = v[key] as? String else { continue }
                 let t = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
                 guard atWord ? Self.startsAtWord(q, in: t) : t.contains(q) else { continue }
-                matches += 1
                 let score = t == q ? 3 : (word?.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil ? 2 : 1)
+                if typing, key == kAXValueAttribute {
+                    if score > (typed?.score ?? 0) { typed = (el, score, String(s.prefix(80))) }
+                    continue
+                }
+                matches += 1
                 if score > (best?.score ?? 0) { best = (el, score, String(s.prefix(80))) }
                 if score == 3 { break search }
             }
@@ -476,8 +635,14 @@ public final class AXActions {
                 if t.lowercased().hasPrefix(q) { return .success(Located(el: row, text: t.clipped(80), matches: 1)) }
             }
         }
-        guard let best else { return .failure(NotFound(detail: "\"\(query)\" is not in this window")) }
+        guard let best = best ?? typed else { return .failure(NotFound(detail: "\"\(query)\" is not in this window")) }
         return .success(Located(el: best.el, text: best.text, matches: matches))
+    }
+
+    /// A field used to look for something: its own text is what was just typed there, so it only
+    /// counts as found when nothing else in the window matches.
+    static func isTyping(_ role: String, subrole: String, focused: Bool, typedInto: Bool) -> Bool {
+        AXScraper.fieldRoles.contains(role) && (focused || typedInto || role == "AXSearchField" || subrole == "AXSearchField")
     }
 
     static func startsAtWord(_ q: String, in t: String) -> Bool {
@@ -735,14 +900,9 @@ public final class AXActions {
         return ActionResult(true, "opened \(name)" + (inFront ? "" : "; it is still starting and not in front yet"), launched: app?.processIdentifier)
     }
 
-    /// "Chrome" → Google Chrome.app, "vscode" → Visual Studio Code.app, "settings" → System Settings.app.
+    /// "Chrome" → Google Chrome.app, "word" → Microsoft Word.app (not Passwords), "vscode" → Visual Studio Code.app.
     static func findApp(_ query: String) -> URL? {
-        let aliases = ["chrome": "Google Chrome", "vscode": "Visual Studio Code", "vs code": "Visual Studio Code",
-                       "code": "Visual Studio Code", "settings": "System Settings", "system preferences": "System Settings",
-                       "word": "Microsoft Word", "excel": "Microsoft Excel", "powerpoint": "Microsoft PowerPoint",
-                       "outlook": "Microsoft Outlook", "teams": "Microsoft Teams", "terminal": "Terminal"]
-        let q = query.lowercased().replacingOccurrences(of: ".app", with: "").trimmingCharacters(in: .whitespaces)
-        let wanted = (aliases[q] ?? query).lowercased()
+        let wanted = query.lowercased().replacingOccurrences(of: ".app", with: "").trimmingCharacters(in: .whitespaces)
         let fm = FileManager.default
         let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
                     NSHomeDirectory() + "/Applications"]
@@ -752,12 +912,22 @@ public final class AXActions {
                 apps.append(URL(fileURLWithPath: d).appendingPathComponent(n))
             }
         }
+        // An app with a Dock icon can be anywhere: Finder is in none of these folders.
+        apps += NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
         let name = { (u: URL) in u.deletingPathExtension().lastPathComponent.lowercased() }
         if let exact = apps.first(where: { name($0) == wanted }) { return exact }
-        // Every word of the query appears in the app name; prefer the shortest name.
         let words = wanted.split(separator: " ").map(String.init)
-        return apps.filter { u in words.allSatisfy { name(u).contains($0) } }
-                   .min { name($0).count < name($1).count }
+        guard !words.isEmpty else { return nil }
+        let parts = { (u: URL) in name(u).split(separator: " ").map(String.init) }
+        // The first words by their initials: "vs code".
+        let short = { (u: URL) in
+            (1..<max(parts(u).count, 1)).contains { n in
+                parts(u).prefix(n).compactMap(\.first).map(String.init).joined() + parts(u).dropFirst(n).joined() == words.joined()
+            }
+        }
+        let shortest = { (fits: (URL) -> Bool) in apps.filter(fits).min { name($0).count < name($1).count } }
+        return shortest { u in words.allSatisfy(parts(u).contains) } ?? shortest(short)
+            ?? shortest { u in words.allSatisfy { name(u).contains($0) } }
     }
 
     public static func focusedElement() -> AXUIElement? {

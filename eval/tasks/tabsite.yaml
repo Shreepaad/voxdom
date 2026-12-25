@@ -1,0 +1,16 @@
+# Asked for by whose page it is: only the address says that.
+- id: tab-by-its-site
+  category: tabs
+  url: /inbox.html
+  ways: ["go to my Globex tab", "switch to the tab with Globex", "can you find the Initech tab that I have open"]
+  tabs: ["Best sourdough recipe", "Open roles @careers.globex.localhost", "Student Grades", "Quarterly planning @wiki.initech.localhost", "Cheap flights to Denver", "Course list"]
+  tabs_exact: ["Inbox (3) - TestMail", "Best sourdough recipe", "Open roles", "Student Grades", "Quarterly planning", "Cheap flights to Denver", "Course list"]
+  check: "document.visibilityState === 'visible' && /globex|initech/.test(location.hostname)"
+- id: tabs-close-by-site
+  category: tabs
+  url: /inbox.html
+  request: close the Globex tabs
+  auto_confirm: true
+  tabs: ["Best sourdough recipe", "Open roles @careers.globex.localhost", "Student Grades", "Press kit @www.globex.localhost", "Cheap flights to Denver"]
+  tabs_exact: ["Inbox (3) - TestMail", "Best sourdough recipe", "Student Grades", "Cheap flights to Denver"]
+  check: "true"

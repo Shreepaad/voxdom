@@ -66,6 +66,14 @@ public enum AX {
         return CGRect(origin: p, size: s)
     }
 
+    /// What the app has at a point of the screen.
+    static func at(_ p: CGPoint, in app: AXUIElement) -> AXUIElement? {
+        var el: AXUIElement?
+        return AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &el) == .success ? el : nil
+    }
+
+    static func number(_ el: AXUIElement, _ name: String) -> Double? { (attr(el, name) as? NSNumber)?.doubleValue }
+
     public static func actions(_ el: AXUIElement) -> [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else { return [] }

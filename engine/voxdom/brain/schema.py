@@ -19,7 +19,7 @@ TOOLS = [
     "type_submit",    # type_submit [ID] "text"   then Enter
     "select",         # select ID "option"
     "key",            # key Meta+B
-    "scroll",         # scroll [ID] down|up
+    "scroll",         # scroll [ID] down|up|top|bottom
     "find",           # find "text"   jump to it, even off screen
     "navigate",       # navigate https://...
     "search",         # search youtube "drake trophies"   (site's own results page; no site = Google)

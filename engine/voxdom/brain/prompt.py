@@ -35,8 +35,8 @@ Action lines (ID = an element number from the screen):
 - type ID "text": insert text into a field (type "text" with no ID = the focused field). Does not press Enter. Line breaks as \\n. A one-line field's old text is replaced; a message box keeps its draft and adds after it. type ID "" empties the field.
 - type_submit ID "text": type, then press Enter (search boxes, single-line forms).
 - select ID "option label": choose from a dropdown.
-- key Enter / key Escape / key Tab / key Meta+B / key Meta+Alt+M: press keys. Meta is Cmd. The Mac's own keys too: VolumeUp, VolumeDown, Mute, PlayPause, NextTrack, PreviousTrack, BrightnessUp, BrightnessDown.
-- scroll down / scroll up / scroll ID down (a scrollable area): for browsing.
+- key Enter / key Escape / key Tab / key Meta+B / key Meta+Alt+M: press keys. Meta is Cmd. The Mac's own keys too: VolumeUp, VolumeDown, Mute, PlayPause, NextTrack, PreviousTrack, BrightnessUp, BrightnessDown, MissionControl.
+- scroll down / scroll up / scroll top / scroll bottom / scroll ID down (a scrollable area): for browsing.
 - find "text": jump to that text anywhere on the page or window, including far off screen. When the request names an item (a person, file, message, setting) that is not on screen, find it instead of scrolling.
 - navigate https://www.example.com: open a web address.
 - search youtube "drake trophies": open a site's search results in one step (google, youtube, spotify, github, arxiv, leetcode, wikipedia, amazon, reddit, linkedin, maps, scholar...; no site = Google).
@@ -344,6 +344,10 @@ def finished_question(msgs: list[dict]) -> list[dict]:
 ASKS, TALKS, SCRAP = KINDS = ("1", "2", "3")
 
 
+# What a player did after a step, as media_change in agent.py writes it.
+MEDIA_NOTE = re.compile(r"(?:^|; )(?:the (?:video|audio) is (?:playing|paused) now|its (?:sound is|captions are) (?:on|off) now)")
+
+
 def format_step(h: dict, sent: str = "") -> str:
     """One step for enough_question: what was used and what that did, without element numbers."""
     a = h["action"]
@@ -356,7 +360,8 @@ def format_step(h: dict, sent: str = "") -> str:
             or bool(re.search(r"\b(send|submit|post|reply)\b", str(h.get("target") or ""), re.I))
         verb = f'the message "{sent[:60]}" was sent' if is_send else f'the text "{sent[:60]}" moved out of the field onto the page'
         return out + f" ({verb})"
-    what = [p for p in h.get("result", "").split("; ")[1:] if p.startswith(("now on", "gone:", "new:", "opened in front", "it was number"))]
+    what = [p for p in h.get("result", "").split("; ")[1:] if p.startswith(("now on", "gone:", "new:", "opened in front", "it was number"))
+            or MEDIA_NOTE.match(p)]
     # Drop routine replacement clutter ("new: Photos window"), but keep dialogs, alerts, and errors.
     keep_new = lambda p: not p.startswith("new:") or bool(re.search(r"\b(dialog|alertdialog|alert|error)\b", p, re.I))
     what = [p for p in what if keep_new(p)] or what

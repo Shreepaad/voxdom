@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import io
 import os
 import re
@@ -17,6 +18,7 @@ import time
 
 DEFAULT_VLM = os.environ.get("VOXDOM_VLM", "mlx-community/Qwen3.5-4B-4bit")
 MAX_WIDTH = 1280
+KEEP_S = 180   # it takes gigabytes, and most commands never need it: unloaded when not used for this long
 
 PROMPT = ("You are looking at a screenshot of the user's screen. Answer the question briefly (1-2 sentences). "
           "If the answer involves where something is, include its center as (x, y) with x and y from 0 to 1000 "
@@ -31,6 +33,19 @@ class Vision:
         self.model_id = model_id
         self.model = None
         self.processor = None
+        self._timer: asyncio.TimerHandle | None = None
+
+    def _unload(self) -> None:
+        self.model = self.processor = None
+        gc.collect()
+        import mlx.core as mx
+        mx.clear_cache()
+
+    def _unload_later(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        # In the worker's queue, so never while it's answering.
+        self._timer = asyncio.get_running_loop().call_later(KEEP_S, lambda: self.worker.submit(self._unload))
 
     def _load(self):
         if self.model is None:
@@ -61,6 +76,7 @@ class Vision:
             answer = await asyncio.wrap_future(self.worker.submit(self._ask, path, question))
         finally:
             os.unlink(path)
+            self._unload_later()
 
         # Map 0-1000 normalized points to the environment's coordinate space.
         fx, fy, fw, fh = frame

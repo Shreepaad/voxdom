@@ -11,7 +11,7 @@ import asyncio
 import json
 import time
 
-from .actions import ActionResult, mouse_click
+from .actions import ActionResult, mouse_click, requests_of
 from .cdp import Page
 
 MAX_ITEMS = 200
@@ -190,55 +190,40 @@ async def items(page: Page, whole: bool = False) -> tuple[list[dict], bool]:
     if not whole:
         found, more = await do("loaded") or ([], False)
         return found[:MAX_ITEMS], more or len(found) > MAX_ITEMS
-    asked: set[str] = set()   # what the page has begun to load since
-
-    def on_ask(p, sid):
-        if sid == page.session_id and p.get("type") in ("XHR", "Fetch", "Script"):
-            asked.add(p["requestId"])
-
-    def on_done(p, sid):
-        asked.discard(p.get("requestId"))
-    events = {"Network.requestWillBeSent": on_ask, "Network.loadingFinished": on_done, "Network.loadingFailed": on_done}
-
     if not await do("start"):
         return [], False
     n, more, until = await do("scan"), False, time.monotonic() + MAX_SECONDS
-    for event, handler in events.items():
-        page.cdp.on(event, handler)
     try:
-        await page.send("Network.enable")
-        for up in (False, True):   # to the end, then from where it was to the beginning
-            grew = ended = False
-            while not more:
-                if n >= MAX_ITEMS or time.monotonic() > until:
-                    more = True
-                    break
-                if not await do("end" if ended else "step", up) and not grew and not asked:
-                    if ended or up:
+        async with requests_of(page) as asked:
+            for up in (False, True):   # to the end, then from where it was to the beginning
+                grew = ended = False
+                while not more:
+                    if n >= MAX_ITEMS or time.monotonic() > until:
+                        more = True
                         break
-                    ended = True   # what loads more can be further down, below something else
-                    continue
-                before, began = n, time.monotonic()
-                quiet = began
-                while n == before and time.monotonic() - quiet < QUIET:
-                    await asyncio.sleep(0.05)
-                    n = await do("scan", up)
-                    if asked:
-                        quiet = time.monotonic()
-                        if quiet - began > MAX_WAIT:   # still loading
-                            more = True
+                    if not await do("end" if ended else "step", up) and not grew and not asked:
+                        if ended or up:
                             break
-                grew = n > before
-                if not grew and (ended or up):
-                    break
-                ended = not grew and not up
-            if await do("home"):
-                await asyncio.sleep(0.1)
+                        ended = True   # what loads more can be further down, below something else
+                        continue
+                    before, began = n, time.monotonic()
+                    quiet = began
+                    while n == before and time.monotonic() - quiet < QUIET:
+                        await asyncio.sleep(0.05)
+                        n = await do("scan", up)
+                        if asked:
+                            quiet = time.monotonic()
+                            if quiet - began > MAX_WAIT:   # still loading
+                                more = True
+                                break
+                    grew = n > before
+                    if not grew and (ended or up):
+                        break
+                    ended = not grew and not up
+                if await do("home"):
+                    await asyncio.sleep(0.1)
     finally:
-        for event, handler in events.items():
-            page.cdp.off(event, handler)
         await do("home")
-        await page.send("Network.disable")
     return (await do("all"))[:MAX_ITEMS], more or n > MAX_ITEMS
 
 

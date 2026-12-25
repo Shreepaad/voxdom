@@ -19,13 +19,19 @@ _NOT_AN_APP = re.compile(
     r"pull requests?|prs?|video|videos|menu|window|chat|thread|post|repo|repository|first|second|third|last|"
     r"next|previous|new|one|all|every|everything|apps|app$|applications?|this|that|it|settings for|reply|comments?|profile|account|cart|item)\b")
 
+
+def _app(tool: str, name: str) -> dict | None:
+    """Not "open Music and play my mix": that is two parts, for the agent."""
+    return None if _NOT_AN_APP.search(name) or re.search(r"\b(?:and|then)\b", name) else {"tool": tool, "text": name.title()}
+
+
 # (pattern, action or callable(match) -> action). Keys use Meta for Cmd.
 _Rule = Union[dict, Callable[[re.Match], Union[dict, None]]]
 _RULES: list[tuple[re.Pattern, _Rule]] = [
     (re.compile(r"^(?:scroll|page)(?: (down|up))?(?: (?:a bit|a little|a little bit|some|more))?$"),
      lambda m: {"tool": "scroll", "text": m.group(1) or "down"}),
     (re.compile(r"^scroll (?:all the way )?(?:to the )?(top|bottom)(?: of the page)?$"),
-     lambda m: {"tool": "key", "text": "Home" if m.group(1) == "top" else "End"}),
+     lambda m: {"tool": "scroll", "text": m.group(1)}),   # Home and End do nothing in a side panel or a text field
     (re.compile(r"^(?:go )?back$"), {"tool": "back"}),
     (re.compile(r"^(?:go )?forward$"), {"tool": "key", "text": "Meta+]"}),
     (re.compile(r"^(?:open )?(?:a )?new tab$"), {"tool": "new_tab"}),
@@ -60,9 +66,9 @@ _RULES: list[tuple[re.Pattern, _Rule]] = [
     # The app in front, not one called "App...".
     (re.compile(r"^(?:quit|close|exit) (?:out of )?(?:(?:this|that|the|current) )*app(?:lication)?$"), {"tool": "quit_app", "text": ""}),
     (re.compile(r"^(?:quit|close|exit) (?:out of )?(?:the )?([a-z0-9][a-z0-9 .+-]{1,30}?)(?: app| application)?$"),
-     lambda m: None if _NOT_AN_APP.search(m.group(1)) else {"tool": "quit_app", "text": m.group(1).title()}),
+     lambda m: _app("quit_app", m.group(1))),
     (re.compile(r"^(?:open|launch|start|switch to)(?: up)? (?:the )?([a-z0-9][a-z0-9 .+-]{1,30}?)(?: app)?$"),
-     lambda m: None if _NOT_AN_APP.search(m.group(1)) else {"tool": "open_app", "text": m.group(1).title()}),
+     lambda m: _app("open_app", m.group(1))),
 ]
 
 

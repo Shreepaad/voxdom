@@ -96,6 +96,27 @@ public enum Input {
         return Array(utf16[i..<end])
     }
 
+    /// The flags a keyboard sends with these keys by themselves. macOS's own shortcuts are registered
+    /// with them (Ctrl+Up for Mission Control has the Fn flag).
+    static func ownFlags(_ code: UInt16) -> CGEventFlags {
+        switch Int(code) {
+        case kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow: return [.maskSecondaryFn, .maskNumericPad]
+        case kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete, missionControl,
+             kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12: return .maskSecondaryFn
+        default: return []
+        }
+    }
+
+    /// What the Mission Control key (F3's picture) sends; it has no name in Apple's headers.
+    static let missionControl = 160
+
+    /// Without "use F1, F2, etc. as standard function keys", F3 is the Mission Control key unless Fn is held.
+    static func press(_ name: String, _ flags: CGEventFlags, standardFKeys: Bool) -> (code: UInt16, flags: CGEventFlags)? {
+        guard var code = keyCode(name) else { return nil }
+        if Int(code) == kVK_F3, !standardFKeys, !flags.contains(.maskSecondaryFn) { code = UInt16(missionControl) }
+        return (code, flags.union(ownFlags(code)))
+    }
+
     public static func key(_ code: UInt16, flags: CGEventFlags) {
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         down?.flags = flags
@@ -125,8 +146,9 @@ public enum Input {
             mediaPress(media)
             return
         }
-        guard let code = keyCode(keyName) else { throw VoxdomError.failed("unknown key \(keyName)") }
-        key(code, flags: flags)
+        let standard = UserDefaults.standard.bool(forKey: "com.apple.keyboard.fnState")
+        guard let k = press(keyName, flags, standardFKeys: standard) else { throw VoxdomError.failed("unknown key \(keyName)") }
+        key(k.code, flags: k.flags)
     }
 
     /// The keyboard's special keys (NX_KEYTYPE_*): volume, mute, play, tracks, brightness.
@@ -171,6 +193,7 @@ public enum Input {
             "=": kVK_ANSI_Equal, "`": kVK_ANSI_Grave, "\\": kVK_ANSI_Backslash,
         ]
         if let c = special[n] { return UInt16(c) }
+        if n.filter(\.isLetter) == "missioncontrol" { return UInt16(missionControl) }
         let letters: [Character: Int] = [
             "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F,
             "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,

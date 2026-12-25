@@ -37,6 +37,8 @@ public final class AXSnapshot {
         self.pid = pid; self.app = app; self.window = window
     }
 
+    func number(of el: AXUIElement) -> Int? { refs.first { CFEqual($0.value, el) }?.key }
+
     public var text: String { lines.joined(separator: "\n") }
 
     public func json() -> [String: Any] {
@@ -67,6 +69,8 @@ public final class AXScraper {
     var actionCache: [Int: [(AXUIElement, [String])]] = [:]
     var actionCachePid: pid_t = 0
     var actionCacheStart = Date()
+    /// Which cells of a table only show text, remembered like the actions.
+    var cellCache: [Int: [(AXUIElement, Bool)]] = [:]
 
     static let attrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                         kAXValueAttribute, kAXHelpAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
@@ -94,8 +98,11 @@ public final class AXScraper {
 
     // MARK: - Snapshot
 
-    /// Apps we have already asked to build their accessibility tree (Electron/Chromium).
-    var enhanced: Set<pid_t> = []
+    /// What draws an app's content. Chromium only builds its accessibility tree when asked, and
+    /// Electron is asked in its own way.
+    enum Engine { case chromium, electron, other }
+    /// The apps read so far: their engine, when they were first read and last asked for their tree.
+    var asked: [pid_t: (engine: Engine, first: Date, last: Date?)] = [:]
 
     /// The page the browser extension is reading: its web area is left out here, so what remains is
     /// the browser's own window (tabs, address bar, menus, pop-ups).
@@ -103,17 +110,28 @@ public final class AXScraper {
 
     public func snapshot(pid requested: pid_t? = nil, skipPage: (url: String, title: String)? = nil) throws -> AXSnapshot {
         self.skipPage = skipPage
-        let snap = try scrape(pid: requested)
-        // The first time an Electron app (VS Code, Spotify, Slack...) is asked for its tree it
-        // builds it asynchronously and the first read comes back nearly empty: wait and read again.
-        if !enhanced.contains(snap.pid) {
-            enhanced.insert(snap.pid)
-            if snap.elements.count < 5 {
-                usleep(600_000)
-                return try scrape(pid: snap.pid)
-            }
+        var snap = try scrape(pid: requested), tries = 0
+        // An app asked for its tree for the first time builds it a moment later, and until then
+        // shows little more than its window buttons: wait and read again.
+        while let a = asked[snap.pid], !Stop.asked,
+              Self.readAgain(a.engine, elements: snap.elements.count, nodes: snap.nodeCount, pageElsewhere: skipPage != nil,
+                             tries: tries, seconds: Date().timeIntervalSince(a.first)) {
+            usleep(a.engine == .other ? 600_000 : 300_000)
+            snap = try scrape(pid: snap.pid)
+            tries += 1
         }
         return snap
+    }
+
+    /// Is the tree still being built? `seconds` counts from the first read, so an app that really
+    /// shows this little is waited for once, not at every read. (Python waits 4 s for a read.)
+    static func readAgain(_ engine: Engine, elements: Int, nodes: Int, pageElsewhere: Bool, tries: Int, seconds: TimeInterval) -> Bool {
+        let bare = engine == .other || pageElsewhere ? elements < 5 : nodes < 40
+        switch engine {
+        case .chromium: return bare && seconds < 2.6   // it starts building after two seconds
+        case .electron: return bare && seconds < 1.2
+        case .other: return bare && seconds < 2 && tries == 0
+        }
     }
 
     func scrape(pid requested: pid_t?) throws -> AXSnapshot {
@@ -123,14 +141,14 @@ public final class AXScraper {
         }
         let appEl = AXUIElementCreateApplication(front.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
-        Self.enableEnhancedUI(appEl, bundle: front.bundle, pid: front.pid)
+        askForTree(appEl, pid: front.pid)
 
         let window = AX.element(appEl, kAXFocusedWindowAttribute) ?? AX.element(appEl, kAXMainWindowAttribute)
             ?? AX.elements(appEl, kAXWindowsAttribute).first
         let winTitle = window.flatMap { AX.string($0, kAXTitleAttribute) } ?? ""
         let snap = AXSnapshot(pid: front.pid, app: front.name, window: winTitle)
         if actionCachePid != front.pid || Date().timeIntervalSince(actionCacheStart) > 30 {
-            actionCache = [:]; actionCachePid = front.pid; actionCacheStart = Date()
+            actionCache = [:]; cellCache = [:]; actionCachePid = front.pid; actionCacheStart = Date()
         }
         var w = Walker(scraper: self, snap: snap, deadline: start.addingTimeInterval(timeBudget))
 
@@ -169,6 +187,7 @@ public final class AXScraper {
             header.append("(no window)")
         }
         w.flush(0)
+        w.findFocus(appEl)
         w.otherWindows(AX.elements(appEl, kAXWindowsAttribute), front: window)
         w.assignContexts()
         let common = AXScraper.commonActions(Array(snap.elements.values))
@@ -189,6 +208,7 @@ public final class AXScraper {
         snap.lines = header + lines
         snap.ms = Date().timeIntervalSince(start) * 1000
         snap.timings["actions_ms"] = w.actionSeconds * 1000
+        snap.timings["cells_ms"] = w.cellSeconds * 1000
         snap.timings["action_calls"] = Double(w.actionChecks)
         snap.timings["action_cached"] = Double(w.actionHits)
         snap.timings["nodes"] = Double(snap.nodeCount)
@@ -231,14 +251,33 @@ public final class AXScraper {
         return Array(out.prefix(2))
     }
 
-    static func enableEnhancedUI(_ appEl: AXUIElement, bundle: String, pid: pid_t) {
-        // Electron apps only build their tree when asked; Chromium needs AXEnhancedUserInterface.
-        AX.set(appEl, "AXManualAccessibility", kCFBooleanTrue)
-        let chromium = ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser",
-                        "com.vivaldi.Vivaldi", "org.chromium.Chromium", "com.operasoftware.Opera"]
-        if chromium.contains(where: { bundle.hasPrefix($0) }) {
-            AX.set(appEl, "AXEnhancedUserInterface", kCFBooleanTrue)
-        }
+    func askForTree(_ appEl: AXUIElement, pid: pid_t) {
+        AX.set(appEl, "AXManualAccessibility", kCFBooleanTrue)   // Electron's
+        var a = asked[pid] ?? (Self.engine(of: NSRunningApplication(processIdentifier: pid)?.bundleURL), Date(), nil)
+        if a.engine == .chromium, Self.asksAgain(last: a.last, now: Date()),
+           AX.set(appEl, "AXEnhancedUserInterface", kCFBooleanTrue) != .cannotComplete { a.last = Date() }
+        asked[pid] = a
+    }
+
+    /// Chromium starts two seconds after it was last asked, so asking at every read would put it
+    /// off again and again. Now and then is enough, in case something else turned it off.
+    static func asksAgain(last: Date?, now: Date) -> Bool { last.map { now.timeIntervalSince($0) > 10 } ?? true }
+
+    static func engine(of app: URL?) -> Engine {
+        guard let app else { return .other }
+        let dir = app.path + "/Contents/Frameworks/", list = { (d: String) in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] }
+        return engine(frameworks: list(dir).filter { $0.hasSuffix(".framework") }.map { ($0, list(dir + $0 + "/Resources")) },
+                      infoKeys: (Bundle(url: app)?.infoDictionary ?? [:]).map(\.key))
+    }
+
+    /// Told by the data files Chromium can't run without, whatever the framework is called, or by
+    /// the marks a Chromium browser leaves in a web page it installed as an app. (Qt's web engine
+    /// names its files differently and doesn't know the attribute.)
+    static func engine(frameworks: [(name: String, resources: [String])], infoKeys: [String]) -> Engine {
+        if infoKeys.contains(where: { $0.hasPrefix("CrAppMode") }) { return .chromium }
+        let built = frameworks.filter { $0.resources.contains("icudtl.dat") && $0.resources.contains("resources.pak") }
+        if built.isEmpty { return .other }
+        return built.contains { $0.name.hasPrefix("Electron") } ? .electron : .chromium
     }
 
     static func menuTitles(_ appEl: AXUIElement) -> [String] {
@@ -270,7 +309,7 @@ public final class AXScraper {
     struct Walker {
         let scraper: AXScraper
         let snap: AXSnapshot
-        let deadline: Date
+        var deadline: Date
         var lines: [String] = []
         var textBuf: [String] = []
         var textLines = 0
@@ -278,6 +317,7 @@ public final class AXScraper {
         var systemDialog = false   // walking a background process's dialog (permission prompts...)
         var offscreen = 0
         var dropped = 0
+        var extra = 0   // room for the field with the cursor on a screen that is already full
         var timedOut = false
         var pending: [(Int, AXUIElement?)] = []
         var actionChecks = 0
@@ -285,6 +325,9 @@ public final class AXScraper {
         var actionHits = 0
         var inChoices = false   // inside a list to choose from (an open dropdown)
         var inItems = false     // inside a list whose items are plain groups (Messages' conversations)
+        var row: String?        // inside a numbered row: its own title, "" if it is named by its cells' text
+        var cellSeconds: TimeInterval = 0
+        var columns: [String: Bool] = [:]   // the last answer in each column: is it only text?
 
         /// AXUIElementCopyActionNames costs one call to the app per element: cap how many.
         mutating func actionNames(_ el: AXUIElement) -> [String] {
@@ -300,6 +343,26 @@ public final class AXScraper {
             actionSeconds += Date().timeIntervalSince(t)
             scraper.actionCache[key, default: []].append((el, acts))
             return acts
+        }
+
+        /// A row's cell or text field that only shows text (nothing to type into or press) needs no
+        /// number: thirteen rows of a process list used up all 150. Asking costs a call or two per
+        /// cell: past a time limit, a cell is taken to be like the last one asked in its column.
+        mutating func isOnlyText(_ n: Node) -> Bool {
+            if n.focused { return false }
+            if let known = knownCell(n.el) { return known }
+            let column = "\(n.role) \(Int(n.frame?.minX ?? -1))"
+            guard cellSeconds < AXScraper.maxCellSeconds else { return columns[column] ?? true }
+            let t = Date()
+            let plain = AXScraper.isOnlyText(editable: AX.isSettable(n.el, kAXValueAttribute), actions: { AX.actions(n.el) })
+            cellSeconds += Date().timeIntervalSince(t)
+            scraper.cellCache[Int(CFHash(n.el)), default: []].append((n.el, plain))
+            columns[column] = plain
+            return plain
+        }
+
+        func knownCell(_ el: AXUIElement) -> Bool? {
+            scraper.cellCache[Int(CFHash(el))]?.first { CFEqual($0.0, el) }?.1
         }
 
         mutating func read(_ el: AXUIElement) -> Node {
@@ -358,6 +421,7 @@ public final class AXScraper {
         mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, clip: CGRect?, inWidget: Bool, ctx: [AXUIElement]) {
             if depth > scraper.maxDepth || snap.nodeCount >= scraper.maxNodes { return }
             if Date() > deadline { timedOut = true; return }
+            if row == "", knownCell(el) == true { return }   // the row's line has its text
             let n = read(el)
             if AXScraper.skipRoles.contains(n.role) { return }
             let vis = visible(n.frame, clip)
@@ -392,7 +456,7 @@ public final class AXScraper {
                 // Not a control by role, but it does something (a clickable group, an image with a
                 // menu, an option in a list): number it like any control.
                 flush(indent)
-                guard snap.elements.count < scraper.maxElements else { dropped += 1; return }
+                guard snap.elements.count < scraper.maxElements + extra else { dropped += 1; return }
                 let id = snap.elements.count + 1
                 var label = n.name.isEmpty ? (n.role == "AXStaticText" ? (AX.valueText(n.value) ?? "") : firstText(n.children)) : n.name
                 if label.isEmpty { label = n.help }
@@ -434,6 +498,11 @@ public final class AXScraper {
                     for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: inWidget, ctx: ctx) }
                     return
                 }
+                if let row, ["AXCell", "AXTextField"].contains(n.role), isOnlyText(n) {
+                    let t = AX.valueText(n.value).flatMap { $0.isEmpty ? nil : $0 } ?? n.name
+                    if AXScraper.missing(t, from: row) { textBuf.append(t) }
+                    return
+                }
                 if n.role == "AXRadioButton", n.subrole == "AXTabButton" { short = "tab" }
                 if n.role == "AXCheckBox", n.subrole == "AXSwitch" { short = "switch" }
                 if n.role == "AXTextField", n.subrole == "AXSearchField" { short = "searchfield" }
@@ -447,7 +516,7 @@ public final class AXScraper {
                     return
                 }
                 flush(indent)
-                guard snap.elements.count < scraper.maxElements else { dropped += 1; return }
+                guard snap.elements.count < scraper.maxElements + extra else { dropped += 1; return }
                 let id = snap.elements.count + 1
                 var states: [String] = []
                 if n.focused { states.append("focused"); focusedId = id }
@@ -494,6 +563,9 @@ public final class AXScraper {
                 (inChoices, inItems) = (false, false)
                 defer { (inChoices, inItems) = outer }
                 let inner = n.role == "AXRow" ? ctx + [el] : ctx   // a row's buttons say which row they're in
+                let outerRow = row
+                if n.role == "AXRow" { row = n.name }
+                defer { row = outerRow }
                 for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: inner) }
                 flush(indent + 1)
                 return
@@ -549,6 +621,27 @@ public final class AXScraper {
             return n.roleDesc.lowercased() == plain.lowercased() ? "" : n.roleDesc
         }
 
+        /// The text field with the cursor, when the walk didn't see it as focused: a search field whose
+        /// inner editor has the cursor, or a field the walk never reached (listed here, then).
+        mutating func findFocus(_ app: AXUIElement) {
+            guard focusedId == nil, let f = AX.element(app, kAXFocusedUIElementAttribute) else { return }
+            let isField = AXScraper.fieldRoles.contains(AX.string(f, kAXRoleAttribute) ?? "")
+            var found = AXScraper.focusedId(f, isField: isField, in: snap) { AX.element($0, kAXParentAttribute) }
+            if found == nil, isField, scraper.skipPage == nil {   // else it may be in the page read elsewhere
+                let id = snap.elements.count + 1
+                lines.append("not shown above, but the cursor is in it:")
+                (deadline, extra) = (Date().addingTimeInterval(0.2), 1)
+                walk(f, depth: 0, indent: 1, clip: nil, inWidget: false, ctx: [])
+                if snap.refs[id] != nil { found = id } else { lines.removeLast() }
+            }
+            guard let id = found else { return }
+            focusedId = id
+            if snap.elements[id]?.states.contains("focused") == false {
+                snap.elements[id]?.states.append("focused")
+                rerender()
+            }
+        }
+
         /// The app's windows behind the one being read, numbered: clicking one brings it forward.
         mutating func otherWindows(_ windows: [AXUIElement], front: AXUIElement?) {
             var listed = false
@@ -587,10 +680,11 @@ public final class AXScraper {
                     if let s = AX.valueText(m[kAXValueAttribute]) ?? (m[kAXTitleAttribute] as? String), !s.isEmpty { out.append(s) }
                     continue
                 }
-                if let t = m[kAXTitleAttribute] as? String, !t.isEmpty, role != "AXGroup" { out.append(t) }
                 let kids = (m[kAXChildrenAttribute] as? [AnyObject] ?? []).compactMap {
                     CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
                 }
+                if let t = m[kAXTitleAttribute] as? String, !t.isEmpty, role != "AXGroup" { out.append(t) }
+                else if role == "AXCell", kids.isEmpty, let s = AX.valueText(m[kAXValueAttribute]), !s.isEmpty { out.append(s) }
                 stack.append(contentsOf: kids.reversed())
             }
             return out.joined(separator: "  ").clipped(budget)

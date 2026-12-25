@@ -1,2 +1,5 @@
 <!doctype html><meta charset="utf-8"><title>Tab</title>
-<h1></h1><script>document.title = document.querySelector("h1").textContent = decodeURIComponent(location.search.slice(1));</script>
+<h1></h1><script>
+const [title, host] = decodeURIComponent(location.search.slice(1)).split(" @");   // "Title @a.site.localhost": the same page there
+if (host && location.hostname !== host) location.hostname = host;
+document.title = document.querySelector("h1").textContent = title;</script>

@@ -5,8 +5,6 @@ from pathlib import Path
 
 DIRS = ("/Applications", str(Path.home() / "Applications"), "/System/Applications", "/System/Applications/Utilities")
 
-RUNNING = ("Finder",)   # always there, in none of these folders
-
 
 def installed(dirs=DIRS, limit: int = 120) -> list[str]:
     names: dict[str, None] = {}   # in the order of `dirs`: past the limit, what came with the Mac goes first

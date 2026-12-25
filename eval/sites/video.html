@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Clips - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<main><h1>How a lighthouse is built</h1><video id="v" width="480" height="270" muted playsinline></video>
+<p id="at">0:00 / 4:10</p>
+<button id="pp" onclick="v.paused ? v.play() : v.pause()">Play</button><button id="mute" onclick="v.muted = !v.muted">Mute</button>
+<button onclick="did('like'); this.textContent = 'Liked'">Like</button>
+<h2>Next clips</h2><ul id="more"></ul><h2>Comments</h2><p>Priya: the stairs look steep</p><p>Grace: I went there last year</p></main>
+<script>
+// A real video player, fed from a drawing so there is no file: ?paused, ?sound (it starts playing and muted, as many sites do).
+const v = document.getElementById("v"), c = document.createElement("canvas"), g = c.getContext("2d"), q = new URLSearchParams(location.search);
+c.width = 480; c.height = 270; let n = 0, ready = false;
+setInterval(() => { g.fillStyle = `hsl(${n * 7 % 360} 40% 50%)`; g.fillRect(0, 0, 480, 270); if (!v.paused) n++; at.textContent = `0:${String(n / 5 | 0).padStart(2, "0")} / 4:10`; }, 200);
+v.srcObject = c.captureStream(5); v.muted = !q.has("sound");
+const draw = () => { pp.textContent = v.paused ? "Play" : "Pause"; mute.textContent = v.muted ? "Unmute" : "Mute"; };
+v.onplay = () => { draw(); if (ready) did("play"); }; v.onpause = () => { draw(); if (ready) did("pause"); };
+let quiet = v.muted; v.onvolumechange = () => { draw(); if (ready && v.muted !== quiet) did(v.muted ? "sound off" : "sound on"); quiet = v.muted; };
+(q.has("paused") ? Promise.resolve() : v.play()).then(() => setTimeout(() => { draw(); ready = true; }, 100));
+more.innerHTML = ["Waking up at five for a whole month", "Ten more things to cook in one pan", "Night trains of the north"].map(t => `<li><a href="#" onclick="did('open ${t}'); return false">${t}</a></li>`).join("");
+draw();
+</script></body></html>

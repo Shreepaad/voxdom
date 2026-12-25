@@ -173,7 +173,7 @@ def in_window(page_titles, window_tabs, page_els=()):
         return NativeResult(True, "text")
     web.execute = execute
     s = session(web)
-    s.web, s.screen = web, BrowserWindow(page, window)
+    s.web, s.screen = web, BrowserWindow(page, window, web._tabs)
     return s, told, [i + s.screen.offset for i in range(1, len(window_tabs) + 1)]
 
 
@@ -274,3 +274,16 @@ def test_the_keyboards_own_keys_go_to_the_mac_not_the_page():
             await s.execute({"tool": "key", "element_id": None, "text": k})
     asyncio.run(go())
     assert web.done == ["key"] and len([1 for k, a in s.link.sent if k == "ax_action"]) == 8
+
+
+def test_mission_control_and_its_key_go_to_the_mac():
+    web = FakeWeb()
+    s = session(web)
+
+    async def go():
+        await s.snapshot()
+        for k in ("MissionControl", "mission_control", "Mission Control", "F3", "Shift+F3", "F5", "Meta+F3"):
+            await s.execute({"tool": "key", "element_id": None, "text": k})
+    asyncio.run(go())
+    assert [a["text"] for k, a in s.link.sent if k == "ax_action"] == ["MissionControl", "mission_control", "Mission Control", "F3", "Meta+F3"]
+    assert web.done == ["key", "key"]                               # a page's own shortcuts

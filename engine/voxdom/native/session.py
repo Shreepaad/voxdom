@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from ..browser.session import with_site
 from ..browser.tree import Element
 
 
@@ -35,11 +36,13 @@ class NativeTree:
 
 class BrowserWindow:
     """A browser in front: the page (read by the extension) followed by the browser's own window
-    (every tab, address bar, menus, pop-ups, read through Accessibility), numbered as one screen."""
+    (every tab, address bar, menus, pop-ups, read through Accessibility), numbered as one screen.
+    `tabs`: the open tabs as the extension lists them. It knows their sites, and also the tabs that are
+    scrolled out of the strip or in another window: those are added at the end."""
 
     _ID = re.compile(r"^(\s*(?:Focused: )?\[)(\d+)(?=\])")
 
-    def __init__(self, page, window: NativeTree):
+    def __init__(self, page, window: NativeTree, tabs: list[dict] | None = None):
         self.page, self.window = page, window
         self.url, self.title = page.url, page.title
         self.timings = {**page.timings, **window.timings}
@@ -47,8 +50,78 @@ class BrowserWindow:
         self.offset = max(page.elements, default=0)
         self.elements = {**page.elements, **{k + self.offset: replace(e, id=k + self.offset)
                                              for k, e in window.elements.items()}}
+        self.tabs = tabs or []
+        self._this = next((i for i, t in enumerate(self.tabs, 1) if t.get("targetId") == page.target_id), 0)
+        self._add_sites(could := self.could_be({"tab", "radio"}))
         self.lines = [ln for ln in page.lines if not ln.startswith("Tabs: ")] + ["Browser window:"] + [
-            self._ID.sub(lambda m: f"{m.group(1)}{int(m.group(2)) + self.offset}", ln) for ln in window.lines]
+            self._line(ln) for ln in window.lines]
+        in_strip = {self._this, *itertools.chain(*could.values())}
+        out = [i for i in range(1, len(self.tabs) + 1) if i not in in_strip]
+        self.far = dict(enumerate(out, max(self.elements, default=0) + 1))   # their numbers on this screen -> in `tabs`
+        for n, i in self.far.items():
+            name = with_site(self.tabs[i - 1]["title"][:45] or "Untitled", self.tabs[i - 1])
+            self.elements[n] = Element(n, "tab", name, None, [], None, n, None, None)
+        if self.far:
+            self.lines += ["more open tabs (not in sight):"] + [f'  [{n}] tab "{self.elements[n].name}"' for n in self.far]
+        # Each tab's number on this screen, where that is certain.
+        self.shown_as = {i: f"[{n}]" for n, i in [*self.far.items(), *((n, c[0]) for n, c in could.items() if len(c) == 1)]}
+
+    def _line(self, line: str) -> str:
+        """A line of the window, with the numbers and the tab names of this screen."""
+        m = self._ID.match(line)
+        if not m:
+            return line
+        n = int(m.group(2))
+        old, new = self.window.elements.get(n), self.elements.get(n + self.offset)
+        if old is not None and old.name != new.name:
+            line = line.replace(f'"{old.name}"', f'"{new.name}"', 1)
+        return self._ID.sub(f"{m.group(1)}{n + self.offset}", line)
+
+    def _add_sites(self, could: dict[int, list[int]]) -> None:
+        for n, which in could.items():
+            names = {with_site(self.elements[n].name, self.tabs[i - 1]) for i in which}
+            if len(names) == 1:   # also when it could be one of several, all on the same site
+                self.elements[n].name = names.pop()
+
+    def could_be(self, roles: set[str]) -> dict[int, list[int]]:
+        """For each part of the window with one of these roles, the tabs (as numbered in `tabs`) it can
+        be: one when it's certain. The window may shorten a title or add to it ("... - Audio playing"),
+        and an exact title is never given to a tab that only starts with it."""
+        flat = lambda s: " ".join(s.split())
+        titles = {i: flat(t["title"]) for i, t in enumerate(self.tabs, 1)}
+        cut = lambda n, t: n.endswith("…") and len(n) > 40 and len(t) > len(n) and t.startswith(n[:-1])
+        longer = lambda n, t: bool(t) and n.startswith(t) and re.match(r"\s+[-–—|•(]", n[len(t):]) is not None
+        strip = {k + self.offset: e for k, e in sorted(self.window.elements.items()) if e.role in roles}
+        found, exact = {}, set()
+        for n, e in strip.items():
+            name = flat(e.name)
+            found[n] = [i for i, t in titles.items() if t == name or cut(name, t)]
+            if found[n]:
+                exact.add(n)
+            elif best := max((t for t in titles.values() if longer(name, t)), key=len, default=""):
+                found[n] = [i for i, t in titles.items() if t == best]
+        # The tab in front is known, also among others with its title.
+        front = next((n for n, e in strip.items() if self._this in found[n] and {"selected", "checked"} & set(e.states)), None)
+        if front is not None:
+            found = {n: [self._this] if n == front else [i for i in which if i != self._this] for n, which in found.items()}
+        # Several with the same title: they are in order, if all of them are in sight.
+        for which in {tuple(w) for w in found.values() if w}:
+            same = [n for n in found if tuple(found[n]) == which]
+            if len(same) > len(which):
+                for n in set(same) - exact:
+                    found[n] = []
+                same = [n for n in same if n in exact]
+            if len(same) >= len(which):
+                found |= {n: [which[k]] if len(same) == len(which) else [] for k, n in enumerate(same)}
+        # Otherwise their neighbours can tell which they are.
+        sure = [(n, w[0]) for n, w in found.items() if len(w) == 1]
+        if [i for _, i in sure] == sorted(i for _, i in sure):
+            for n, which in found.items():
+                low = max((i for m, i in sure if m < n), default=0)
+                high = min((i for m, i in sure if m > n), default=len(titles) + 1)
+                found[n] = [i for i in which if low < i < high] if len(which) > 1 else which
+        only = [w[0] for w in found.values() if len(w) == 1]
+        return {n: [] if len(w) == 1 and only.count(w[0]) > 1 else w for n, w in found.items()}
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -57,9 +130,17 @@ class BrowserWindow:
         return self.elements.get(int(element_id))
 
     def window_id(self, element_id) -> int | None:
-        """The daemon's own number for an element of the browser window; None for the page's."""
-        n = int(element_id) - self.offset if element_id is not None else 0
-        return n if n in self.window.elements else None
+        """The daemon's own number for an element of the browser window, 0 for a tab only the extension
+        can reach (see `far`); None for the page's."""
+        if element_id is None:
+            return None
+        n = int(element_id) - self.offset
+        return n if n in self.window.elements else 0 if int(element_id) in self.far else None
+
+    def renumbered(self, detail: str) -> str:
+        """The daemon's message with this screen's numbers for its own: "[2] is a button". Not in quotes:
+        that is text from the screen."""
+        return re.sub(r'".*?"(?=[\s;,.)]|$)|\[(\d+)\]', lambda m: f"[{int(m[1]) + self.offset}]" if m[1] else m[0], detail, flags=re.S)
 
     def typing_in_window(self) -> bool:
         return any("focused" in e.states for e in self.window.elements.values())
@@ -170,10 +251,12 @@ class NativeSession:
 
     @classmethod
     def _media_key(cls, action: dict) -> bool:
+        """Also Mission Control, and F3, which is its key (with Shift or Ctrl it's a shortcut like any other)."""
         if action.get("tool") != "key":
             return False
-        key = (action.get("keys") or action.get("text") or "").split("+")[-1].strip().lower()
-        return re.sub(r"^audio", "", re.sub(r"^media", "", re.sub(r"[_-]", "", key))) in cls.MEDIA_KEYS
+        combo = (action.get("keys") or action.get("text") or "").strip().lower()
+        key = re.sub(r"[\s_-]", "", combo.split("+")[-1])
+        return re.sub(r"^audio", "", re.sub(r"^media", "", key)) in cls.MEDIA_KEYS or key == "missioncontrol" or combo == "f3"
 
     def take_events(self) -> list[str]:
         """What the app reported since the last call (accessibility notifications)."""
@@ -196,7 +279,8 @@ class NativeSession:
                     window = await self._read(skip_url=page.url, skip_title=page.title)
                 except Exception:  # noqa: BLE001
                     return page
-                self.screen = BrowserWindow(page, window)
+                self.screen = BrowserWindow(page, window, getattr(self.web, "_tabs", None))
+                self.web.shown_as = self.screen.shown_as
                 self._in_window = self.screen.typing_in_window()
                 return self.screen
         return await self._read()
@@ -231,30 +315,39 @@ class NativeSession:
                     if len(ids) < len(action["ids"]):
                         return NativeResult(False, "not done: some of these are parts of the page, not the browser's tabs")
                     action = dict(action, ids=ids)
+                r = await self._execute_native(action)
+                if action.get("tool") in ("type", "type_submit"):   # the only ones whose results name elements
+                    r.detail = self.screen.renumbered(r.detail)
+                return r
         return await self._execute_native(action)
 
     # Found by their text: on the page, or else in the browser's window.
     BY_TEXT = {"click", "double_click", "hover", "right_click", "find", "menu_search"}
 
     def _page_tabs(self, ids: list[int]) -> dict[int, int | None]:
-        """The page list's number for each tab picked in the browser's window (None: can't tell).
-        The window may shorten a title or add to it ("... - Audio playing"). Every tab of the window
-        is matched, in order, so two with the same title stay apart and an exact title is never
-        given to a tab that only starts with it."""
-        flat = lambda s: " ".join(s.split())
-        titles = [flat(t["title"]) for t in self.web._tabs]
-        roles = {self.screen.find(i).role for i in ids}
-        strip = [e for e in self.screen.elements.values() if self.screen.window_id(e.id) is not None and e.role in roles]
-        found: dict[int, int | None] = {e.id: None for e in strip}
-        cut = lambda n: n.endswith("…") and len(n) > 40
-        exact = lambda n, t: t == n or (cut(n) and t.startswith(n[:-1]))
-        longer = lambda n, t: bool(t) and re.match(r"\s+[-–—|•(]", n[len(t):]) is not None and n.startswith(t)
-        for fits in (exact, longer):
-            for e in strip:
-                left = [i for i, t in enumerate(titles) if i + 1 not in found.values() and fits(flat(e.name), t)]
-                if found[e.id] is None and left:
-                    found[e.id] = 1 + max(left, key=lambda i: (len(titles[i]) if fits is longer else 0, -i))
-        return {i: found.get(i) for i in ids}
+        """The page list's number for each tab picked in the browser's window (None: can't tell)."""
+        could = self.screen.could_be({self.screen.find(i).role for i in ids})
+        return {i: self.screen.far.get(i) or (could[i][0] if len(could.get(i, [])) == 1 else None) for i in ids}
+
+    async def _use_far_tab(self, action: dict) -> NativeResult:
+        """A tab that isn't in sight: only the extension can go to it."""
+        if action["tool"] not in ("click", "double_click", "switch_tab"):
+            return NativeResult(False, "nothing done: that tab isn't in front; switch_tab to it first")
+        await self._begins()
+        self._in_window = False
+        n = action["element_id"]
+        r = await self.web.execute({"tool": "switch_tab", "element_id": None, "text": str(self.screen.far[n])})
+        return NativeResult(r.ok, f'switched to [{n}] "{self.screen.find(n).name}"' if r.ok else r.detail)
+
+    async def _close_with_far(self, action: dict) -> NativeResult:
+        """Close tabs of which some aren't in sight. Those in the strip first: that stops at one that asks something."""
+        far = [self.screen.far[i] for i in action["ids"] if i in self.screen.far]
+        near = [i for i in action["ids"] if i not in self.screen.far]
+        if near and not (r := await self.execute(dict(action, ids=near))).ok:
+            return r
+        await self.web.execute(dict(action, ids=far))
+        self._in_window = bool(near)
+        return NativeResult(True, f"closed {len(action['ids'])} tab(s)")
 
     async def _read_page_tabs(self, action: dict):
         """Tabs numbered as parts of the browser's window, read through the extension."""
@@ -277,7 +370,13 @@ class NativeSession:
             return await (self.web.execute(action) if self.screen is None else self._read_page_tabs(action))
         if tool == "open_tabs" and self.screen is not None and \
                 any(self.screen.window_id(i) is not None for i in action.get("ids") or []):
+            if all(self.screen.window_id(i) is not None and self.screen.find(i).role in ("tab", "radio") for i in action["ids"]):
+                return NativeResult(False, self.OPEN_ALREADY)
             return NativeResult(False, "only links on the page can be opened in tabs, not parts of the browser's window")
+        if self.screen is not None and eid in self.screen.far:
+            return await self._use_far_tab(action)
+        if tool == "close_tabs" and self.screen is not None and any(i in self.screen.far for i in action["ids"]):
+            return await self._close_with_far(action)
         if tool == "close_tabs" and self.screen is None:   # numbered by the page's "Tabs:" line
             return await self.web.execute(action)
         self._in_window = (self._browser_level(action)
@@ -320,12 +419,27 @@ class NativeSession:
         self._in_window = False
         return await self.web.click_in(item, button, allow)
 
+    OPEN_ALREADY = "not done: these are tabs that are open already; click or switch_tab one of them"
+
+    async def _why_not_links(self, ids: list[int]) -> str:
+        """Why open_tabs can't open these, in a window that is read through Accessibility."""
+        els = [e for i in ids if self.tree is not None and (e := self.tree.find(i))]
+        titles: list[str] = []   # a browser's own list of its tabs has rows, which begin with the title
+        for b in getattr(self.hub, "browsers", []):
+            try:
+                titles += [" ".join(t["title"].split())[:40] for t in await b.page_targets()]
+            except Exception:  # noqa: BLE001
+                pass
+        if els and all(e.role in ("tab", "radio") or any(t and " ".join(e.name.split()).startswith(t) for t in titles) for e in els):
+            return self.OPEN_ALREADY
+        return "needs a web page that Voxdom's browser extension can read, and this isn't one: click them one at a time"
+
     async def _execute_native(self, action: dict) -> NativeResult:
         tool, text, eid = action.get("tool"), (action.get("text") or "").strip(), action.get("element_id")
         if tool == "read_tabs":
             return await self._read_tabs(action["ids"])
         if tool == "open_tabs":
-            return NativeResult(False, "needs Voxdom's browser extension; open them one at a time")
+            return NativeResult(False, await self._why_not_links(action.get("ids") or []))
         if tool == "switch_tab":
             # In a native browser the tabs are on screen as buttons/radios: click it, or Cmd+N.
             if eid is not None:

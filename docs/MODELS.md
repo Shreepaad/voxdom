@@ -12,6 +12,7 @@ Everything Voxdom (and its tests) put on this Mac outside the repo. Sizes as of 
 | Kokoro-82M bf16 (`mlx-community/Kokoro-82M-bf16`) | **not used any more** (old GPU voice path, removed 2026-12-21); safe to delete | Hugging Face cache | ~0.3 GB |
 | Parakeet TDT 0.6B v3, Core ML (FluidAudio) | speech to text, **Neural Engine**, in the app | `~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3` | 469 MB |
 | Parakeet TDT 0.6B v3, MLX (`mlx-community/parakeet-tdt-0.6b-v3`) | **not used any more** (old GPU speech path, removed 2026-12-21); safe to delete | Hugging Face cache | 2.3 GB |
+| Qwen4-35B-A3B 3-bit (`unsloth/Qwen4-35B-A3B-GGUF` UD-IQ3_XXS, draft `incoai/Qwen4-35B-A3B-DFlash2`) | **not used**: tested 2026-12-25, close, kept until decided | Hugging Face cache | 29.5 GB |
 
 Hugging Face cache: `~/.cache/huggingface/hub`. The `models--…` folders hold small files and
 links; the weights themselves are in the shared store `~/.cache/huggingface/hub/blobs` (about
@@ -21,6 +22,7 @@ links; the weights themselves are in the shared store `~/.cache/huggingface/hub/
 Deleted after testing (no longer on disk): Nex-N2.5-mini, Holo4, Ornith 1.5, Nemotron 3.5 Lightning, GLM-4.7-Flash, Muse Glimmer 1.5
 (`bench/model-comparison-2026-12-21.md`), Agents-A1, Qwen4 (and its SSD lookup table;
 again on Splash, with Agent-Venus-35BA3B: `bench/splash-2026-12-24.md`),
+Qwen3.6-35B-A3B 3-bit (UD-IQ3_XXS and UD-Q3_K_XL) and Muse Glimmer 1.5 INT4-Q4_K (`bench/model-comparison-2026-12-25.md`),
 Parakeet v2 (MLX), Kokoro Core ML "v3" chain (973 MB), earlier Ollama models. Results: `bench/model-comparison-2026-12-18.md`,
 `bench/stt/RESULTS.md`, `bench/tts/RESULTS.md`.
 

@@ -27,7 +27,9 @@ DIR = Path(os.environ.get("VOXDOM_SPLASH", Path.home() / ".voxdom" / "splash"))
 VERSION = "1.9.1"
 START_S, ANSWER_S = 180, 120
 OPTIONS = ["--language-only", "--offline", "--no-webui", "--idle-release", "off", "--max-context", "64K",
-           "--max-memory", "28G",
+           # It fills whatever it gets with earlier screens. The weights are 18; with 22 it read 12% more again than
+           # with 28 and was as fast (111 tasks).
+           "--max-memory", "22G",
            "--max-cache-disk", "0",   # what was on your screen never goes to the disk
            # Exact numbers for what was read. With the default (8 bits) some answers changed: it typed
            # an email before the compose window was open.
@@ -61,6 +63,7 @@ def _alive(pid: int) -> bool:
 
 class SplashLLM(LLM):
     MAX_HEADS = 12
+    _lost_opening = 0   # times in a row that keep_prefix found it gone
 
     def __init__(self, model_id: str = DEFAULT_MODEL):
         from mlx_lm.utils import _download, load_tokenizer
@@ -168,16 +171,27 @@ class SplashLLM(LLM):
                 n += self._read(head, stop)
         return n
 
+    def _opening(self, prefix_messages: list[dict]) -> list[int]:
+        """What every step starts with. Up to the screen, not only the instructions: Splash keeps states every 32
+        tokens and drops one when a later one is used instead. When the few words after the instructions crossed
+        such a point, the state for the instructions alone was always gone (3 s to read, after every command)."""
+        text = self.render(prefix_messages + [{"role": "user", "content": "Screen:\n" + self.SENTINEL}])
+        return self.encode(text[: text.rindex(self.SENTINEL)])
+
     def warm_prefix(self, prefix_messages: list[dict]) -> int:
-        toks = self.encode(self._prefix_text(prefix_messages))
+        toks = self._opening(prefix_messages)
         self._read(toks)
         return len(toks)
 
     def keep_prefix(self, prefix_messages: list[dict]) -> None:
         """Between commands. Splash drops the states used longest ago, and later steps start from later ones:
         after some 370 requests the instructions were gone, and the next command read them again for 3 s."""
+        if self._lost_opening > 1:
+            return   # it doesn't help: only costs time
+        toks = self._opening(prefix_messages)
         with self._lock:
-            self._score(self.encode(self._prefix_text(prefix_messages)), [0, 1])
+            _, cached = self._score(toks, [0, 1])
+        self._lost_opening = self._lost_opening + 1 if cached < len(toks) / 2 else 0
 
     def prefill_screen(self, messages: list[dict], checkpoint_before=None, stop=None) -> int:
         full = self.render(messages)

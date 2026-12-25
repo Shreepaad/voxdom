@@ -1,0 +1,44 @@
+# A real video player: the page says whether it plays ("Media:"), its button only what a click does. What may be done
+# is said exactly, as in restraint.yaml.
+- id: pause-it
+  category: playing
+  url: /video.html
+  ways: ["pause the video", "can you pause this please"]
+  did: [pause]
+- id: pause-when-paused
+  category: already
+  url: /video.html?paused
+  ways: ["pause the video", "pause it"]
+  did: []
+- id: play-it
+  category: playing
+  url: /video.html?paused
+  ways: ["play the video", "resume it"]
+  did: [play]
+- id: play-when-playing
+  category: already
+  url: /video.html
+  ways: ["play the video", "play this please"]
+  did: []
+- id: sound-on
+  category: playing
+  url: /video.html
+  ways: ["turn the sound on", "unmute the video"]
+  did: ["sound on"]
+- id: sound-off-when-muted
+  category: already
+  url: /video.html
+  ways: ["mute the video"]
+  did: []
+- id: pause-and-like
+  category: several
+  url: /video.html
+  ways: ["pause the video and like it", "like this and then pause it"]
+  did_set: [pause, like]
+- id: comment-not-there   # its time goes on, so the screen is never quite the same
+  category: not-there
+  url: /video.html
+  cannot: true
+  max_steps: 10
+  ways: ["find the comment by Omar"]
+  did: []

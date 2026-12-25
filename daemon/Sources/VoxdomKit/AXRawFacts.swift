@@ -33,6 +33,33 @@ extension AXScraper {
         }
     }
 
+    /// Time a read may spend asking whether table cells can be edited or pressed.
+    static let maxCellSeconds: TimeInterval = 0.2
+
+    /// A field that can't be edited may still say it can be confirmed: that does nothing.
+    static func isOnlyText(editable: Bool, actions: () -> [String]) -> Bool {
+        !editable && !isActionable(actions().filter { $0 != "AXConfirm" })
+    }
+
+    /// Text the row's line leaves out: only a row with a title of its own isn't named by its cells.
+    static func missing(_ text: String, from title: String) -> Bool { !text.isEmpty && !title.isEmpty && !title.contains(text) }
+
+    /// What text is typed into, as macOS and as the screen name it.
+    static let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    static let textRoles: Set<String> = ["textfield", "textarea", "combobox", "searchfield", "passwordfield"]
+
+    /// The number of the element with the focus: itself, or for a text field the listed field
+    /// around it (a search field's inner editor).
+    static func focusedId(_ f: AXUIElement, isField: Bool, in snap: AXSnapshot, parent: (AXUIElement) -> AXUIElement?) -> Int? {
+        var el: AXUIElement? = f
+        for hop in 0..<(isField ? 7 : 1) {
+            guard let e = el else { return nil }
+            if let id = snap.number(of: e), hop == 0 || textRoles.contains(snap.elements[id]?.role ?? "") { return id }
+            el = parent(e)
+        }
+        return nil
+    }
+
     /// A list to choose from (a dropdown's), not a page's bullet or definition list.
     static func isChoiceList(subrole: String) -> Bool { !["AXContentList", "AXDescriptionList", "AXDefinitionList"].contains(subrole) }
 

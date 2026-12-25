@@ -984,6 +984,22 @@ def test_an_answer_never_picks_someone_with_another_name():
     assert picked(["click 3\nsay: x\n"], FakeEnv(contacts(*names)))[0] == []
 
 
+def test_the_button_of_another_row_than_the_one_they_named_is_not_pressed():
+    people = ("Grace Hopper 9", "Ada Lovelace 10", "Grace Hopper 1")
+    go = lambda outs, request, names=people: picked(outs, FakeEnv(contacts(*names)), request=request, memory=None)
+    # The row below hers, then hers.
+    clicked, prompts = go(["click 2\nsay: x\n", "why: x\nclick 1\n"], "message Grace Hopper 9")
+    assert clicked == [1] and 'they said "Grace Hopper 9"' in prompts[1] and "That one is [1]" in prompts[1]
+    # Another number, and hers isn't on the screen.
+    clicked, prompts = go(["click 3\nsay: x\n"], "message Grace Hopper 12")
+    assert clicked == [] and 'find "Grace Hopper 12"' in prompts[1]
+    # Insisting is fine: it may be right.
+    assert go(["click 2\nsay: x\n", "why: x\nclick 2\n"], "message the one below Grace Hopper 9")[0] == [2]
+    # Both were named, or none exactly.
+    assert go(["click 2\nsay: x\n"], "message Grace Hopper 9 and Ada Lovelace 10")[0] == [2]
+    assert go(["click 2\nsay: x\n"], "message Ada")[0] == [2]
+
+
 def test_answers_that_are_fine_are_left_alone():
     three = ("Grace Kelly", "Grace Hopper", "Grace Jones", "Alan Turing")
     assert picked(["click 3\nsay: x\n"], FakeEnv(contacts(*three, more=False)))[0] == [3]                      # by place

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 
 from .cdp import CDPError, Page
@@ -518,6 +520,58 @@ async def _select_custom(page: Page, el: Element, obj: str, option: str) -> Acti
     return ActionResult(True, f"opened dropdown [{el.id}]; choose the option next")
 
 
+@asynccontextmanager
+async def requests_of(page: Page):
+    """What the page has begun to load since and hasn't got yet."""
+    asked: set[str] = set()
+
+    def on_ask(p, sid):
+        if sid == page.session_id and p.get("type") in ("XHR", "Fetch", "Script"):
+            asked.add(p["requestId"])
+
+    def on_done(p, sid):
+        asked.discard(p.get("requestId"))
+    events = {"Network.requestWillBeSent": on_ask, "Network.loadingFinished": on_done, "Network.loadingFailed": on_done}
+    for event, handler in events.items():
+        page.cdp.on(event, handler)
+    try:
+        await page.send("Network.enable")
+        yield asked
+    finally:
+        for event, handler in events.items():
+            page.cdp.off(event, handler)
+        await page.send("Network.disable")
+
+
+MORE_LOADS = 8      # times a list may grow while scrolling to its end
+END_SECONDS = 8     # of that at most
+END_QUIET = 0.4     # nothing new for this long: that was the end
+END_WAIT = 2        # the same while the page is still loading something
+
+
+async def _scroll_to_end(page: Page, direction: str, x: float, y: float, own: bool) -> ActionResult:
+    """`own`: only the area at that point, not what is around it."""
+    far = 1e9 if direction == "bottom" else -1e9
+    step = lambda mode: page.evaluate(SCROLL_JS % (x, y, 0, far, json.dumps(mode)))
+    async with requests_of(page) as asked:   # before the first step, which can already make it load more
+        moved = await step("own" if own else "any")
+        if moved is None:
+            return ActionResult(True, f"already at the {direction}")
+        if not moved:   # canvas apps and custom scrollers, as in scroll()
+            await page.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": far / 1e4})
+            await asyncio.sleep(0.15)
+            return ActionResult(True, f"scrolled towards the {direction}")
+        began = last = time.monotonic()
+        loads = 0
+        while (idle := time.monotonic() - last) < END_QUIET or (asked and idle < END_WAIT):
+            await asyncio.sleep(0.05)
+            if await step("again"):
+                loads, last = loads + 1, time.monotonic()
+            if loads >= MORE_LOADS or time.monotonic() - began > END_SECONDS:
+                return ActionResult(True, f"scrolled to the {direction} of what has loaded so far; it goes on after that")
+    return ActionResult(True, f"scrolled to the {direction}")
+
+
 async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
                  el: Element | None = None) -> ActionResult:
     m = await page.send("Page.getLayoutMetrics")
@@ -526,6 +580,8 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
         x, y = el.bounds[0] + el.bounds[2] / 2, el.bounds[1] + el.bounds[3] / 2
     else:
         x, y = vp["clientWidth"] / 2, vp["clientHeight"] / 2
+    if direction in ("top", "bottom"):
+        return await _scroll_to_end(page, direction, x, y, own=el is not None)
     dy = vp["clientHeight"] * amount
     dx = 0.0
     if direction == "up":
@@ -536,7 +592,7 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
         return ActionResult(False, f"unknown scroll direction {direction!r}")
     # Scroll the scrollable area under the point directly: instant, no animation to wait for.
     try:
-        moved = await page.evaluate(SCROLL_JS % (x, y, dx, dy))
+        moved = await page.evaluate(SCROLL_JS % (x, y, dx, dy, "null"))
     except CDPError:
         moved = False
     if not moved:
@@ -547,8 +603,10 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
     return ActionResult(True, f"scrolled {direction}")
 
 
+# To an end: "any" takes the first area around the point that can still move that way (null: all are at that
+# end), "own" only the innermost one, "again" the same one as before (what is at the point has moved since).
 SCROLL_JS = """(() => {
-    const [x, y, dx, dy] = [%f, %f, %f, %f];
+    const [x, y, dx, dy, toEnd] = [%f, %f, %f, %f, %s];
     const scrollable = e => {
         if (!(e instanceof Element)) return false;
         if (e === document.scrollingElement) return true;
@@ -556,12 +614,22 @@ SCROLL_JS = """(() => {
         return (dy && /(auto|scroll|overlay)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 1)
             || (dx && /(auto|scroll|overlay)/.test(s.overflowX) && e.scrollWidth > e.clientWidth + 1);
     };
-    let e = document.elementFromPoint(x, y);
-    while (e && !scrollable(e)) e = e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
-    const t = e || document.scrollingElement || document.documentElement;
-    const [bx, by] = [t.scrollLeft, t.scrollTop];
-    t.scrollBy({left: dx, top: dy, behavior: "instant"});
-    return t.scrollLeft !== bx || t.scrollTop !== by;
+    const page = document.scrollingElement || document.documentElement;
+    const around = e => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+    const area = e => { while (e && !scrollable(e)) e = around(e); return e || page; };
+    const move = t => {
+        const [bx, by] = [t.scrollLeft, t.scrollTop];
+        t.scrollBy({left: dx, top: dy, behavior: "instant"});
+        return t.scrollLeft !== bx || t.scrollTop !== by;
+    };
+    if (toEnd === "again") return move(window.__voxdomScrolled);
+    let t = area(document.elementFromPoint(x, y)), long = false;
+    for (;; t = area(around(t))) {
+        window.__voxdomScrolled = t;
+        if (move(t)) return true;
+        long = long || t.scrollHeight > t.clientHeight + 1;
+        if (toEnd !== "any" || t === page) return toEnd && long ? null : false;
+    }
 })()"""
 
 

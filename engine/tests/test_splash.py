@@ -108,12 +108,21 @@ def test_a_screen_read_ahead_is_reused_when_earlier_commands_are_shown(model):
     assert screen in read and screen not in [p for _, p in seen]
 
 
-def test_the_instructions_are_asked_for_again_even_if_they_were_read(model):
-    m, seen, _ = model
-    m._prefix_text = lambda messages: messages[0]["content"]
-    for _ in range(2):
-        m.keep_prefix(ask("You control this Mac."))
-    assert [p for _, p in seen] == ["You control this Mac."] * 2
+def test_the_start_every_step_shares_is_asked_for_again_until_that_does_not_help(model):
+    m, seen, answer = model
+    m.render = lambda messages: "|".join(x["content"] for x in messages)
+    instructions = [{"role": "system", "content": "You control this Mac."}]
+    m.warm_prefix(instructions)
+    real, reads = m._score, []
+    m._score = lambda toks, *a: (reads.append(real(toks, *a)), len(toks))
+    for _ in range(4):
+        m.keep_prefix(instructions)
+    assert {p for _, p in seen} == {"You control this Mac.|Screen:\n"} and len(reads) == 4
+    m._score = real   # gone each time (4 tokens reused): reading it again after every command costs seconds
+    seen.clear()
+    for _ in range(4):
+        m.keep_prefix(instructions)
+    assert len(seen) == 2
 
 
 def test_what_was_reused_is_known_when_a_step_stops_early(model):
