@@ -88,3 +88,30 @@ def test_doing_nothing_and_saying_done_passes_only_where_nothing_was_to_be_done(
     rows = run(monkeypatch, tmp_path, tasks, lambda t: [])
     nothing_wanted = lambda t: [] in [t.get("did"), *t.get("did_one_of", [])] or t.get("changed") == {} or t["category"] == "complaint"
     assert not [t["id"] for t in tasks if t["id"] in rows and rows[t["id"]]["passed"] and (t.get("cannot") or not nothing_wanted(t))]
+
+
+@live
+def test_see_more_on_the_travel_page_opens_the_details():
+    from voxdom.browser import actions as A
+    from voxdom.browser.session import BrowserSession
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(EVAL / "sites")))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    async def go():
+        env = await BrowserSession.connect()
+        try:
+            page = env.page = await env.browser.new_tab("about:blank")
+            seen = []
+            for tab, detail in (("Stays", "1.2 km to the station"), ("Tours", "Starts 10:15")):
+                await A.navigate(page, f"http://127.0.0.1:{server.server_port}/travel.html?tab={tab}")
+                await env.settle("full")
+                await by_hand(env, "click See more")
+                seen.append(detail in await page.evaluate("document.body.innerText"))
+            await env.browser.cdp.send("Target.closeTarget", {"targetId": page.target_id})
+            return seen
+        finally:
+            await env.close()
+    try:
+        assert asyncio.run(go()) == [True, True]
+    finally:
+        server.shutdown()
