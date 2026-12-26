@@ -127,7 +127,7 @@ def test_only_the_same_task_is_compared():
     a = _run([_row("a", True), _row("b", True), _row("c", True)])
     b = _run([_row("a", False), _row("b", False, task="t2"), _row("c", True), _row("new/1", False)])
     out = "\n".join(compare(a, b))
-    assert "lost (1): a " in out and "new or edited in between: b, new" in out
+    assert "lost (1): a " in out and "edited in between or not in both: b, new" in out
     del a["tasks"]   # a run from before this was noted
     assert "lost (3): a " in "\n".join(compare(a, b))
 
@@ -164,6 +164,12 @@ def test_two_runs_of_equal_code_are_seldom_called_different():
         runs = [[sum(r.random() < x for _ in range(3)) / 3 for x in p] for _ in "ab"]
         alarms += chance([y - x for x, y in zip(*runs)]) < 0.05
     assert alarms / 400 < 0.07
+
+
+def test_one_task_that_changed_for_good_is_worth_a_look_even_if_the_total_could_be_chance():
+    a, b = (_run([_row("a", ok) for _ in range(3)] + [_row("b", True)] * 3, repeat=3) for ok in (True, False))
+    out = "\n".join(compare(a, b))
+    assert "could be chance" in out and "always to never, or back, in 3 runs each is probably real" in out
 
 
 def test_the_ways_of_saying_one_thing_are_not_counted_as_separate_proof():

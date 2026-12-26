@@ -213,13 +213,16 @@ def compare(a: dict, b: dict) -> list[str]:
             if was != now:
                 (won if now > was else lost).append((abs(now - was) < 1, f"{i} ({was:.0%} -> {now:.0%})"))
                 diffs[base(i)] += now - was
-    once = min(a["repeat"], b["repeat"]) < 2
+    times = min(a["repeat"], b["repeat"])
     for what, found in (("lost", lost), ("won", won)):
         every, some = ([text for unsteady, text in found if unsteady is u] for u in (False, True))
         out.append(f'{what} ({len(found)}): {", ".join(every) or "-"}' + (f' | not every time: {", ".join(some)}' if some else ""))
     if edited:
-        out.append(f'not compared, new or edited in between: {", ".join(sorted(edited))}')
-    out.append(verdict(list(diffs.values())) + (" Run once, a task that sometimes fails looks like one that always does: use --repeat 3." if once else ""))
+        out.append(f'not compared, edited in between or not in both: {", ".join(sorted(edited))}')
+    out.append(verdict(list(diffs.values())) + (
+        " Run once, a task that sometimes fails looks like one that always does: use --repeat 3." if times < 2 else
+        f" A single task that went from always to never, or back, in {times} runs each is probably real all the same."
+        if times > 2 and any(not unsteady for unsteady, _ in lost + won) else ""))
     if a["files"].keys() == b["files"].keys():
         out += [f'median task {a["median_s"]} -> {b["median_s"]} s ({b["median_s"] - a["median_s"]:+.1f})',
                 *(f'{k.replace("_", " ")} {a[k]}/{a["ran"]} -> {b[k]}/{b["ran"]}' for k in ("false_done", "false_stuck"))]
@@ -495,8 +498,8 @@ async def cmd_eval(args) -> int:
             got = reached(t, did, ok_check, held_before) if tabs_done is None else tabs_done
             told = told_wrong(bool(t.get("cannot") or (t.get("expect_confirm") and asked)), status, said, "".join(heard), got)
             first = steps[0] if steps else {}
-            row = {"id": t["id"], "category": t["category"], "file": where[t["id"]], "task": digest[base(t["id"])], "passed": passed, "status": status,
-                   "told": told,
+            row = {"id": t["id"], "category": t["category"], "file": where[t["id"]], "passed": passed, "status": status,
+                   "told": told, "task": digest[base(t["id"])],
                    "steps": len(steps), "wall_ms": round(wall), "confirm_asked": asked,
                    "first_step_ttft_ms": first.get("ttft_ms"), "speech": speech,
                    "actions": [s.get("raw") for s in steps], "enough": [s.get("enough") for s in steps]}
