@@ -173,7 +173,7 @@ class BrowserSession:
                     return r
                 await asyncio.sleep(0.1)
             # Still here: a page still starting up can drop the click (BBC "Sport"). Open the link.
-            href = await A.link_href(page, el)
+            href = await A.link_href(page, el, only_goes=True)
             if href and href.split("#")[0] != before.split("#")[0] and href.startswith(("http://", "https://")):
                 await A.navigate(page, href)
                 return A.ActionResult(True, f"{r.detail}; it didn't open, so opened its link {href[:80]}")
@@ -184,7 +184,7 @@ class BrowserSession:
             if eid is None:
                 return await self._in_frames_too(page, lambda p: A.on_text(p, text, tool))
             x, y = await A.center_of(page, self.element(eid))
-            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            await A.point_at(page, x, y)
             return A.ActionResult(True, f"pointer over [{eid}]")
         if tool == "right_click":
             if eid is None:
@@ -257,7 +257,7 @@ class BrowserSession:
             self.page = None
             return A.ActionResult(True, f"closed {len(action['ids'])} tab(s)")
         if tool == "open_tabs":
-            urls = action.get("urls") or [await A.link_href(page, self.element(i)) for i in action["ids"]]
+            urls = action.get("urls") or [await A.link_href(page.within(self.element(i).frame_id), self.element(i)) for i in action["ids"]]
             urls = [u for u in urls if u and u.startswith(("http://", "https://"))]
             have = {t["url"].rstrip("/") for t in await self.browser.page_targets()}
             if urls and not (urls := [u for u in dict.fromkeys(urls) if u.rstrip("/") not in have]):

@@ -623,6 +623,14 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 lines.append("  " * indent + _fmt(el))
             return
 
+        # An editor that doesn't say it is one: only the page's own mark that it can be written in.
+        editor = role not in INTERACTIVE and not in_widget and info is not None and info["bounds"] is not None \
+            and info["attrs"].get("contenteditable", "false") in ("", "true", "plaintext-only")
+        if editor:
+            role, clickable_generic = "textbox", False
+            node["value"] = {"value": first_text(node, 300)}
+            name = name or info["attrs"].get("data-placeholder") or "text editor"
+
         if role in INTERACTIVE or clickable_generic or icon:
             if role == "MenuListOption" or (role == "option" and in_widget and vis is None):
                 return   # the browser's own dropdown: its choices are in options=[...]
@@ -783,7 +791,8 @@ def _made_name(info: dict | None) -> str:
         for key in ("name", "id", "data-icon", "data-testid", "class"):
             said = a.get(key) or ""
             if key == "class":
-                said = " ".join(x or y for x, y in _ICON_CLASS.findall(said))
+                only = re.fullmatch(r"\s*[a-z]{2,3}-([a-z][a-z-]+)\s*", said)   # "ql-bold" and nothing else
+                said = only[1] if only else " ".join(x or y for x, y in _ICON_CLASS.findall(said))
             split = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", said)
             words += [w for w in re.findall(r"(?<![^\W_])[a-z]{3,}(?![^\W_])", split.lower().replace("_", " "))
                       if not _NOT_A_NAME.fullmatch(w) and w not in words]

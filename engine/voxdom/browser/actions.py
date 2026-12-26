@@ -201,6 +201,28 @@ async def mouse_click(page: Page, x: float, y: float, clicks: int = 1) -> None:
         await page.send("Input.dispatchMouseEvent", dict(base, type="mouseReleased"))
 
 
+OPENED_JS = """(async () => {
+    const end = new Promise(r => setTimeout(r, 900));
+    await new Promise(r => setTimeout(r, 300));   // menus wait a little, in case the pointer is only passing
+    const moving = document.getAnimations().filter(a => a.playState === "running" && a.effect && a.effect.getComputedTiming().endTime < 2000);
+    await Promise.race([end, Promise.allSettled(moving.map(a => a.finished))]);
+})()"""
+
+
+async def point_at(page: Page, x: float, y: float) -> None:
+    """Rest the pointer there, and give what opens under it the time to."""
+    if not await page.evaluate("window.__voxdomPointed || !(window.__voxdomPointed = true)"):
+        # Some menus only open for a pointer that comes from somewhere, not for one that is suddenly there.
+        for away in (60, 30):
+            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y + away})
+            await asyncio.sleep(0.03)
+    await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    try:
+        await page.evaluate(OPENED_JS, await_promise=True)
+    except CDPError:
+        pass
+
+
 async def click(page: Page, el: Element, double: bool = False) -> ActionResult:
     obj = await _object_id(page, el)
     center: tuple[float, float] | None
@@ -238,13 +260,15 @@ MEDIA_JS = """(() => {
 })()"""
 
 
-async def link_href(page: Page, el: Element) -> str:
-    """The address a link element points to ("" if it isn't a link)."""
+async def link_href(page: Page, el: Element, only_goes: bool = False) -> str:
+    """The address a link element points to ("" if it isn't a link). `only_goes`: nor if it does something else
+    than open that in this tab, as one that opens a menu does, or one in a frame."""
     try:
         obj = await _object_id(page, el)
         r = await page.send("Runtime.callFunctionOn", {
-            "objectId": obj, "returnByValue": True,
-            "functionDeclaration": "function(){ const a = this.closest('a'); return a ? a.href : ''; }"})
+            "objectId": obj, "returnByValue": True, "arguments": [{"value": only_goes}],
+            "functionDeclaration": """function(only) { const a = this.closest("a");
+                return a && !(only && (window !== window.top || a.matches("[aria-haspopup]:not([aria-haspopup=false]),[aria-expanded],[role=button]"))) ? a.href : ""; }"""})
         return (r.get("result") or {}).get("value") or ""
     except Exception:  # noqa: BLE001
         return ""
@@ -798,7 +822,7 @@ async def on_text(page: Page, query: str, tool: str) -> ActionResult:
     if tool == "right_click":
         return await right_click_at(page, x, y)
     if tool == "hover":
-        await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        await point_at(page, x, y)
         return ActionResult(True, f"pointer over {r['text']!r}")
     await mouse_click(page, x, y, clicks=2 if tool == "double_click" else 1)
     return ActionResult(True, f"clicked {r['text']!r}")
