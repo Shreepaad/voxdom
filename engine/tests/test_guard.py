@@ -223,7 +223,8 @@ def test_password_in_front_blocks_typing_without_a_number():
 
 def test_a_click_by_place_is_judged_by_what_is_there():
     at = lambda under, said="the red one": asks({"tool": "vision_click", "text": said, "under": under})
-    assert at("Delete account") and at("Send") and not at("Zoom in", "next to the delete button")
+    assert at("Delete account") and at("Send") and not at("Zoom in")
+    assert at("Zoom in", "the Delete account button")   # a harmless name there doesn't undo what it was taken for
     assert asks({"tool": "vision_click", "text": "the delete button"})   # nothing known there: as described
 
 

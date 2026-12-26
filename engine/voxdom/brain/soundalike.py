@@ -215,6 +215,10 @@ def _things(names: list[str]) -> dict[str, list[str]]:
             for n in names if (t := _tokens(n))}
 
 
+def is_site(name: str) -> bool:
+    return bool(_SITE.fullmatch(name.lower()))
+
+
 def put_right(heard: str, changes: list[tuple[str, str]]) -> str:
     """What was heard, with names in it replaced: (as heard, the name), in the order they were said."""
     out, rest = "", heard
@@ -227,9 +231,9 @@ def put_right(heard: str, changes: list[tuple[str, str]]) -> str:
 
 def surely_right(heard: str, changes: list[tuple[str, str]], apps: list[str], sites: list[str]) -> tuple[str, list]:
     """The request with the recognizer's changes that need no second look: the same letters ("Code Forces"), an app or a site.
-    And the others: it may have been someone else's name."""
+    And the others: it may have been someone else's name, or a site that only the screen named."""
     known = {x for shorts in _things([*apps, *sites]).values() for x in shorts}
-    fine = lambda was, name: _letters(was) == _letters(name) or _join(name) in known or bool(_SITE.fullmatch(name.lower()))
+    fine = lambda was, name: _letters(was) == _letters(name) or _join(name) in known
     # A doubtful one stays as it was heard, and keeps its place.
     return put_right(heard, [(w, n if fine(w, n) else w) for w, n in changes]), [(w, n) for w, n in changes if not fine(w, n)]
 

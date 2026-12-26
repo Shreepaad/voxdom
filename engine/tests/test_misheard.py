@@ -192,7 +192,8 @@ def test_the_recognizer_is_told_the_names_on_screen_apps_and_sites():
 @pytest.mark.parametrize("heard, changes, request_, doubtful", [
     ("open Code Forces", [("Code Forces", "Codeforces")], "open Codeforces", []),                    # the same letters
     ("open Obsidien", [("Obsidien", "Obsidian")], "open Obsidian", []),                              # an app
-    ("go to Vicus.org", [("Vicus.org", "lichess.org")], "go to lichess.org", []),                    # a site
+    ("go to Vicus.org", [("Vicus.org", "lichess.org")], "go to Vicus.org", [("Vicus.org", "lichess.org")]),   # a site from the screen
+    ("go to lichess . org", [("lichess . org", "lichess.org")], "go to lichess.org", []),            # a site, said as such
     ("message Alena hi", [("Alena", "Elena")], "message Alena hi", [("Alena", "Elena")]),            # maybe someone else
     ("in Obsidien ask Alena", [("Obsidien", "Obsidian"), ("Alena", "Elena")], "in Obsidian ask Alena", [("Alena", "Elena")]),
 ])
