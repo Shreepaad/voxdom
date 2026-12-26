@@ -724,6 +724,8 @@ class Sure(Judge):
         self.p, self.asked = p, 0
 
     def yes(self, messages, checkpoint_before=None):
+        if "a second time?" in messages[-1]["content"]:   # pressing it again: see test_careful.py
+            return 0.0
         self.asked += 1
         return self.p
 

@@ -163,6 +163,8 @@ class Careful(FakeLLM):
         return self.kind, self.sure
 
     def yes(self, messages, checkpoint_before=None):
+        if "a second time?" in messages[-1]["content"]:   # pressing it again: see test_careful.py
+            return 0.0
         if checkpoint_before:       # is the screen finished?
             return 1.0
         if not self.prompts:        # asked before the first step

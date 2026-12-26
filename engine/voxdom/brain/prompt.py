@@ -418,6 +418,29 @@ def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
              "that. Answer yes or no."}]
 
 
+def loses_question(request: str, says: str, button: str) -> list[dict]:
+    """A question came up on the way ("Report exists. Replace it?"): does the answer the assistant wants to give lose
+    something the user didn't say may go? Then it's theirs to give."""
+    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIn the middle of that, this came '
+             f'up on the screen:\n{says}\nIf the assistant presses "{button[:60]}", will something be replaced, deleted, '
+             "thrown away or lost that the user did not say may go? Answer no if their words already ask for that, or if "
+             "nothing is lost. Answer yes or no."}]
+
+
+def once_question(request: str, button: str) -> list[dict]:
+    """Nothing showed whether that worked: would pressing it again do it twice?"""
+    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIt pressed the button '
+             f'"{button[:60]}". Suppose that worked without showing it, and it presses the button once more: would something '
+             "then have been sent, bought, added, deleted or done a second time? Answer yes or no."}]
+
+
+def same_again_question(request: str, was: str, button: str) -> list[dict]:
+    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIt pressed "{was[:60]}", which may have '
+             f'worked, but nothing shows it. Now it wants to press "{button[:60]}". If the first one did work, would this do the '
+             "same thing a second time? Looking for whether it worked (a list, an order page) is fine: answer no for that. "
+             "Answer yes or no."}]
+
+
 def which_items(request: str, fits: str, context: list[str] | None = None) -> list[dict]:
     """Asks of one item of a list whether it fits (see LLM.yes_each)."""
     if context:
