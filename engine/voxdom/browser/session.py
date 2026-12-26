@@ -102,10 +102,27 @@ class BrowserSession:
 
     # ------------------------------------------------------------- persistence (CLI)
 
+    async def hrefs(self, ids: list[int]) -> list[str]:
+        return [u for i in ids if (u := await A.link_href(self.page, self.element(i)))]
+
+    async def label_at(self, point: str) -> str:
+        """What a click at "x,y" would press ("" if nothing there has a name)."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        return await self.page.evaluate("""((x, y) => {
+            let e = document.elementFromPoint(x, y);
+            while (e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y) && e.shadowRoot.elementFromPoint(x, y) !== e)
+                e = e.shadowRoot.elementFromPoint(x, y);
+            e = e && e.closest('button,a,input,summary,[role=button],[role=link],[role=menuitem],[role=option]');
+            return e ? (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim().slice(0, 200) : '';
+        })(%f, %f)""" % (x, y)) or ""
+
     def save_state(self) -> None:
         if self.tree:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            (STATE_DIR / "last_tree.json").write_text(json.dumps(self.tree.to_json()))
+            p = STATE_DIR / "last_tree.json"
+            p.touch(mode=0o600)
+            p.chmod(0o600)
+            p.write_text(json.dumps(self.tree.to_json()))
 
     def load_state(self) -> TreeSnapshot | None:
         p = STATE_DIR / "last_tree.json"

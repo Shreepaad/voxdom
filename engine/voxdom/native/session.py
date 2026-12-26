@@ -10,6 +10,7 @@ from typing import Any
 
 from ..browser.session import with_site
 from ..browser.tree import Element
+from ..safety.guard import RISKY_WORDS
 
 
 @dataclass
@@ -465,6 +466,8 @@ class NativeSession:
             action = {"tool": "drag", "element_id": None, "text": f"{x1:.0f},{y1:.0f} {x2:.0f},{y2:.0f}"}
         elif tool in ("click", "double_click") and eid is None and text:
             action = dict(action, tool="click_text", count=2 if tool == "double_click" else 1)
+        elif tool == "menu_search":
+            action = dict(action, risky=RISKY_WORDS)   # "Move to" finds "Move to Trash": it says so instead of choosing it
         elif tool in ("hover", "right_click") and eid is None and text:
             action = dict(action, tool=tool + "_text")
         r = await self.link.request("ax_action", action=action, pid=self.pid,
@@ -523,6 +526,19 @@ class NativeSession:
                 await self.web.settle(kind)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def hrefs(self, ids: list[int]) -> list[str]:
+        """Where links of the page go, as far as the browser says."""
+        if self.web is None:
+            return []
+        return await self.web.hrefs([i for i in ids if self.screen is None or self.screen.window_id(i) is None])
+
+    async def label_at(self, point: str) -> str:
+        """The name of the smallest thing at this place on the screen, of those that were read."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        here = [e for e in (self.tree.elements.values() if self.tree else ()) if e.bounds and e.name
+                and e.bounds[0] <= x <= e.bounds[0] + e.bounds[2] and e.bounds[1] <= y <= e.bounds[1] + e.bounds[3]]
+        return min(here, key=lambda e: e.bounds[2] * e.bounds[3]).name if here else ""
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         if self.web is not None and not (self.screen and self.screen.window_id(el.id) is not None):

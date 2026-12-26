@@ -82,6 +82,7 @@ public final class EngineLink {
             guard let head = readExactly(5) else { break }
             let type = head[0]
             let len = Int(UInt32(head[1]) << 24 | UInt32(head[2]) << 16 | UInt32(head[3]) << 8 | UInt32(head[4]))
+            guard len <= 64 << 20 else { break }   // as in framing.py
             guard let payload = len > 0 ? readExactly(len) : Data() else { break }
             if type == Self.JSON, let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] { onFrame?(obj) }
         }
