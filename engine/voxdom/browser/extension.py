@@ -1,29 +1,32 @@
 """The Voxdom browser extension: DevTools commands for the user's everyday browser.
 
 A debug port only works on a separate profile, so for your own Brave/Chrome the extension
-(`extension/` in the repo) connects here and runs the same DevTools commands with
-chrome.debugger. To the rest of the engine it is just another `Browser`: same page reading,
-same actions, same code the evals test.
+(`extension/` in the repo) runs the same DevTools commands with chrome.debugger. The browser
+connects it to a private socket here through a small program (host.py). To the rest of the engine
+it is just another `Browser`: same page reading, same actions, same code the evals test.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
 import re
+import socket
+import struct
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.typing import Origin
 
-from .cdp import CDP, Browser, Page
+from . import host
+from .cdp import CDP, Browser, CDPError, Page
 
 log = logging.getLogger("voxdom.extension")
 
-PORT = int(os.environ.get("VOXDOM_EXT_PORT", "47615"))
-EXTENSION_ID = "odbcipabonmpffcabpkioeanebhffgoi"   # fixed by the key in extension/manifest.json
-VERSION = "0.2.0"   # as in extension/manifest.json; raise both when the extension changes
-ORIGIN = f"chrome-extension://{EXTENSION_ID}"
+VERSION = "0.3.0"   # as in extension/manifest.json; raise both when the extension changes
+OLD_PORT = 47615    # where versions before 0.3.0 connect
+OLD_SECONDS = 75    # they try every 5 s, or every 30 s when the browser has put them to sleep
+TO_BROWSER = 1024 * 1024          # the longest message a browser takes from a program,
+FROM_BROWSER = 64 * 1024 * 1024   # and the longest it gives to one
 # Pages a browser won't let extensions use: these stay on Accessibility.
 _OFF_LIMITS = ("chrome://", "brave://", "edge://", "arc://", "chrome-extension://", "devtools://",
                "view-source:", "https://chrome.google.com/webstore", "https://chromewebstore.google.com")
@@ -49,6 +52,40 @@ class ExtensionBrowser(Browser):
         return await self.attach(t)
 
 
+class Link:
+    """One extension, used by CDP like a websocket. A message is its length (4 bytes) and its JSON,
+    as browsers do it; the host passes both on as they are."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader, self.writer = reader, writer
+
+    async def send(self, text: str) -> None:
+        data = text.encode()
+        if len(data) > TO_BROWSER:
+            raise CDPError("too long to pass on to the browser")
+        try:
+            self.writer.write(struct.pack("=I", len(data)) + data)
+            await self.writer.drain()
+        except (ConnectionError, RuntimeError) as e:
+            raise CDPError("the browser extension is no longer connected") from e
+
+    async def recv(self) -> bytes:
+        size, = struct.unpack("=I", await self.reader.readexactly(4))
+        if size > FROM_BROWSER:
+            raise ValueError(f"message too long: {size}")
+        return await self.reader.readexactly(size)
+
+    async def __aiter__(self):
+        try:
+            while True:
+                yield await self.recv()
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+            pass
+
+    async def close(self) -> None:
+        self.writer.close()
+
+
 def usable(url: str) -> bool:
     return bool(url) and not url.startswith(_OFF_LIMITS)
 
@@ -58,31 +95,59 @@ class ExtensionHub:
 
     def __init__(self) -> None:
         self.browsers: list[ExtensionBrowser] = []
+        self.too_old = ""       # the browser with an extension that can't connect any more
         self._changed = asyncio.Event()
 
-    async def start(self, port: int = PORT) -> None:
-        # origins=[ORIGIN]: web pages can open sockets to 127.0.0.1 too, but they can't fake the
-        # Origin header, so only the extension gets in.
-        self._server = await serve(self._handle, "127.0.0.1", port, origins=[Origin(ORIGIN)],
-                                   max_size=256 * 1024 * 1024, ping_interval=None)
-        log.info("waiting for the browser extension on 127.0.0.1:%d", port)
+    async def start(self) -> None:
+        host.FOLDER.mkdir(mode=0o700, parents=True, exist_ok=True)
+        host.FOLDER.chmod(0o700)
+        new = host.SOCKET.with_suffix(".new")
+        new.unlink(missing_ok=True)
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(str(new))
+        new.chmod(0o600)
+        self._server = await asyncio.start_unix_server(self._handle, sock=s, limit=4 * host.BUFFER)
+        new.rename(host.SOCKET)     # last: hosts waiting for it connect the moment it appears
+        log.info("waiting for the browser extension on %s", host.SOCKET)
 
-    async def _handle(self, ws: ServerConnection) -> None:
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        link = Link(reader, writer)
         try:
-            hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            hello = json.loads(await asyncio.wait_for(link.recv(), 5))
+            if hello.get("type") != "hello":
+                raise ValueError("not the extension")
         except Exception:  # noqa: BLE001
+            writer.close()
             return
-        if hello.get("type") != "hello":
-            return
-        b = ExtensionBrowser(CDP(ws), str(hello.get("browser", "browser")), str(hello.get("version") or ""))
+        b = ExtensionBrowser(CDP(link), str(hello.get("browser", "browser")), str(hello.get("version") or ""))
         self.browsers.append(b)
+        if self.too_old == b.name:
+            self.too_old = ""
         self._changed.set()
         log.info("browser extension connected (%s)", b.name)
         try:
-            await ws.wait_closed()
+            await asyncio.wait([b.cdp._reader])
         finally:
             self.browsers.remove(b)
+            writer.close()
             log.info("browser extension disconnected (%s)", b.name)
+
+    async def look_for_old(self, port: int = OLD_PORT, seconds: float = OLD_SECONDS) -> None:
+        """An extension from before 0.3.0 still tries the port it used, and nothing would say why it
+        no longer works. For a short while after starting, see if one does. It is only noted, to tell
+        the user how to update it: no command is ever sent there."""
+        seen = asyncio.Event()
+
+        async def note(ws: ServerConnection) -> None:
+            hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.too_old = re.sub(r"[^\w .]", "", str(hello.get("browser", "")))[:30] or "your browser"
+            log.warning("the browser extension in %s is too old to connect: reload it", self.too_old)
+            seen.set()
+        try:
+            async with serve(note, "127.0.0.1", port, origins=[Origin(f"chrome-extension://{host.EXTENSION_ID}")], max_size=4096):
+                await asyncio.wait_for(seen.wait(), seconds)
+        except (OSError, asyncio.TimeoutError):
+            pass
 
     async def wait_for_browser(self, timeout: float = 20) -> ExtensionBrowser:
         async def first():

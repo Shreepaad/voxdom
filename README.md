@@ -82,6 +82,7 @@ Environment variables:
 
 - **Models:** run locally. The engine runs with `HF_HUB_OFFLINE=1`.
 - **Logs:** request traces (what you asked, the actions, timings) are stored in `~/.voxdom/logs`; page text and answers about it are not saved. Password field values are never read or logged.
+- **Browser extension:** the browser connects it to Voxdom through a private socket in your home folder. It runs only the commands Voxdom uses.
 - **Debug Chrome:** its DevTools port listens on 127.0.0.1 only, but any local process can control that browser while it runs.
 
 ## License

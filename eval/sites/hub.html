@@ -8,7 +8,7 @@ const products = [["Arc kettle", 49, "2 years", "1.4 kg", 1], ["Birch kettle", 3
 const events = [["Team lunch", "Tuesday 12:30", "Canteen"], ["Dentist", "Wednesday 4:15 PM", "Mill Road 3"], ["Book club", "Thursday 7:00 PM", "Library, room 2"]];
 const people = ["Alan Turing", "Grace Hopper", "Omar Reyes", "Priya Shah"], chats = {};
 let todos = ["Water the plants", "Call the bank", "Return the drill", "Book a train"], notes = [["Packing", "Socks, charger"]], cart = [];
-let set = { "Dark mode": false, "Sounds": true, "Weekly report": false }, lang = "English", who = null, item = null, note = null, page = "Home";
+let set = { "Dark mode": false, "Sounds": true, "Weekly report": false }, tongue = "English", who = null, item = null, note = null, page = "Home";
 const $ = x => document.getElementById(x), esc = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 const btn = (label, js, name) => `<button onclick="${js}"${name ? ` aria-label="${esc(name)}"` : ""}>${esc(label)}</button>`;
 const views = {
@@ -27,7 +27,7 @@ const views = {
     `<div class="row"><span>${esc(t)}</span>${btn("Done", `end('finish',${i})`)}${btn("Delete", `end('delete',${i})`)}</div>`).join("")}`,
   Calendar: () => `<h1>This week</h1><ul>${events.map(e => `<li>${e[0]}, ${e[1]}, ${e[2]}</li>`).join("")}</ul>`,
   Settings: () => `<h1>Settings</h1>${Object.keys(set).map(k => `<p><label><input type="checkbox" ${set[k] ? "checked" : ""} onchange="set['${k}']=this.checked;did('${k} '+(this.checked?'on':'off'))"> ${k}</label></p>`).join("")}
-    <p><label>Language <select id="lang" onchange="lang=this.value;did('language '+lang)">${["English", "French", "German", "Spanish"].map(l => `<option ${l === lang ? "selected" : ""}>${l}</option>`).join("")}</select></label></p>${btn("Save settings", "did('save settings');$('ok').textContent='Saved'")}<p id="ok"></p>`,
+    <p><label>Language <select id="lang" onchange="tongue=this.value;did('language '+tongue)">${["English", "French", "German", "Spanish"].map(l => `<option ${l === tongue ? "selected" : ""}>${l}</option>`).join("")}</select></label></p>${btn("Save settings", "did('save settings');$('ok').textContent='Saved'")}<p id="ok"></p>`,
 };
 function draw() {
   $("nav").innerHTML = Object.keys(views).map(v => `<button ${v === page ? 'aria-current="page"' : ""} onclick="go('${v}')">${v}${v === "Cart" && cart.length ? ` (${cart.length})` : ""}</button>`).join("");

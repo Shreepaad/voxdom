@@ -124,7 +124,8 @@ class Engine:
         try:
             await self.extensions.start()
         except OSError as e:
-            log.warning("browser extension port unavailable: %s", e)
+            log.warning("the browser extension can't connect: %s", e)
+        asyncio.ensure_future(self.extensions.look_for_old())
         asyncio.ensure_future(self._speaker())
         log.info("listening on %s", SOCKET_PATH)
         async with server:
@@ -460,13 +461,17 @@ class Engine:
             await self._mention_old_extension()
 
     async def _mention_old_extension(self) -> None:
-        """Once, after a command that went well: the browser still runs the extension it loaded long ago."""
-        old = next((b for b in self.extensions.browsers if b.outdated), None)
-        if old is None or self.told_old or not self.memory.last or self.memory.last["status"] not in ("done", "answer"):
+        """Once, after a command: the browser still runs the extension it loaded long ago. One that
+        still works waits for a command that went well; one that can't connect any more doesn't."""
+        lost = self.extensions.too_old
+        name = lost or next((b.name for b in self.extensions.browsers if b.outdated), None)
+        when = ("done", "answer", "error", "stuck", "max_steps") if lost else ("done", "answer")
+        if not name or self.told_old or not self.memory.last or self.memory.last["status"] not in when:
             return
         self.told_old = True
-        page = "brave://extensions" if "brave" in old.name.lower() else "chrome://extensions"
-        tip = f"By the way, the Voxdom extension in {old.name} is an older version. To update it, open {page} and press its reload button."
+        page = "brave://extensions" if "brave" in name.lower() else "chrome://extensions"
+        tip = (f"By the way, the Voxdom extension in {name} is an older version"
+               + (" and no longer works" if lost else "") + f". To update it, open {page} and press its reload button.")
         if self.speech_enabled:
             await self._say(tip)
         else:
