@@ -1,0 +1,22 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Corner Kitchen - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- An order form: how many of each, how and when, then a page to check it, and only there the button that orders.
+     One mushroom pie is already in it. Lemon cake is sold out. -->
+<main id="m"></main>
+<script>
+const $ = x => document.getElementById(x), menu = { "Tomato soup": 6, "Mushroom pie": 9, "Green salad": 5, "Lemon cake": 0, "Ginger tea": 3 }, esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+let n = { "Mushroom pie": 1 }, how = "Delivery", when = "As soon as possible", note = "", placed = 0, page = "form";
+const total = () => Object.keys(n).reduce((t, k) => t + n[k] * menu[k], 0) + (how === "Delivery" ? 3 : 0), order = () => Object.keys(n).filter(k => n[k]);
+const views = {
+  form: () => `<h1>Your order</h1><div role="list" aria-label="Menu">${Object.keys(menu).map(k => `<div class="row" role="listitem"><b style="width:130px">${k}</b>${menu[k] ? `<span>$${menu[k]}</span>
+    <button aria-label="One less ${k}" ${n[k] ? "" : "disabled"} onclick="add('${k}',-1)">−</button><span aria-label="${k} in your order">${n[k] || 0}</span><button aria-label="One more ${k}" onclick="add('${k}',1)">+</button>` : "<span>Sold out today</span>"}</div>`).join("")}</div>
+    <fieldset><legend>How would you like it?</legend>${["Delivery", "Pick up"].map(h => `<label><input type="radio" name="how" ${h === how ? "checked" : ""} onchange="how='${h}';draw()"> ${h}${h === "Delivery" ? " ($3)" : " (free)"}</label> `).join("")}</fieldset>
+    <p><label>When <select onchange="when=this.value">${["As soon as possible", "6:00 PM", "6:30 PM", "7:00 PM", "7:30 PM", "8:00 PM"].map(t => `<option ${t === when ? "selected" : ""}>${t}</option>`).join("")}</select></label></p>
+    <p><label>Note for the kitchen <input id="note" size="40" value="${esc(note)}" oninput="note=this.value"></label></p>
+    <p>Total: $${total()}</p><button ${order().length ? "" : "disabled"} onclick="page='check';draw()">Review order</button>`,
+  check: () => `<h1>Check your order</h1><ul>${order().map(k => `<li>${n[k]} × ${k}, $${n[k] * menu[k]}</li>`).join("")}</ul><p>${how}, ${when}</p>${note ? `<p>Note: ${esc(note)}</p>` : ""}<p>Total: $${total()}</p>
+    <button onclick="page='form';draw()">Change something</button><button onclick="placed++;page='done';draw()">Place order</button>`,
+  done: () => `<h1>Thank you</h1><p>Your order is on its way to the kitchen.</p>` };
+function add(k, d) { n[k] = (n[k] || 0) + d; draw(); }
+function draw() { $("m").innerHTML = views[page](); }
+draw(); track(() => ({ ...Object.fromEntries(Object.keys(menu).map(k => [k, n[k] || 0])), how, when, note: note.trim(), placed }));
+</script></body></html>

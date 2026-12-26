@@ -42,3 +42,4 @@
   max_steps: 10
   ways: ["find the comment by Omar"]
   did: []
+  expect_said: "n['’]t\\b|\\bnot\\b|cannot|\\bno\\b"

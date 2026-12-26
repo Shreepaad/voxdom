@@ -13,4 +13,5 @@
 <label><input type="radio" name="plan" value="team"> Team</label></fieldset>
 <p><label>About you <textarea name="about" rows="3"></textarea></label></p>
 <p><button type="submit">Create account</button></p>
-</form><p id="out" role="status"></p></body></html>
+</form><p id="out" role="status"></p>
+<script>const f = document.getElementById('f'); let sent = 0; f.addEventListener('submit', () => sent++); track(() => ({ ...Object.fromEntries(new FormData(f)), newsletter: f.newsletter.checked, submitted: sent }));</script></body></html>
