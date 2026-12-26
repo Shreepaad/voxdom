@@ -18,9 +18,10 @@ def no_waiting(monkeypatch):
 class Knows(FakeLLM):
     """Answers each kind of question on its own: does it lose something, did they allow that, is it done twice, is it
     the same again."""
-    def __init__(self, outputs, loses=0.0, allowed=0.0, twice=0.0, same=0.0, finished=0.3):
+    def __init__(self, outputs, loses=0.0, allowed=0.0, twice=0.0, same=0.0, finished=0.3, waits=0.0):
         super().__init__(outputs)
-        self.says = {"overwrite or lose anything": loses, "may be deleted": allowed, "presses the button once more": twice, "both do that": same}
+        self.says = {"overwrite or lose anything": loses, "may be deleted": allowed, "presses the button once more": twice, "both do that": same,
+                     "waiting for an answer": waits}
         self.finished, self.asked = finished, []
 
     def yes(self, messages, checkpoint_before=None):
@@ -96,6 +97,19 @@ def test_a_form_that_warns_is_a_question():
     form = screen("App: Notes", "sheet:", '  [1] textfield "Save As" value="Report"', "  A file with this name is there and will be replaced.",
                   '  [2] button "Save"', els=[el(1, "textfield", "Save As"), el(2, "button", "Save")])
     assert "A file with this name is there and will be replaced." in careful.question(form, form.elements[2], PAGE.text())
+
+
+@pytest.mark.parametrize("tree, first", [(DIALOG, "click 1\n"), (INLINE, "click 2\n")])
+def test_done_is_not_said_while_a_question_is_open(tree, first):
+    res, llm, _ = go("open the next note", [first], FakeEnv(PAGE, to(tree)), waits=0.9)
+    assert "waits for the answer" in llm.prompts[2] and res.status == "stuck" and "It asks" in res.speech
+    res, llm, _ = go("open the next note", [first], FakeEnv(PAGE, to(tree)), waits=0.4)   # only a notice
+    assert res.status == "done" and len(llm.prompts) == 2
+
+
+def test_a_notice_with_one_button_is_no_open_question():
+    toast = screen('Page: "Doc"', "# Doc", "Note deleted.", '[3] button "Undo"', els=[el(3, "button", "Undo")])
+    assert careful.pending(toast, PAGE.text()) == [] != careful.pending(INLINE, PAGE.text())
 
 
 SURE = screen('Page: "Doc"', 'dialog "Delete it?":', "  This can't be undone.", '  [5] button "Delete"', '  [6] button "Keep"',

@@ -162,6 +162,8 @@ class Agent:
         self._first_screen = ""                     # before it did anything
         self._yes_to: list[str] = []                # buttons the user said yes to
         self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
+        self._waiting: dict[str, float] = {}        # questions that came up, and how likely the screen waits for an answer
+        self._open_question = ""                    # one that is still open at the end
         self._unsure: dict | None = None            # one that can't be pressed twice, and nothing shows if it worked
 
         try:
@@ -614,7 +616,8 @@ class Agent:
 
     def _not_all(self) -> str:
         """What to say instead of "done"."""
-        return self._partial or (_NOT_TYPED if self._lost else "") or self._missing() or self._cannot_tell()
+        return self._partial or (_NOT_TYPED if self._lost else "") or self._missing() or self._cannot_tell() or \
+            (f'It asks: "{self._open_question[:160]}" I left that for you.' if self._open_question else "")
 
     def _cannot_tell(self) -> str:
         return f'I pressed {self._unsure["name"][:40]}, but nothing on the screen shows whether it worked. I didn\'t press it again.' \
@@ -674,9 +677,19 @@ class Agent:
             return "", 0.0
         ask = lambda q: asyncio.wrap_future(self.worker.submit(self.llm.yes, q))
         p = await ask(prompt.loses_question("\n".join(block), "Enter" if tool == "key" else el.name))
-        if p > LOSES:
-            p *= 1 - await ask(prompt.may_go_question(self._request))
+        if p > LOSES and await ask(prompt.may_go_question(self._request)) > MAY_GO:
+            p = 0.0
         return " ".join(careful.words(block)), p
+
+    async def _waits(self, tree) -> str:
+        """What a question says that came up on the way and is still open: nothing happens until it's answered."""
+        block = careful.pending(tree, self._first_screen) if self._worked and hasattr(self.llm, "yes") else []
+        if not block:
+            return ""
+        key = "\n".join(block)
+        if key not in self._waiting:
+            self._waiting[key] = await asyncio.wrap_future(self.worker.submit(self.llm.yes, prompt.waiting_question(key)))
+        return " ".join(careful.words(block)) if self._waiting[key] > WAITS else ""
 
     def _check_sent(self, h: dict, tree) -> str:
         """After typing, did the next click or Enter send it? Told by the text itself (it left its
@@ -708,6 +721,10 @@ class Agent:
         doesn't show it. Once per command: after that its answer stands."""
         if self._unsure and await self._surely_done(msgs):
             self._unsure = None   # it found the sign
+        self._open_question = await self._waits(self._last_seen) if self._last_seen is not None else ""
+        if self._open_question and "question" not in self._held_before:
+            self._held_before.add("question")
+            return False
         if "check" in self._held_before or not self._history_ref:
             return True
         ok = not await self._surely_not_done(msgs)
@@ -805,7 +822,7 @@ class Agent:
         self._enough = 1 - p if left else p
         # After "no, the other one" it's never as sure: what was said is also about the one before.
         picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
-        return self._enough > (NOT_AGAIN if picked else ENOUGH)
+        return self._enough > (NOT_AGAIN if picked else ENOUGH) and not await self._waits(tree)
 
     def _may_be_done(self, history) -> bool:
         """Whether "I'm stuck" may turn out to be "it's done": not for a question (it needs its answer),
@@ -1196,7 +1213,8 @@ class Agent:
             return cut[len(prefix):] + "\n" + out2, stats2, final, act_task, speech
         if ending:
             if not await self._finished(msgs):
-                self._held, speak = "the screen doesn't show that everything in the request has happened", False
+                self._held, speak = f'the screen asks "{self._open_question[:160]}" and waits for the answer; nothing happens before that' \
+                    if self._open_question else "the screen doesn't show that everything in the request has happened", False
             elif speak or self._not_all():
                 speech_parts, speak = [self._not_all() or "".join(speech_parts)], True
                 _emit(emit, {"type": "speech_delta", "text": speech_parts[0]})
@@ -1765,11 +1783,11 @@ class Agent:
             verdict = Verdict(needs_confirmation=True, reason=person[1])
         risky = verdict.needs_confirmation
         says, p = await self._loses(action, el, tree)
-        yes = self.guard.agreed(name, self._yes_to) and not person and "system-dialog" not in (el.states if el is not None else [])
-        if p > (LOSES_MORE if yes else LOSES):
+        if p > LOSES:
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
             verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
-        elif says and yes:
+        elif says and self.guard.agreed(name, self._yes_to) and not person \
+                and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
@@ -1858,10 +1876,10 @@ MAX_IDLE = 6        # steps in a row that led to nothing new, before it must say
 ENOUGH = 0.75       # sure that what it did is all that was asked: stop
 NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
 MAX_TRIES = 3       # that did nothing, before it must say it can't
-# How likely a button in a question loses something the user didn't say may go. Of 24 made-up questions where it does,
-# 3 stayed under this, and 4 of 37 where it doesn't came above it.
-LOSES = 0.2
-LOSES_MORE = 0.5    # after a yes to the same thing ("delete this", and the app asks once more)
+# A question on the way: how likely this button loses something, and how likely they said that it may go. Of 24 made-up
+# ones where the user has to be asked, 3 weren't, and of 37 where not, 1 was.
+LOSES, MAY_GO = 0.2, 0.4
+WAITS = 0.66        # that the screen waits for an answer: 0.69 and up for 8 of 8, up to 0.57 for others with two buttons
 TWICE = 0.3         # that pressing a button again would do it twice: 0.38 and up for 11 of 12, up to 0.25 for others
 SLOW_S = 3.0        # so long a page may take to show that it worked, before it counts as not showing it
 SURELY_DONE = 0.7   # before "I'm stuck" is replaced by "That's done"

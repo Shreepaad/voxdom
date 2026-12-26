@@ -430,6 +430,11 @@ def may_go_question(request: str) -> list[dict]:
              "replaced, overwritten, or not saved? Answer yes or no."}]
 
 
+def waiting_question(says: str) -> list[dict]:
+    return [{"role": "user", "content": f'This came up on a computer after someone pressed something:\n{says}\n'
+             "Is the computer waiting for an answer before it does what was asked? Answer yes or no."}]
+
+
 def once_question(request: str, button: str) -> list[dict]:
     """Nothing showed whether that worked: would pressing it again do it twice?"""
     return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIt pressed the button '

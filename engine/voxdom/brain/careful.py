@@ -15,6 +15,7 @@ _FIELDS = {"textbox", "textarea", "textfield", "combobox", "searchbox", "searchf
 _HEADER = ("Page:", "App:", "Tabs:", "Menus:", "Shortcuts:", "Media:", "Focused:", "Every element also")
 AROUND = 8          # lines of a question that isn't in a dialog, on either side of the button
 SMALL = 25          # a whole screen of at most so many lines may be nothing but a question
+MAX_LOOK = 40       # of the new buttons on a screen, looked at for a question
 ANSWERS = 4         # a question has at most so many buttons
 
 
@@ -65,6 +66,17 @@ def question(tree, el, was: str) -> list[str]:
         return []
     fields = any(re.search(rf"\[\d+\] (?:{'|'.join(_FIELDS)})\b", ln) for ln in block)
     return [] if fields and not any(len(ln.split()) > 4 for ln in says) else [bare(ln) for ln in block]
+
+
+def pending(tree, was: str) -> list[str]:
+    """The question that came up since `was` and is still on the screen, with at least two answers to pick from."""
+    before = {bare(ln) for ln in was.splitlines()}
+    fresh = [int(i) for ln in tree.text().splitlines() if bare(ln) not in before for i in re.findall(r"\[(\d+)\] ", ln)]
+    for e in filter(None, map(tree.find, reversed(fresh[-MAX_LOOK:]))):
+        if e.role in _PRESSED and (block := question(tree, e, was)) and len(
+                re.findall(r"\bbutton\b \"", "\n".join(block))) >= 2:
+            return block
+    return []
 
 
 def words(block: list[str]) -> list[str]:
