@@ -1,0 +1,25 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Tunes - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- A music player: songs by a few people, two playlists, and a bar with what is playing. Repeat goes off, all, one
+     with each press. ?song=NAME, ?paused, ?removed=SONG (just taken out of Quiet evening, with Undo). -->
+<nav class="side" id="nav" aria-label="Library"></nav><main class="main" id="m"></main><footer class="main" role="region" aria-label="Now playing" id="bar"></footer>
+<script>
+const $ = x => document.getElementById(x), by = { "Paper Boats": "The Lanterns", "Glass Garden": "Mira Holt", "Slow Comet": "The Lanterns", "Northern Line": "Mira Holt", "Tin Roof": "Kofi Band", "Blue Kite": "Kofi Band" }, songs = Object.keys(by);
+const q = new URLSearchParams(location.search); let place = "All songs", menu = null;
+let s = { song: q.get("song") || "Paper Boats", playing: !q.has("paused"), shuffle: "off", repeat: "off", volume: 80, liked: {}, "Morning run": { "Tin Roof": true }, "Quiet evening": { "Glass Garden": true, "Northern Line": true, "Slow Comet": true } };
+const lists = ["Morning run", "Quiet evening"], btn = (t, js, more = "") => `<button onclick="${js}" ${more}>${t}</button>`, shown = () => place === "All songs" ? songs : songs.filter(x => (place === "Liked songs" ? s.liked : s[place])[x]);
+function draw() {
+  $("nav").innerHTML = ["All songs", "Liked songs", ...lists].map(p => btn(p, `place='${p}';menu=null;draw()`, p === place ? 'aria-current="page"' : "")).join("");
+  $("m").innerHTML = `<h1>${place}</h1><table aria-label="Songs">${shown().map(x => `<tr class="row"><td>${btn("▶", `s.song='${x}';s.playing=true;draw()`, `aria-label="Play ${x}"`)}</td><td>${x}</td><td>${by[x]}</td>
+    <td>${btn("⋯", `menu=menu==='${x}'?null:'${x}';draw()`, `aria-label="More for ${x}" aria-haspopup="menu" aria-expanded="${menu === x}"`)}${menu === x ? `<div role="menu" aria-label="${x}">${
+      btn(s.liked[x] ? "Unlike" : "Like", `like('${x}')`, 'role="menuitem"')}${lists.map(l => btn((s[l][x] ? "Remove from " : "Add to ") + l, `list('${l}','${x}')`, 'role="menuitem"')).join("")}</div>` : ""}</td></tr>`).join("")}</table>${shown().length ? "" : "<p>No songs yet.</p>"}`;
+  $("bar").innerHTML = `<p><b>${s.song}</b> by ${by[s.song]}</p>${btn("Shuffle", "s.shuffle=s.shuffle==='on'?'off':'on';draw()", `aria-pressed="${s.shuffle === "on"}"`)}${btn("Previous", "step(-1)")}
+    ${btn(s.playing ? "Pause" : "Play", "s.playing=!s.playing;draw()")}${btn("Next", "step(1)")}${btn("Repeat: " + s.repeat, "s.repeat={off:'all',all:'one',one:'off'}[s.repeat];draw()")}
+    ${btn(s.liked[s.song] ? "♥" : "♡", "like(s.song)", `aria-label="Like this song" aria-pressed="${!!s.liked[s.song]}"`)} <label>Volume <input type="range" min="0" max="100" step="5" value="${s.volume}" oninput="s.volume=+this.value"></label>`;
+}
+function change(text, how) { const was = JSON.stringify(s); how(); menu = null; draw(); toast(text, () => { s = JSON.parse(was); draw(); }); }
+function like(x) { change(s.liked[x] ? "Removed from Liked songs." : "Added to Liked songs.", () => { s.liked[x] ? delete s.liked[x] : s.liked[x] = true; }); }
+function list(l, x) { change(s[l][x] ? `Removed from ${l}.` : `Added to ${l}.`, () => { s[l][x] ? delete s[l][x] : s[l][x] = true; }); }
+function step(n) { s.song = songs[(songs.indexOf(s.song) + n + songs.length) % songs.length]; s.playing = true; draw(); }
+draw(); if (q.get("removed")) list("Quiet evening", q.get("removed"));
+track(() => s);
+</script></body></html>
