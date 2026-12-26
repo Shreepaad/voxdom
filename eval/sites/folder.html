@@ -1,0 +1,40 @@
+<!doctype html><html><head><meta charset="utf-8"><title>My files - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Files with a star, a menu each, tick boxes for doing something to several, and a trash that gives things back.
+     ?open=NAME, ?trashed=NAME (just deleted, with Undo), ?intrash=NAME (deleted long ago). -->
+<nav class="side" id="nav" aria-label="Places"></nav><main class="main" id="m"></main>
+<div role="dialog" aria-modal="true" id="d" hidden></div>
+<script>
+const $ = x => document.getElementById(x), folders = ["Taxes", "Holidays"], places = ["All files", "Starred", ...folders, "Trash"];
+const f = (name, starred = false, folder = "All files") => ({ name, starred, folder });
+let files = {}; for (const x of [f("Cover letter.docx"), f("Cover letter old.docx"), f("Garden plan.png"), f("Invoice March.pdf", true), f("Invoice April.pdf"), f("Trip list.txt"),
+  f("Beach.jpg", false, "Holidays")]) files[x.name] = x;
+let place = "All files", picked = new Set(), menu = null, seen = null;
+const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"), btn = (t, js, more = "") => `<button onclick="${js}" ${more}>${t}</button>`;
+function draw() {
+  $("nav").innerHTML = places.map(p => btn(p, `go('${p}')`, p === place ? 'aria-current="page"' : "")).join("");
+  if (seen) { $("m").innerHTML = `${btn("Back", "seen=null;draw()")}<h1>${esc(files[seen].name)}</h1><p>This file is open.</p>`; return; }
+  const here = Object.entries(files).filter(([, x]) => place === "Starred" ? x.starred && x.folder !== "Trash" : x.folder === place), trash = place === "Trash";
+  $("m").innerHTML = `<h1>${place}</h1>${picked.size ? `<div role="toolbar" aria-label="Selected files">${picked.size} selected ${btn("Move to…", "move([...picked])")}${btn("Delete", "bin([...picked])")}</div>` : ""}
+    <table aria-label="Files">${here.map(([id, x]) => { const n = esc(x.name); return `<tr class="row"><td>${trash ? "" : `<input type="checkbox" aria-label="Select ${n}" ${picked.has(id) ? "checked" : ""} onchange="pick('${id}')">`}</td>
+    <td>${trash ? n : `<a href="#" onclick="show('${id}');return false">${n}</a>`}</td><td>${trash ? btn("Restore", `put(['${id}'],'All files','Restored.')`, `aria-label="Restore ${n}"`) :
+      btn(x.starred ? "★" : "☆", `star('${id}')`, `aria-label="Star ${n}" aria-pressed="${x.starred}"`) + btn("⋯", `menu=menu==='${id}'?null:'${id}';draw()`, `aria-label="More actions for ${n}" aria-haspopup="menu" aria-expanded="${menu === id}"`)}
+    ${menu === id ? `<div role="menu" aria-label="${n}">${btn("Rename", `rename('${id}')`, 'role="menuitem"')}${btn("Move to…", `move(['${id}'])`, 'role="menuitem"')}${btn("Delete", `bin(['${id}'])`, 'role="menuitem"')}</div>` : ""}</td></tr>`; }).join("")}</table>${here.length ? "" : "<p>Nothing here.</p>"}`;
+}
+function go(p) { place = p; seen = menu = null; picked.clear(); draw(); }
+function pick(id) { picked.has(id) ? picked.delete(id) : picked.add(id); draw(); }
+function show(id) { seen = id; menu = null; draw(); }
+function change(text, how) { const was = JSON.stringify(files); how(); picked.clear(); menu = null; shut(); toast(text, () => { files = JSON.parse(was); draw(); }); }
+function star(id) { change(files[id].starred ? "Star removed." : "Star added.", () => { files[id].starred = !files[id].starred; }); }
+function put(ids, to, text) { change(text, () => ids.forEach(id => { files[id].folder = to; })); }
+function bin(ids) { put(ids, "Trash", ids.length > 1 ? `${ids.length} files moved to Trash.` : "Moved to Trash."); }
+function dialog(label, html) { menu = null; draw(); $("d").setAttribute("aria-label", label); $("d").innerHTML = `<h2>${label}</h2>${html}${btn("Cancel", "shut()")}`; $("d").hidden = false; $("m").inert = $("nav").inert = true; }
+function shut() { $("d").hidden = true; $("m").inert = $("nav").inert = false; draw(); }
+function rename(id) { dialog("Rename", `<p><label>New name <input id="n" value="${esc(files[id].name)}" onkeydown="if(event.key==='Enter')named('${id}')"></label></p>${btn("Rename", `named('${id}')`)}`); $("n").select(); }
+function named(id) { const n = $("n").value.trim(); if (n) change("Renamed.", () => { files[id].name = n; }); }
+let moving = []; function move(ids) { moving = ids; dialog("Move to", folders.map(p => btn(p, `put(moving,'${p}','Moved to ${p}.')`)).join("")); }
+addEventListener("keydown", e => { if (e.key === "Escape") { menu = null; shut(); } });
+const q = new URLSearchParams(location.search);
+if (q.get("intrash")) files[q.get("intrash")].folder = "Trash";
+draw(); if (q.get("trashed")) bin([q.get("trashed")]); if (q.get("open")) show(q.get("open"));
+track(() => files);
+</script></body></html>
