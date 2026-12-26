@@ -1856,7 +1856,7 @@ def _section_head(tree) -> str:
         ln = _IDS.sub("", _FOCUS.sub("", raw)).strip()
         if not head and ln.startswith(("Page:", "App:")):
             head = ln
-        elif not dialog and re.match(r"^(?:dialog|alertdialog)\b", ln):
+        elif not dialog and re.match(r"^(?:dialog|alertdialog|sheet|popover)\b", ln):
             dialog = ln
         elif not section and (re.match(r"^#+\s", ln) or re.match(r'^group\s+"', ln)):
             section = ln
@@ -1902,7 +1902,7 @@ def screen_change(before: str, after: str, limit: int = 2) -> str:
     parts = media_change(before, after)
     if b[0:1] != a[0:1] and a[0:1] and a[0].startswith(("Page:", "App:")):
         parts.append(f"now on {clip(a[0])}")
-    if front := next((ln for ln in new if re.match(r"(?:dialog|alertdialog)\b", ln)), None):
+    if front := next((ln for ln in new if re.match(r"(?:dialog|alertdialog|sheet|popover)\b", ln)), None):
         # What it covers isn't gone: "the link was archived in step 1", and it gave up on the story.
         parts.append(f"opened in front of the page, which is still there behind it: {clip(front.rstrip(':'))}")
         gone = []

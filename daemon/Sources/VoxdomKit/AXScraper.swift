@@ -28,6 +28,7 @@ public final class AXSnapshot {
     public var lines: [String] = []
     public var elements: [Int: AXElementInfo] = [:]
     public var refs: [Int: AXUIElement] = [:]
+    var said: [Int: String] = [:]   // what each called itself, or a row's text: is it still the same one?
     public var nodeCount = 0
     public var ms: Double = 0
     /// Where a read's time went (ms), for the trace log: shortcuts, action lookups, the rest.
@@ -516,6 +517,7 @@ public final class AXScraper {
                                          bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
                                          sensitive: false, options: nil)
                 AXScraper.addRawFacts(&info, n, actions: rawActs, label: label)
+                snap.said[id] = n.name.isEmpty ? (n.role == "AXGroup" ? label : "") : n.name
                 snap.elements[id] = info
                 snap.refs[id] = el
                 pending.append((id, ctx.last))
@@ -598,6 +600,7 @@ public final class AXScraper {
                                          sensitive: secure, options: nil)
                 if n.role == "AXPopUpButton" { info.options = nil }
                 AXScraper.addRawFacts(&info, n, actions: actionNames(el), label: label)
+                snap.said[id] = n.name.isEmpty ? (n.role == "AXRow" ? label : "") : n.name
                 snap.elements[id] = info
                 snap.refs[id] = el
                 pending.append((id, ctx.last))

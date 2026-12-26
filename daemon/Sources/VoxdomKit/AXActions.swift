@@ -51,10 +51,10 @@ public final class AXActions {
                 switch locate(text, pid: pid ?? scraper.last?.pid, atWord: true) {
                 case .failure(let why): return ActionResult(false, why.detail)
                 case .success(let found):
-                    if AX.actions(found.el).contains("AXShowMenu"), AX.perform(found.el, "AXShowMenu") == .success {
+                    if AX.actions(found.el).contains("AXShowMenu"), Self.press(found.el, "AXShowMenu") != .no {
                         return ActionResult(true, "opened the context menu of \"\(found.text)\"")
                     }
-                    guard let p = center(found.el) else { return ActionResult(false, "\"\(found.text)\" has no position") }
+                    guard let p = clickPoint(found.el) else { return ActionResult(false, "\"\(found.text)\" has no position") }
                     activateTarget(pid)
                     Input.click(at: p, right: true)
                     return ActionResult(true, "right-clicked \"\(found.text)\"")
@@ -63,23 +63,23 @@ public final class AXActions {
                 switch locate(text, pid: pid ?? scraper.last?.pid, atWord: true) {
                 case .failure(let why): return ActionResult(false, why.detail)
                 case .success(let found):
-                    guard let p = center(found.el) else { return ActionResult(false, "\"\(found.text)\" has no position") }
+                    guard let p = clickPoint(found.el) else { return ActionResult(false, "\"\(found.text)\" has no position") }
                     activateTarget(pid)
                     Input.move(to: p)
                     return ActionResult(true, "pointer over \"\(found.text)\"")
                 }
             case "hover":
                 let el = try element(eid)
-                guard let p = center(el) else { return ActionResult(false, "element has no position") }
+                guard let p = clickPoint(el) else { return ActionResult(false, "element has no position") }
                 activateTarget(AX.pid(el))
                 Input.move(to: p)
                 return ActionResult(true, "pointer over the element")
             case "right_click":
                 let el = try element(eid)
-                if AX.actions(el).contains("AXShowMenu"), AX.perform(el, "AXShowMenu") == .success {
+                if AX.actions(el).contains("AXShowMenu"), Self.press(el, "AXShowMenu") != .no {
                     return ActionResult(true, "opened the context menu")
                 }
-                guard let p = center(el) else { return ActionResult(false, "element has no position") }
+                guard let p = clickPoint(el) else { return ActionResult(false, "element has no position") }
                 activateTarget(AX.pid(el))
                 Input.click(at: p, right: true)
                 return ActionResult(true, "right-clicked at (\(Int(p.x)),\(Int(p.y)))")
@@ -128,12 +128,6 @@ public final class AXActions {
 
     // MARK: - Elements
 
-    func element(_ id: Int?) throws -> AXUIElement {
-        guard let snap = scraper.last else { throw VoxdomError.noSnapshot }
-        guard let id, let el = snap.refs[id] else { throw VoxdomError.noElement(id ?? -1) }
-        return el
-    }
-
     public func activateTarget(_ pid: pid_t?) {
         guard let pid = pid ?? scraper.last?.pid, let app = NSRunningApplication(processIdentifier: pid),
               !app.isActive else { return }
@@ -149,29 +143,38 @@ public final class AXActions {
     func click(_ el: AXUIElement, count: Int) throws -> ActionResult {
         let role = AX.string(el, kAXRoleAttribute) ?? ""
         if role == kAXWindowRole { return raise(el) }
+        if AXScraper.rangeRoles.contains(role) {   // its middle would set it to half
+            return ActionResult(false, "not clicked: this is a \(AXScraper.shortRole(role)); type its new value into it instead (now \(AXScraper.rangeText(el, AX.attr(el, kAXValueAttribute)) ?? "unknown"))")
+        }
+        let grey = (AX.attr(el, kAXEnabledAttribute) as? NSNumber)?.boolValue == false ? " (it is greyed out, so probably nothing happened)" : ""
+        let actions = AX.actions(el)
         if count == 1 {
-            let actions = AX.actions(el)
-            if actions.contains(kAXPressAction) && AX.perform(el, kAXPressAction) == .success {
-                return ActionResult(true, "pressed \(role)")
+            if actions.contains(kAXPressAction) {
+                let was = (AX.attr(el, kAXValueAttribute) as? NSNumber)?.intValue
+                let pressed = Self.press(el)
+                if pressed != .no, let r = Self.pressed(el, role, was: was, late: pressed == .late) { return ActionResult(r.ok, r.detail + grey) }
             }
             // Through the list, so this row alone is selected: added to a selection, "delete" would take both.
+            let had = isSelected(el)
             if role == "AXRow", let list = AX.element(el, kAXParentAttribute), AX.isSettable(list, kAXSelectedRowsAttribute),
                AX.set(list, kAXSelectedRowsAttribute, [el] as CFArray) == .success, Self.wait(0.3, { self.isSelected(el) }) {
-                return ActionResult(true, "selected row")
+                return ActionResult(true, "selected row" + (had ? " (it was selected already)" : ""))
             }
             if role == "AXRow" || role == "AXCell", AX.isSettable(el, kAXSelectedAttribute),
-               AX.set(el, kAXSelectedAttribute, kCFBooleanTrue) == .success {
-                return ActionResult(true, "selected row")
+               AX.set(el, kAXSelectedAttribute, kCFBooleanTrue) == .success, Self.wait(0.3, { self.isSelected(el) }) {
+                return ActionResult(true, "selected row" + (had ? " (it was selected already)" : ""))
             }
-            if actions.contains("AXPick") && AX.perform(el, "AXPick") == .success {
+            if actions.contains("AXPick"), Self.press(el, "AXPick") != .no {
                 return ActionResult(true, "picked")
             }
+        } else if actions.contains("AXOpen"), Self.press(el, "AXOpen") != .no {
+            return ActionResult(true, "opened it")
         }
-        // Fallback: a real mouse click at the element's center.
-        guard let p = center(el) else { return ActionResult(false, "element has no position") }
+        // Fallback: a real mouse click where it shows.
         activateTarget(AX.pid(el))
+        guard let p = clickPoint(el) else { return ActionResult(false, "element has no position on screen") }
         Input.click(at: p, count: count)
-        return ActionResult(true, "clicked at (\(Int(p.x)),\(Int(p.y)))")
+        return ActionResult(true, "clicked at (\(Int(p.x)),\(Int(p.y)))" + grey)
     }
 
     /// Closes tabs (or windows) one after another, stopping at the first that doesn't close: a page
@@ -184,13 +187,13 @@ public final class AXActions {
             let name = (AX.string(el, kAXTitleAttribute) ?? AX.string(el, kAXDescriptionAttribute) ?? "").clipped(40)
             let stopped = { (why: String) in ActionResult(false, "closed \(n) of \(els.count), then \"\(name)\" \(why)") }
             if AX.string(el, kAXRoleAttribute) == kAXWindowRole {
-                guard let button = AX.element(el, kAXCloseButtonAttribute), AX.perform(button, kAXPressAction) == .success else {
+                guard let button = AX.element(el, kAXCloseButtonAttribute), Self.press(button) != .no else {
                     return stopped("has no close button")
                 }
             } else {
                 let pid = AX.pid(el)
                 activateTarget(pid)
-                guard AX.perform(el, kAXPressAction) == .success, Self.wait(1, { self.isSelected(el) && FrontApp.current()?.pid == pid }) else {
+                guard Self.press(el) != .no, Self.wait(1, { self.isSelected(el) && FrontApp.current()?.pid == pid }) else {
                     return stopped("didn't come to the front")
                 }
                 if Stop.asked { return halted }
@@ -242,7 +245,7 @@ public final class AXActions {
         let asked = AX.set(el, kAXFocusedAttribute, kCFBooleanTrue) == .success
         usleep(60_000)
         if asked, focusElsewhere(el) == nil { return nil }
-        if let p = center(el) {
+        if let p = clickPoint(el) {
             Input.click(at: p)
             usleep(120_000)
         }
@@ -297,11 +300,13 @@ public final class AXActions {
     func typeText(_ el: AXUIElement?, _ text: String, clear: Bool, submit: Bool) throws -> ActionResult {
         var clear = clear
         var note = ""
+        let cursor = el ?? scraper.last.flatMap { AX.element(AXUIElementCreateApplication($0.pid), kAXFocusedUIElementAttribute) }
+        if cursor.flatMap({ AX.string($0, kAXSubroleAttribute) }) == "AXSecureTextField" {
+            return ActionResult(false, "refusing to type into a password field")
+        }
         if let el {
-            if AX.string(el, kAXSubroleAttribute) == "AXSecureTextField" {
-                return ActionResult(false, "refusing to type into a password field")
-            }
             let role = AX.string(el, kAXRoleAttribute) ?? ""
+            if AXScraper.rangeRoles.contains(role) { return setNumber(el, text) }
             let id = scraper.last?.number(of: el), shown = id.flatMap { scraper.last?.elements[$0]?.role }
             if Self.isPressed(role, shown: shown) {
                 return ActionResult(false, Self.notAField(id, shown ?? AXScraper.shortRole(role), cursor: cursorField(AX.pid(el))?.name))
@@ -329,27 +334,75 @@ public final class AXActions {
                     note = " after the text already there (\"\(current.clipped(40))\")"
                 }
             }
-            if clear {
-                if AX.isSettable(el, kAXValueAttribute) { AX.set(el, kAXValueAttribute, "" as CFString) }
-                else { try Input.combo("Cmd+A"); try Input.combo("Backspace") }
+            if clear, !current.isEmpty, try !empty(el) {
+                return ActionResult(false, "nothing typed: couldn't empty the field first (it shows \"\(current.clipped(40))\")")
             }
         } else {
             activateTarget(nil)
         }
         let length = text.utf16.count
         var typed = length
-        if text.count > 120 { Input.paste(text) } else { typed = Input.type(text) }
+        let before = el.flatMap(value)
+        // Pasted, a line break stays one: typed, it can send the first line of a message by itself.
+        if text.count > 120 || text.contains("\n") { Input.paste(text) } else { typed = Input.type(text) }
         var sent = ""
-        if submit { usleep(80_000) }
+        var arrived = true
+        if let el, !text.isEmpty, before != nil, !Stop.asked { arrived = Self.arrived(text, before: before) { value(el) } }
+        else if submit { usleep(80_000) }
         if Stop.asked, submit || typed < length {
             return ActionResult(false, "stopped: typed \(typed) of \(length) characters" + (submit ? ", Enter not pressed" : ""))
+        }
+        if !arrived, submit, let before, !before.isEmpty {
+            return ActionResult(false, "typed \(text.count) chars, but the field still shows only \"\(before.clipped(40))\"; Enter not pressed")
         }
         if submit {
             try Input.combo("Enter")
             if let el { sent = afterSubmit(el) }
         }
         if clear && text.isEmpty && !submit { return ActionResult(true, "emptied the field") }
-        return ActionResult(true, "typed \(text.count) chars" + note + (submit ? " and pressed Enter" + sent : ""))
+        return ActionResult(true, "typed \(text.count) chars" + note + (submit ? " and pressed Enter" + sent : "")
+                            + (arrived || submit ? "" : ", but the field doesn't show it"))
+    }
+
+    func value(_ el: AXUIElement) -> String? {
+        AX.valueText(AX.attr(el, kAXValueAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether the field took the text: it shows it, or something other than before (a number or date
+    /// it writes in its own way).
+    static func arrived(_ text: String, before: String?, _ now: () -> String?) -> Bool {
+        let bare = { (s: String) in s.lowercased().filter { $0.isLetter || $0.isNumber } }   // quotes and spaces may be changed
+        let start = String(bare(text).prefix(40)), long = (before ?? "").utf16.count > 20_000   // a terminal
+        return wait(0.6) {
+            guard let v = now() else { return true }
+            return start.isEmpty || long ? v != before : bare(v).contains(start)
+        } || now() != before
+    }
+
+    /// Empties the field with the cursor. A web page doesn't notice text that is set directly, so there
+    /// it's done with keys, as in any field that doesn't take it. Only where the cursor is known to be:
+    /// "select all" and Backspace in a list of mails would delete them.
+    func empty(_ el: AXUIElement) throws -> Bool {
+        if !isInWebArea(el), AX.isSettable(el, kAXValueAttribute), AX.set(el, kAXValueAttribute, "" as CFString) == .success,
+           Self.wait(0.2, { (self.value(el) ?? "").isEmpty }) { return true }
+        let focused = AX.element(AXUIElementCreateApplication(AX.pid(el)), kAXFocusedUIElementAttribute)
+        guard (AX.attr(el, kAXFocusedAttribute) as? Bool) == true || focused.map({ related($0, el) }) == true else { return false }
+        try Input.combo("Cmd+A")
+        try Input.combo("Backspace")
+        _ = Self.wait(0.2) { (self.value(el) ?? "").isEmpty }   // a hint in the empty field can count as its text
+        return true
+    }
+
+    func isInWebArea(_ el: AXUIElement) -> Bool {
+        var up = AX.element(el, kAXParentAttribute)
+        for _ in 0..<40 {
+            guard let e = up else { return false }
+            let role = AX.string(e, kAXRoleAttribute)
+            if role == "AXWebArea" { return true }
+            if role == kAXWindowRole { return false }
+            up = AX.element(e, kAXParentAttribute)
+        }
+        return false
     }
 
     /// Used by pressing it: asked to type there, focusing it ends in a real click on it (a window's
@@ -383,9 +436,9 @@ public final class AXActions {
 
     /// Chat and message boxes empty themselves when Enter sends: say which happened.
     func afterSubmit(_ el: AXUIElement) -> String {
-        usleep(250_000)
-        guard let v = AX.valueText(AX.attr(el, kAXValueAttribute)) else { return "" }
-        return v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        _ = Self.wait(0.3) { (self.value(el) ?? "").isEmpty }
+        guard let v = value(el) else { return "" }
+        return v.isEmpty
             ? "; the field is empty now (sent)" : "; the text is still in the field"
     }
 
@@ -411,13 +464,19 @@ public final class AXActions {
         }
         guard let p else { return ActionResult(false, "nothing to scroll") }
         if way == "top" || way == "bottom" { return scrollToEnd(way, at: p, area: up, pid: el.map(AX.pid)) }
-        switch way {
-        case "up": Input.scroll(at: p, dy: amount)
-        case "left": Input.scroll(at: p, dy: 0, dx: amount)
-        case "right": Input.scroll(at: p, dy: 0, dx: -amount)
-        default: Input.scroll(at: p, dy: -amount)
-        }
-        return ActionResult(true, "scrolled \(way)")
+        let (dy, dx): (Int32, Int32) = ["up": (amount, 0), "left": (0, amount), "right": (0, -amount)][way] ?? (-amount, 0)
+        guard let pid = el.map(AX.pid) ?? scraper.last?.pid else { return ActionResult(false, "nothing to scroll") }
+        let moved = wheel(at: p, dy: dy, dx: dx, box: up.flatMap(AX.frame), app: AXUIElementCreateApplication(pid), patience: 0.25)
+        return ActionResult(true, "scrolled \(way)" + (moved == false ? ", but nothing moved: this is the end, or it doesn't scroll" : ""))
+    }
+
+    /// Turns the wheel there. Whether anything under it moved within `patience`; nil: can't tell.
+    func wheel(at p: CGPoint, dy: Int32, dx: Int32 = 0, box: CGRect?, app: AXUIElement, patience: TimeInterval) -> Bool? {
+        let points = [0, -0.25, 0.25].map { CGPoint(x: p.x, y: p.y + (box?.height ?? 0) * $0) }
+        let seen = points.compactMap { AX.at($0, in: app) }, before = seen.map(AX.frame)
+        Input.scroll(at: p, dy: dy, dx: dx)
+        guard Self.moved(before, before, in: box) != nil else { usleep(useconds_t(patience * 500_000)); return nil }
+        return Self.wait(patience) { Self.moved(before, seen.map(AX.frame), in: box) == true }
     }
 
     /// To the very top or bottom: with the area's scroll bar, else with the wheel until nothing moves.
@@ -437,13 +496,8 @@ public final class AXActions {
             if r == .stopped || abs((AX.number(bar, kAXValueAttribute) ?? -1) - goal) < 0.01 { return Self.ended(r, end) }
         }
         let box = area.flatMap(AX.frame)
-        let points = [0, -0.25, 0.25].map { CGPoint(x: p.x, y: p.y + (box?.height ?? 0) * $0) }
         return Self.ended(Self.untilStill(stopped: { Stop.asked }) {
-            let seen = points.compactMap { AX.at($0, in: app) }
-            let before = seen.map(AX.frame)
-            Input.scroll(at: p, dy: end == "top" ? 4000 : -4000)
-            usleep(150_000)
-            return Self.moved(before, seen.map(AX.frame), in: box)
+            wheel(at: p, dy: end == "top" ? 4000 : -4000, box: box, app: app, patience: 0.15)
         }, end)
     }
 
@@ -486,11 +540,68 @@ public final class AXActions {
     /// Find text anywhere in the front window (also off screen) and scroll it into view.
     func find(_ query: String, pid: pid_t?) -> ActionResult {
         switch locate(query, pid: pid) {
-        case .failure(let why): return ActionResult(false, why.detail)
+        case .failure(let why): return pid.flatMap { lookFurther(query, pid: $0) } ?? ActionResult(false, why.detail)
         case .success(let best):
             let more = best.matches > 1 ? " (\(best.matches) matches; showing the closest)" : ""
             return Self.foundIt(best.text, shown: reveal(best.el), more)
         }
+    }
+
+    /// Lists in chat, music and web-made apps hold only the rows near the ones in sight: scrolls them
+    /// down, then up, reading as it goes. About where they were if it isn't there. Nil: no such list.
+    func lookFurther(_ query: String, pid: pid_t) -> ActionResult? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let win = AX.element(app, kAXFocusedWindowAttribute) else { return nil }
+        let lists = partialLists(win).prefix(2)
+        var all = true
+        for list in lists {
+            guard let box = AX.frame(list) else { continue }
+            let p = CGPoint(x: box.midX, y: box.midY), step = Int32(max(40, box.height * 0.8))
+            let bar = AX.element(list, kAXVerticalScrollBarAttribute), was = bar.flatMap { AX.attr($0, kAXValueAttribute) }
+            let until = Date().addingTimeInterval(5 / Double(lists.count))
+            var net: Int32 = 0, ends = 0
+            for way in [-step, step] {
+                while Date() < until, !Stop.asked {
+                    guard wheel(at: p, dy: way, box: box, app: app, patience: 0.3) != false else { ends += 1; break }
+                    net += way
+                    usleep(60_000)   // new rows are filled in
+                    if case .success(let hit) = locate(query, pid: pid, seconds: 0.5) { return Self.foundIt(hit.text, shown: reveal(hit.el), "") }
+                }
+            }
+            if Stop.asked { return ActionResult(false, "stopped while looking for \"\(query)\"") }
+            all = all && ends == 2
+            if let bar, let was, AX.set(bar, kAXValueAttribute, was) == .success { continue }
+            while net != 0 {
+                let back = max(-4000, min(4000, -net))
+                _ = wheel(at: p, dy: back, box: box, app: app, patience: 0.1)
+                net += back
+            }
+        }
+        return lists.isEmpty ? nil : ActionResult(false, "\"\(query)\" is not in this window, also not further down or up its list"
+                                                  + (all ? "" : " as far as there was time to look"))
+    }
+
+    /// The scrolling lists, left to right, whose tree ends close to what is in sight. One that is there
+    /// whole has been searched already.
+    func partialLists(_ win: AXUIElement) -> [AXUIElement] {
+        var found: [(el: AXUIElement, box: CGRect)] = [], ends: [CGRect] = []
+        var queue = [win], head = 0
+        let until = Date().addingTimeInterval(0.5)
+        while head < queue.count, head < 4000, Date() < until {
+            let n = AXScraper.Walker.ask(queue[head]); head += 1
+            if let f = n.frame, f.width > 0, f.height > 0 {
+                if [kAXScrollAreaRole, "AXWebArea", kAXListRole, kAXTableRole, kAXOutlineRole].contains(n.role), n.children.count > 0, f.height > 150 {
+                    // The area around a list scrolls it.
+                    if !found.contains(where: { $0.box.insetBy(dx: -4, dy: -4).contains(f) && $0.box.width < f.width * 1.5 }) { found.append((n.el, f)) }
+                }
+                if n.children.isEmpty || n.role == "AXRow" { ends.append(f) }
+            }
+            queue += n.children
+        }
+        return found.filter { list in
+            !ends.contains { f in f.midX > list.box.minX && f.midX < list.box.maxX
+                && (f.minY > list.box.maxY + list.box.height * 1.5 || f.maxY < list.box.minY - list.box.height * 1.5) }
+        }.sorted { $0.box.minX < $1.box.minX }.map(\.el)
     }
 
     static func foundIt(_ text: String, shown: Bool?, _ more: String) -> ActionResult {
@@ -505,20 +616,17 @@ public final class AXActions {
     /// it, else with the scroll bars around it (native tables have no such action). Whether it is
     /// in view now; nil if it doesn't say where it is.
     func reveal(_ el: AXUIElement) -> Bool? {
-        var around: [(area: AXUIElement, content: AXUIElement)] = [], window: AXUIElement?
-        var up: AXUIElement? = el, below = el, asked = false
-        for hop in 0..<40 {
-            guard let e = up else { break }
-            if hop < 6, !asked, AX.actions(e).contains("AXScrollToVisible") { asked = AX.perform(e, "AXScrollToVisible") == .success }
-            let role = AX.string(e, kAXRoleAttribute)
-            if role == kAXWindowRole { window = e; break }
-            if role == kAXScrollAreaRole, hop > 0 { around.append((e, below)) }
-            (below, up) = (e, AX.element(e, kAXParentAttribute))
+        var up: AXUIElement? = el, asked = false
+        for _ in 0..<6 where !asked {
+            guard let e = up, AX.string(e, kAXRoleAttribute) != kAXWindowRole else { break }
+            if AX.actions(e).contains("AXScrollToVisible") { asked = AX.perform(e, "AXScrollToVisible") == .success }
+            up = AX.element(e, kAXParentAttribute)
         }
-        let boxes = around.map(\.area) + (window.map { [$0] } ?? [])
+        let (areas, window) = around(el)
+        let boxes = areas.map(\.area) + (window.map { [$0] } ?? [])
         let shown = { AX.frame(el).flatMap { $0.height > 0 ? Self.isShown($0, in: boxes.compactMap(AX.frame)) : nil } }
         if Self.wait(asked ? 0.5 : 0, { shown() == true }) { return true }
-        for (area, content) in around { bring(el, into: area, content: content) }
+        for (area, content) in areas { bring(el, into: area, content: content) }
         return shown()
     }
 
@@ -567,16 +675,19 @@ public final class AXActions {
             // Press the nearest pressable element (the text itself is often inside a link or row).
             var el: AXUIElement? = best.el
             if count == 1 {
-                for _ in 0..<5 {
-                    guard let e = el else { break }
-                    if AX.actions(e).contains(kAXPressAction), AX.perform(e, kAXPressAction) == .success {
-                        return ActionResult(true, "pressed \"\(best.text)\"")
+                let window = around(best.el).window.flatMap(AX.frame)
+                for hop in 0..<5 {
+                    // Not a whole pane that listens for clicks on what is in it: it wouldn't know on what.
+                    guard let e = el, hop == 0 || !AXScraper.isPane(AX.frame(e), children: 1, in: window) else { break }
+                    if AX.actions(e).contains(kAXPressAction) {
+                        let pressed = Self.press(e)
+                        if pressed != .no { return ActionResult(true, "pressed \"\(best.text)\"" + (pressed == .late ? Self.late : "")) }
                     }
                     el = AX.element(e, kAXParentAttribute)
                 }
             }
             _ = reveal(best.el)
-            guard let p = center(best.el) else { return ActionResult(false, "\"\(best.text)\" has no position on screen") }
+            guard let p = clickPoint(best.el) else { return ActionResult(false, "\"\(best.text)\" has no position on screen") }
             activateTarget(pid)
             Input.click(at: p, count: count)
             return ActionResult(true, "clicked \"\(best.text)\" at (\(Int(p.x)),\(Int(p.y)))")
@@ -589,7 +700,7 @@ public final class AXActions {
     /// Breadth-first search of the front window for text (title, value or description).
     /// Exact match beats whole word beats substring. `atWord` (to click it): never from the middle
     /// of a word, or "Follow" would press "Unfollow".
-    func locate(_ query: String, pid: pid_t?, atWord: Bool = false) -> Result<Located, NotFound> {
+    func locate(_ query: String, pid: pid_t?, atWord: Bool = false, seconds: TimeInterval = 1.5) -> Result<Located, NotFound> {
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return .failure(NotFound(detail: "needs the text to look for")) }
         guard let pid else { return .failure(NotFound(detail: "no app to search")) }
@@ -602,7 +713,7 @@ public final class AXActions {
         var rows: [AXUIElement] = []
         var queue = [win], head = 0, matches = 0
         var best: (el: AXUIElement, score: Int, text: String)?, typed: (el: AXUIElement, score: Int, text: String)?
-        let deadline = Date().addingTimeInterval(1.5)
+        let deadline = Date().addingTimeInterval(seconds)
         search: while head < queue.count && head < 8000 && Date() < deadline {
             let el = queue[head]; head += 1
             let v = AX.multi(el, keys + [kAXRoleAttribute, kAXSubroleAttribute, kAXFocusedAttribute])
@@ -613,7 +724,7 @@ public final class AXActions {
             for key in keys.dropLast() {
                 guard let s = v[key] as? String else { continue }
                 let t = s.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard atWord ? Self.startsAtWord(q, in: t) : t.contains(q) else { continue }
+                guard atWord ? Self.startsAtWord(q, in: t) : Self.holds(q, in: t) else { continue }
                 let score = t == q ? 3 : (word?.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil ? 2 : 1)
                 if typing, key == kAXValueAttribute {
                     if score > (typed?.score ?? 0) { typed = (el, score, String(s.prefix(80))) }
@@ -629,7 +740,7 @@ public final class AXActions {
         }
         if best == nil, q.count > 2 {
             // A row's name is the text of all its cells together, which no single element has.
-            let until = Date().addingTimeInterval(1.5)
+            let until = Date().addingTimeInterval(seconds)
             for row in rows where Date() < until {
                 let t = AXScraper.Walker.rowText(AX.elements(row, kAXChildrenAttribute))
                 if t.lowercased().hasPrefix(q) { return .success(Located(el: row, text: t.clipped(80), matches: 1)) }
@@ -643,6 +754,13 @@ public final class AXActions {
     /// counts as found when nothing else in the window matches.
     static func isTyping(_ role: String, subrole: String, focused: Bool, typedInto: Bool) -> Bool {
         AXScraper.fieldRoles.contains(role) && (focused || typedInto || role == "AXSearchField" || subrole == "AXSearchField")
+    }
+
+    /// The text is in there, but not as part of a longer number: "Alex 1" isn't in "Alex 12".
+    static func holds(_ q: String, in t: String) -> Bool {
+        guard t.contains(q) else { return false }
+        guard q.last?.isNumber == true else { return true }
+        return t.range(of: NSRegularExpression.escapedPattern(for: q) + "(?!\\d)", options: .regularExpression) != nil
     }
 
     static func startsAtWord(_ q: String, in t: String) -> Bool {
@@ -768,21 +886,31 @@ public final class AXActions {
             AX.perform(el, kAXConfirmAction)
             return Self.chosen(option, accepted: accepted, shows: shown(el, after: option))
         }
-        AX.perform(el, kAXPressAction)
-        usleep(250_000)
-        let menus = AX.elements(el, kAXChildrenAttribute).filter { AX.string($0, kAXRoleAttribute) == "AXMenu" }
-        let items = menus.flatMap { AX.elements($0, kAXChildrenAttribute) }
+        if AXScraper.rangeRoles.contains(role) { return setNumber(el, option) }
         let want = option.lowercased()
-        let match = items.first { (AX.string($0, kAXTitleAttribute) ?? "").lowercased() == want }
-            ?? items.first { (AX.string($0, kAXTitleAttribute) ?? "").lowercased().contains(want) }
-        guard let item = match else {
-            try Input.combo("Escape")
-            let names = items.compactMap { AX.string($0, kAXTitleAttribute) }.filter { !$0.isEmpty }.prefix(12)
-            return ActionResult(false, "no option \"\(option)\"; options: \(names.joined(separator: ", "))")
+        if role == "AXPopUpButton", let now = AX.valueText(AX.attr(el, kAXValueAttribute)), now.lowercased() == want {
+            return ActionResult(true, "\"\(now)\" is selected already")
         }
-        let title = AX.string(item, kAXTitleAttribute) ?? option
-        let accepted = AX.perform(item, kAXPressAction) == .success
-        return Self.chosen(title, accepted: accepted, shows: shown(el, after: title))
+        guard Self.press(el) != .no else { return ActionResult(false, "no options here: this can't be opened") }
+        // The menu hangs off the control or off the app, and can take a moment.
+        let app = AXUIElementCreateApplication(AX.pid(el))
+        var items: [(name: String, el: AXUIElement)] = []
+        let opened = Self.wait(1) {
+            let menus = (AX.elements(el, kAXChildrenAttribute) + AX.elements(app, kAXChildrenAttribute)).filter { AX.string($0, kAXRoleAttribute) == "AXMenu" }
+            items = menus.flatMap { AX.elements($0, kAXChildrenAttribute) }.map { (AXScraper.Walker.ask($0).name, $0) }.filter { !$0.name.isEmpty }
+            return !items.isEmpty
+        }
+        // Escape only for a menu: without one it would close the dialog this is in.
+        guard opened else { return ActionResult(false, "pressed it, but it opened no menu: look at the new screen for \"\(option)\"") }
+        guard let item = items.first(where: { $0.name.lowercased() == want }) ?? items.first(where: { $0.name.lowercased().contains(want) }) else {
+            try Input.combo("Escape")
+            return ActionResult(false, "no option \"\(option)\"; options: \(items.prefix(12).map(\.name).joined(separator: ", "))")
+        }
+        if (AX.attr(item.el, kAXEnabledAttribute) as? NSNumber)?.boolValue == false {
+            try Input.combo("Escape")
+            return ActionResult(false, "\"\(item.name)\" is greyed out and can't be chosen now")
+        }
+        return Self.chosen(item.name, accepted: Self.press(item.el) != .no, shows: shown(el, after: item.name))
     }
 
     // MARK: - Menu bar search
@@ -878,8 +1006,9 @@ public final class AXActions {
         }
         if !best.enabled { return ActionResult(false, "menu item \(best.path.joined(separator: " > ")) is disabled") }
         activateTarget(pid)
-        let err = AX.perform(best.el, kAXPressAction)
-        return ActionResult(err == .success, "\(err == .success ? "chose" : "could not choose") \(best.path.joined(separator: " > "))")
+        let pressed = Self.press(best.el)
+        return ActionResult(pressed != .no, "\(pressed != .no ? "chose" : "could not choose") \(best.path.joined(separator: " > "))"
+                            + (pressed == .late ? Self.late : ""))
     }
 
     // MARK: - Apps, selection

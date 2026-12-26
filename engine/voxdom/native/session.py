@@ -68,6 +68,8 @@ class BrowserWindow:
 
     def _line(self, line: str) -> str:
         """A line of the window, with the numbers and the tab names of this screen."""
+        if line.lstrip().startswith("---"):   # "980 more rows in this list (scroll [20], or find)"
+            return self.renumbered(line)
         m = self._ID.match(line)
         if not m:
             return line
@@ -316,7 +318,7 @@ class NativeSession:
                         return NativeResult(False, "not done: some of these are parts of the page, not the browser's tabs")
                     action = dict(action, ids=ids)
                 r = await self._execute_native(action)
-                if action.get("tool") in ("type", "type_submit"):   # the only ones whose results name elements
+                if action.get("tool") in ("type", "type_submit") or r.detail.startswith("nothing done:"):   # the only ones that name elements
                     r.detail = self.screen.renumbered(r.detail)
                 return r
         return await self._execute_native(action)
@@ -468,7 +470,7 @@ class NativeSession:
         elif tool in ("hover", "right_click") and eid is None and text:
             action = dict(action, tool=tool + "_text")
         r = await self.link.request("ax_action", action=action, pid=self.pid,
-                                    timeout=8.0 + 3 * len(action.get("ids") or []))
+                                    timeout=(15.0 if action.get("tool") == "find" else 8.0) + 3 * len(action.get("ids") or []))
         ok = bool(r.get("ok"))
         if ok and action.get("tool") in self.SWITCHES_APP:
             # next snapshot: the app it opened, or whatever app is now in front
