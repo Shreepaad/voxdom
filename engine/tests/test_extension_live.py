@@ -109,6 +109,18 @@ async def _run(ext_port, cdp_port, site):
     again = await web.execute({"tool": "open_tabs", "urls": [site + "/shop.html"]})
     await asyncio.sleep(0.5)
     lists = (len(mails), archived, left, others.detail, opened, again, (await web.snapshot()).url == here, len(await ext.page_targets()))
+    # A frame from another site: read the same both ways, and used.
+    await A.navigate(page, site + "/article.html?framed")
+    await page.evaluate("""document.body.prepend(Object.assign(document.createElement("iframe"), {title: "Sign up", width: 600, height: 400,
+        src: location.origin.replace("127.0.0.1", "localhost") + "/form.html"}))""")
+    await asyncio.sleep(0.6)
+    web.page, web.tree = page, await snapshot(page)
+    direct.page = await direct.browser.attach(next(t for t in await direct.browser.page_targets() if t["url"].endswith("?framed")))
+    framed = (web.tree.text(), (await snapshot(direct.page)).text())
+    name = next(e for e in web.tree.elements.values() if e.name == "First name")
+    await web.execute({"tool": "type", "element_id": name.id, "text": "Grace"})
+    web.tree = await snapshot(page)
+    lists += (framed, next(e.value for e in web.tree.elements.values() if e.name == "First name"))
     await direct.close()
     return via_ext, via_port, (r1, r2, value, chosen), (tabs_before, tabs_after, inbox), (form, kept), lists
 
@@ -124,7 +136,8 @@ def test_extension_reads_and_acts_like_the_debug_port(setup):
     before, after, inbox = tabs
     assert after == before + 1 and "Reply" in inbox.text()
     assert "First name" in form.text() and sorted(kept) == ["form.html", "form.html", "inbox.html"]   # nothing replaced
-    n, archived, left, others, opened, again, stayed, n_tabs = lists
+    n, archived, left, others, opened, again, stayed, n_tabs, framed, typed = lists
+    assert framed[0] == framed[1] and "First name" in framed[0] and typed == "Grace"
     assert n == 3 and archived.ok and left == ["Alex K", "Priya "], (n, archived, left)
     assert "First name" in others
     assert opened.ok and '"' in opened.detail and again.detail.startswith("not repeated") and stayed and n_tabs == 5, (opened, again, stayed, n_tabs)

@@ -300,3 +300,44 @@ def test_a_link_that_opens_a_new_tab():
                 await s.browser.cdp.send("Target.closeTarget", {"targetId": now.target_id})
     url = on_site({"index": "<a href='/more' target=_blank rel=noopener>Read more</a>", "more": "<h1>More</h1>"}, steps)
     assert url.endswith("/more")
+
+
+@live
+def test_a_menu_that_waits_for_the_pointer_to_come_from_elsewhere():
+    html = """<body style="height:600px"><a href="#" id=a>Mac</a><div id=m style="height:0;overflow:hidden;transition:height .3s"><a href="#">MacBook</a></div>
+    <script>let been = false; document.onmousemove = e => { if (e.target !== a) been = true; else if (been) setTimeout(() => m.style.height = "60px", 150); }</script>"""
+
+    async def steps(s, page):
+        await screen(s, page)
+        folded = names(s)
+        await click_named(s, page, "Mac", "hover")
+        await screen(s, page)
+        return folded, names(s)
+    assert on_page(html, steps) == (["Mac"], ["Mac", "MacBook"])
+
+
+@live
+def test_an_editor_that_does_not_say_it_is_one():
+    html = """<button class="ql-bold"></button><div contenteditable=true id=e><h2>Notes</h2><p>First line</p></div>"""
+
+    async def steps(s, page):
+        text = await screen(s, page)
+        r = await click_named(s, page, "text editor", "type", text=" and more")
+        return text, r, await page.evaluate("e.innerText")
+    text, r, left = on_page(html, steps)
+    assert 'button "bold"' in text and 'textbox "text editor" value="Notes First line"' in text and text.count("First line") == 1
+    assert r.ok and "First line and more" in left
+
+
+@live
+def test_a_click_the_page_handles_itself_does_not_open_the_link_over_it():
+    html = """<iframe id=f srcdoc="<a href='/day' onclick='this.textContent=1;return false'>Pick 17</a>"></iframe>
+    <a href="/shop" aria-haspopup=true onclick="document.title='menu open';return false">Shop</a>"""
+
+    async def steps(s, page):
+        await asyncio.sleep(0.2)
+        frame = await click_named(s, page, "Pick 17")
+        menu = await click_named(s, page, "Shop")
+        return frame.detail + menu.detail, await page.evaluate("[document.title, location.pathname]")
+    said, now = on_site({"index": html, "day": "the day", "shop": "the shop"}, steps)
+    assert now == ["menu open", "/index"] and "opened its link" not in said

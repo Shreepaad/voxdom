@@ -96,3 +96,20 @@ def test_scrolled_page_keeps_its_text(tree):
     text = t.text()
     assert "Alonzo Church" in text and "### Timeline" in text
     assert len(t.elements) > 20
+
+
+def test_a_popup_leaves_out_what_is_behind_it(tree):
+    # Marked as hidden from screen readers, and it makes the page behind it hidden too: this was an empty screen.
+    t = tree("web_popup")
+    assert "Agree" in names(t, "button") and "Terms and privacy" in t.text() and "Story 1" not in t.text()
+
+
+def test_an_app_box_one_window_tall_keeps_what_sticks_out_of_it(tree):
+    seen = names(tree("web_app_box"))
+    assert seen[0] == "Cart" and seen[-1] == "Part 59" and "Part 1" not in seen
+
+
+def test_a_frame_from_another_site_is_in_its_place(tree):
+    t = tree("web_other_site_frame")
+    assert names(t) == ["Buy", "Accept all", "Email", "Region"] and "We value your privacy" in t.text()
+    assert len({e.frame_id for e in t.elements.values()}) == 2 and t.elements[2].bounds[0] >= 100

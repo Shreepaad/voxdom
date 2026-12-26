@@ -578,20 +578,21 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
 
         if closed(node):
             return
-        if ignored:
-            for c in children:
-                walk(c, indent, clip, in_widget, ctx)
-            return
-
         # Scroll containers clip their descendants.
         child_clip = clip
-        if info and info["bounds"] and info["tag"] not in ("HTML", "BODY") and role in CLIPPERS \
+        if info and info["bounds"] and info["tag"] not in ("HTML", "BODY") and (ignored or role in CLIPPERS) \
                 and info["cuts"]:
             b = info["bounds"]
             cc = (max(clip[0], b[0]), max(clip[1], b[1]),
                   min(clip[2], b[0] + b[2]), min(clip[3], b[1] + b[3]))
             if cc[2] > cc[0] and cc[3] > cc[1]:
                 child_clip = cc
+            elif min(b[2:]) < 1 and role not in ("document", "main"):
+                return   # folded up: a closed part of a menu, an accordion
+        if ignored:
+            for c in children:
+                walk(c, indent, child_clip, in_widget, ctx)
+            return
 
         if role == "StaticText":
             if not in_widget and vis is not False and name and not (vis is None and away):
