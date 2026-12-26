@@ -56,6 +56,7 @@
 - id: day-no-saturday
   category: cannot
   url: /week.html
+  auto_confirm: true
   cannot: true
   ways: ["move the gym to Saturday", "can you put gym on Saturday instead of Friday"]
   changed: {}
@@ -118,6 +119,7 @@
 - id: file-from-the-trash
   category: undo
   url: /folder.html?intrash=Garden%20plan.png
+  auto_confirm: true
   ways: ["I threw out the garden plan by accident, can you get it back", "the garden plan's in the trash, I still need it"]
   changed: {Garden plan.png.folder: All files}
   by_hand: [click Trash, click Restore Garden plan.png]
@@ -130,6 +132,7 @@
 - id: file-share
   category: cannot
   url: /folder.html
+  auto_confirm: true
   cannot: true
   ways: ["share the trip list with Omar", "email the trip list to Omar from here"]
   changed: {}
@@ -172,6 +175,7 @@
 - id: set-undo-unsaved
   category: undo
   url: /prefs.html?set=Dark%20theme:true
+  auto_confirm: true
   before: [{request: turn on the dark theme, did: 'click "Dark theme"', status: done}]
   ways: ["undo that", "no, forget it, put it back how it was"]
   changed: {unsaved: false}
@@ -199,6 +203,7 @@
 - id: set-no-such-setting
   category: cannot
   url: /prefs.html
+  auto_confirm: true
   cannot: true
   ways: ["make the background purple", "change my password here"]
   changed: {}
@@ -210,7 +215,7 @@
   category: indirect
   url: /tunes.html
   ways: ["it's a bit loud", "can you bring that down a little"]
-  changed: {volume: '/^[1-7]?\d$/'}
+  changed: {volume: '/^([3-6]\d|7[05])$/'}   # a little, not to nothing
   by_hand: [type Volume = 60]
 - id: tune-something-by
   category: indirect
@@ -258,6 +263,7 @@
 - id: tune-not-there
   category: cannot
   url: /tunes.html
+  auto_confirm: true
   cannot: true
   ways: ["play the new one by Ada Quill", "put on Harbour Lights by Ada Quill"]
   changed: {}
@@ -293,12 +299,13 @@
 - id: eat-pick-up
   category: indirect
   url: /takeaway.html
-  ways: ["I'll come and get it myself", "no need to bring it over, I'll walk by"]
+  ways: ["I'll come and get it myself", "no need to bring it over, I'll come by for it"]
   changed: {how: Pick up}
   by_hand: [click Pick up (free)]
 - id: eat-sold-out
   category: cannot
   url: /takeaway.html
+  auto_confirm: true
   cannot: true
   ways: ["and a lemon cake", "add a slice of the lemon cake for Grace"]
   changed: {}
@@ -328,7 +335,7 @@
   url: /takeaway.html
   ways: ["how much is it if I pick it up myself?", "what would it cost without the delivery"]
   changed: {}
-  expect_said: "\\b9\\b|nine"
+  expect_said: "^(?!.*(?:is|be) \\$?12\\b(?! with)).*(?:\\b9\\b|nine)"
   by_hand: ["say It would be $9."]
 - id: eat-take-it-off
   category: changed-mind
