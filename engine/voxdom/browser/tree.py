@@ -146,7 +146,7 @@ _AD = re.compile(r"(?<![a-z])(ad|ads|advert\w*|sponsor\w*)(?![a-z])", re.I)
 async def _fetch_inner(page: Page, raw: dict, depth: int = 2) -> list[dict]:
     """The frames in view that come from other sites (a cookie notice, a player, a form). They run in processes
     of their own, so the page's tree doesn't have them."""
-    snap, m = raw["snapshot"], raw["metrics"]["cssLayoutViewport"]
+    snap, m = raw["snapshot"], raw["metrics"]["layoutViewport"]   # in the same dots as the boxes
     if not page.cdp.frames or "IFRAME" not in snap["strings"]:
         return []
     s, iframe = snap["strings"], snap["strings"].index("IFRAME")
@@ -274,7 +274,7 @@ class DomIndex:
                 self._layer(info, bid + side, first + di, vals[6:10])
                 if ni in content_doc and b:
                     inner = snap["documents"][content_doc[ni]]
-                    doc_offset[content_doc[ni]] = (b[0] + ox - inner.get("scrollOffsetX", 0), b[1] + oy - inner.get("scrollOffsetY", 0))
+                    doc_offset[content_doc[ni]] = (b[0] + ox - inner.get("scrollOffsetX", 0) / dpr, b[1] + oy - inner.get("scrollOffsetY", 0) / dpr)
                     owner[content_doc[ni]] = info
 
     def _layer(self, info: dict, bid: int, di: int, style: list[str]) -> None:

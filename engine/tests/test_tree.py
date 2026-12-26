@@ -109,6 +109,13 @@ def test_an_app_box_one_window_tall_keeps_what_sticks_out_of_it(tree):
     assert seen[0] == "Cart" and seen[-1] == "Part 59" and "Part 1" not in seen
 
 
+def test_frames_on_a_sharp_screen(tree):
+    t = tree("web_sharp_frames")
+    at = {e.name: e.bounds for e in t.elements.values()}
+    assert list(at) == ["Buy", "Far down", "Accept all", "Email", "Region"]
+    assert 60 <= at["Far down"][1] < 160 and 550 < at["Accept all"][1] < 790 and at["Accept all"][0] == 100
+
+
 def test_a_frame_from_another_site_is_in_its_place(tree):
     t = tree("web_other_site_frame")
     assert names(t) == ["Buy", "Accept all", "Email", "Region"] and "We value your privacy" in t.text()

@@ -102,6 +102,28 @@ def test_a_scrolled_frame_shows_what_is_in_view_in_it():
     assert "Row 50" in found and "at (" in r.detail
 
 
+# On a sharp screen boxes are told in its own dots and the size of the window isn't: test_tree.py has this page as
+# read there, and all of these can be run with chrome-debug.sh --headless --force-device-scale-factor=2.
+SHARP = """<title>Shop</title><body style="margin:0"><button>Buy</button><iframe id=g style="position:absolute;top:60px;left:0;width:300px;height:100px"
+      srcdoc="<p style='height:300px'></p><button>Far down</button><p style='height:20px'></p><script>scrollTo(0, 1e4)</script>"></iframe>
+    <iframe id=f title="Privacy choices" style="position:absolute;left:100px;top:550px;width:500px;height:240px"></iframe>
+    <script>f.src = `http://localhost:${location.port}/notice`; onmessage = e => document.title = e.data</script>"""
+
+
+@live
+def test_a_scrolled_frame_and_one_further_down():
+    async def steps(s, page):
+        await screen(s, page)
+        seen = [(e.name, [round(v) for v in e.bounds[:2]]) for e in s.tree.elements.values()]
+        await click_named(s, page, "Accept all")
+        await asyncio.sleep(0.1)
+        return seen, await page.evaluate("document.title")
+    seen, title = on_site({"index": SHARP, "notice": NOTICE}, steps)
+    assert [n for n, _ in seen] == ["Buy", "Far down", "Accept all", "Email", "Region"] and title == "ok"
+    at = dict(seen)
+    assert 60 <= at["Far down"][1] < 160 and 550 < at["Accept all"][1] < 790 and at["Accept all"][0] == 100
+
+
 # ---------------------------------------------------------------- shadow DOM
 
 CARD = """<body><h1>Settings</h1><x-card></x-card><script>
