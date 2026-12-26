@@ -452,22 +452,30 @@ def which_tabs(request: str, memory: str | None, titles: list[str]) -> list[dict
 
 EARLIER = "Earlier in this conversation (oldest first):"
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
+LONG_STEPS = 2000   # characters
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
 
 def checkpoints(text: str) -> list[int]:
     """Where to save the model's reading state in a rendered prompt: after the screen's top
     lines (app, menus, shortcuts / page, tabs), which stay the same while the rest of the screen
-    changes, and just before CHECKPOINT (after the whole screen). A step whose screen changed
-    then re-reads only from the first changed line instead of the whole screen."""
+    changes, just before CHECKPOINT (after the whole screen), and after the steps if they are long.
+    A step whose screen changed then re-reads only from the first changed line."""
     end = text.rfind(CHECKPOINT)
     if end <= 0:
         return []
+    if text.rfind("Screen:\n") > end:   # (those of the examples)
+        end = len(text)
     scr = text.rfind("Screen:\n", 0, end)
     # On later steps the conversation, with the request in it, stands between the screen and the steps. The
     # screen is read ahead before the request is filled in, so the state has to be saved before both.
     talk = text.rfind("\n" + EARLIER, max(scr, 0), end)
     points = [end] if talk < 0 else [talk + 1, end]
+    # The next step has the same long text it read, if the screen stays (1.7 s to read again).
+    today = text.rfind("\nToday: ", end)
+    now = text.rfind("\nScreen now: ", end, max(today, end))
+    if today - end > LONG_STEPS:
+        points.append((today if now < 0 else now) + 1)
     if scr >= 0:
         i = scr + len("Screen:\n")
         while i < end and text.startswith(_STABLE_TOP, i):
@@ -478,6 +486,13 @@ def checkpoints(text: str) -> list[int]:
         if i > scr + len("Screen:\n"):
             points.insert(0, i)
     return points
+
+
+def before_steps(msgs: list[dict], request: str) -> list[dict]:
+    """The same prompt up to the steps, or to the `request` if that comes first: all that is known of the next
+    one before its screen has settled. What the last step did is still to be added."""
+    text = msgs[-1]["content"]
+    return msgs[:-1] + [dict(msgs[-1], content=text[:min(text.index(request), text.rindex(CHECKPOINT))] + request)]
 
 
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,

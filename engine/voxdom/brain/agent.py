@@ -150,6 +150,7 @@ class Agent:
         self._answers = _asked_about(memory, request)   # the request this one answers a question about
         self._running: list[Callable] = []          # stops what this command still has going
         self._reopened = False
+        self._judged: tuple = (None, 0.0)           # the last question about that, and its answer
         self._enough = 0.0                          # how likely what it did so far is all that was asked
         self._pressed: set[tuple] = set()           # kinds of control used, wherever they were
         self._not_these: list[str] = []             # what it used last time, which the user calls wrong
@@ -201,17 +202,13 @@ class Agent:
                     # target disappears (archive) or that shows nothing (call) looks undone.
                     last_h = history[-1]
                     last_h["changes_noted"] = True
-                    together = last_h.get("batched")
                     before = prev_tree.text() if prev_tree is not None else ""
                     change = screen_change(before, tree.text())
                     events = env.take_events() if hasattr(env, "take_events") else []
                     if events:
                         # What the app itself reported (window closed, popover opened, focus moved).
                         last_h["result"] += "; app reported: " + "; ".join(events)
-                    if last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED and last_h["result"].startswith("ok"):
-                        note = change or "no visible change on screen"
-                        # Several actions ran in one step: the change belongs to all of them together.
-                        last_h["result"] += f"; this step's actions together: {note}" if together else f"; {note}"
+                    last_h["result"] += _change_note(last_h, change)
                     self._see_typed(last_h["action"], last_h.get("role"), last_h["target"], prev_tree, tree)
                     last_h["sent"] = _went_out(prev_tree, tree)
                     left = self._check_sent(last_h, tree)
@@ -466,7 +463,7 @@ class Agent:
                 last = batch[-1]["action"] if batch else final
                 t_settle = time.perf_counter()
                 kind = _settle_kind(dict(last, element_id=self._view.real_id(tree, last.get("element_id"))), tree)
-                await self._settle_and_preread(env, kind, last, request, history, extra, memory)
+                await self._settle_and_preread(env, kind, last, tree, request, history, extra, memory)
                 step_rec["settle_ms"] = round((time.perf_counter() - t_settle) * 1000)
                 if self.inspect:
                     _emit(emit, {"type": "inspect_settle", "step": step + 1, "settle_ms": step_rec["settle_ms"]})
@@ -700,36 +697,58 @@ class Agent:
             and not (self._compared or _WANTS_ANSWER.search(self._request)
                      or self._several and _WRITES.search(self._request) and not self._sent)
 
-    async def _was_all(self, history, tree) -> bool:
-        """Whether what worked so far is all that was asked for, so nothing more may be done."""
+    def _to_judge(self, history, tree) -> list[str] | None:
+        """The steps to ask about in _was_all. None: that wasn't all, without asking."""
         if not hasattr(self.llm, "choose") or _WANTS_ANSWER.search(self._request):
             self._enough = 0.0
-            return False
+            return None
         if self._not_all() or self._typed:   # (text that hasn't been sent yet)
             self._enough = 0.0
-            return False
+            return None
         done = [h for h in history if h["result"].startswith("ok") and h["action"]["tool"] not in _LOOKS]
         if not done or done[-1] is not history[-1] or "no visible change" in history[-1]["result"]:
             if not done or (not history[-1]["result"].startswith("repeat:") and history[-1]["action"]["tool"] not in _LOOKS):
                 self._enough = 0.0
-            return False
+            return None
         if self._several and _WRITES.search(self._request) and not self._sent:
             self._enough = 0.0   # "... and tell Priya": opening her chat counted as telling her
-            return False
+            return None
         if not done[-1].get("sent") and not prompt.MEDIA_NOTE.search(done[-1]["result"]) and any(
                 self._spots.get(_spot(tree, e)) == len(history) and not (done[-1].get("target") or "").startswith(e.name)
                 for e in getattr(tree, "elements", {}).values() if e.bounds and e.name):
-            return False   # Mute became Unmute: a video that starts muted was turned on by that, so it has to look
+            return None   # Mute became Unmute: a video that starts muted was turned on by that, so it has to look
         listed = self._compared_step if self._compared_step is not None else len(history)
-        steps = [prompt.format_step(h, h.get("sent") or "") +
-                 (" (picked after comparing the whole list)" if h in history[listed + 1:] and h["action"]["tool"] in
-                  ("click", "double_click", "navigate") else "") for h in done]
+        return [prompt.format_step(h, h.get("sent") or "") +
+                (" (picked after comparing the whole list)" if h in history[listed + 1:] and h["action"]["tool"] in
+                 ("click", "double_click", "navigate") else "") for h in done]
+
+    async def _enough_for(self, steps: list[str]) -> float:
+        """How likely these steps are all that was asked for. The same question again (see _ask_early) has its answer."""
         left = getattr(self.llm, "asks_left", False)
-        p = await asyncio.wrap_future(self.worker.submit(
-            self.llm.yes, prompt.enough_question(self._answers or self._request, steps, left)))
-        self._enough = 1 - p if left else p
+        q = prompt.enough_question(self._answers or self._request, steps, left)
+        if self._judged[0] != q:
+            p = await asyncio.wrap_future(self.worker.submit(self.llm.yes, q))
+            self._judged = q, 1 - p if left else p
+        return self._judged[1]
+
+    async def _ask_early(self, history, before, early) -> bool:
+        """_was_all's question, while the app settles: if the screen stays like this, it needn't be asked again.
+        True: more is to be done, so the screen can be read."""
+        h, kept = dict(history[-1]), self._enough
+        h["result"] += _change_note(h, screen_change(before.text(), early.text()))
+        h["sent"] = _went_out(before, early)
+        steps, self._enough = self._to_judge([*history[:-1], h], early), kept
+        return steps is not None and await self._enough_for(steps) <= NOT_AGAIN
+
+    async def _was_all(self, history, tree) -> bool:
+        """Whether what worked so far is all that was asked for, so nothing more may be done."""
+        steps = self._to_judge(history, tree)
+        if steps is None:
+            return False
+        self._enough = await self._enough_for(steps)
+        done = history[-1]
         # After "no, the other one" it's never as sure: what was said is also about the one before.
-        picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
+        picked = self._not_these and done["action"]["tool"] == "click" and done.get("role") != "button"
         return self._enough > (NOT_AGAIN if picked else ENOUGH)
 
     def _may_be_done(self, history) -> bool:
@@ -957,13 +976,13 @@ class Agent:
         self._read_left = text[cut:]
         return text[:cut] + f" … [{len(self._read_left)} more characters: read more for the next part]"
 
-    async def _settle_and_preread(self, env, kind, last, request, history, extra, memory) -> None:
+    async def _settle_and_preread(self, env, kind, last, tree, request, history, extra, memory) -> None:
         """Wait for the app to settle. The model is idle meanwhile, so part-way through the
         wait the screen is read and fed to it early. If the screen changes after that, the
         next step just doesn't match the early read and reads the screen normally.
-        Not when "was that all?" comes next: that short question would wait for a new page to be read (3 s and
+        When "was that all?" comes next, that is asked first: it would wait for a new page to be read (3 s and
         more; stopping it takes 2 s and loses what was read), and after a yes nobody needs the page."""
-        if kind == "none" or last.get("tool") in _SWITCHES or self._asks_next(history[-1]):
+        if kind == "none" or last.get("tool") in _SWITCHES:
             await env.settle(kind)
             return
         settle = asyncio.ensure_future(env.settle(kind))
@@ -971,12 +990,14 @@ class Agent:
         if not settle.done():
             try:
                 early = await env.snapshot()
-                screen_text, changes = self._view.show(early, commit=False)
-                msgs = prompt.build(self.llm.SENTINEL, screen_text, history, None, extra, memory, changes, notes=self.notes.text())
-                # queued ahead of the next step
-                stop = threading.Event()
-                self._running.append(stop.set)
-                self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints, stop=stop)
+                if not self._asks_next(history[-1]) or await self._ask_early(history, tree, early):
+                    screen_text, changes = self._view.show(early, commit=False)
+                    msgs = prompt.build(self.llm.SENTINEL, screen_text, history, None, extra, memory, changes, notes=self.notes.text())
+                    msgs = prompt.before_steps(msgs, self.llm.SENTINEL)
+                    # queued ahead of the next step
+                    stop = threading.Event()
+                    self._running.append(stop.set)
+                    self.worker.submit(self.llm.prefill_screen, msgs, checkpoint_before=prompt.checkpoints, stop=stop)
             except Exception:  # noqa: BLE001
                 pass
         await settle
@@ -1887,6 +1908,14 @@ def media_change(before: str, after: str) -> list[str]:
         return [f'the {m["kind"]} is playing now' for m in now if m["state"] == "playing"][:1]
     say = {"state": "the {kind} is {} now", "sound": "its sound is {} now", "captions": "its captions are {} now", "speed": "its speed is {}x now"}
     return list(dict.fromkeys(say[k].format(n[k], kind=n["kind"]) for w, n in zip(was, now) for k in say if w[k] != n[k]))
+
+
+def _change_note(h: dict, change: str) -> str:
+    """What to add to a step's result about the screen after it."""
+    if h["action"]["tool"] in _NO_SCREEN_CHANGE_EXPECTED or not h["result"].startswith("ok"):
+        return ""
+    # Several actions ran in one step: the change belongs to all of them together.
+    return ("; this step's actions together: " if h.get("batched") else "; ") + (change or "no visible change on screen")
 
 
 def screen_change(before: str, after: str, limit: int = 2) -> str:

@@ -4,6 +4,7 @@ import os
 import socketserver
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -29,7 +30,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 @pytest.fixture
-def model():
+def model(monkeypatch):
+    monkeypatch.setattr(splash, "APART", 1)   # these texts are short
     seen, answer = [], {"pieces": ["click 1\n", "say: ok"], "likes": "✓", "hold": None}
 
     class H(BaseHTTPRequestHandler):
@@ -187,3 +189,55 @@ def test_what_the_model_did_is_counted(model):
     m.yes(ask("is it?"))
     m.stream(ask("go"))
     assert m.used == {"scores": 1, "answers": 1, "read": len("is it?\n") + len("go\n") - 2 * 4, "written": 9}
+
+
+def test_a_point_close_to_the_one_before_is_not_read_on_its_own(model, monkeypatch):
+    """Each costs a request, and a state that near to the instructions made Splash drop theirs."""
+    from voxdom.brain import prompt
+    m, seen, _ = model
+    monkeypatch.setattr(splash, "APART", 96)
+    m._start = m.encode("Screen:\n")
+    page = lambda n: prompt.user_message("go", 'Page: "Shop"' + "\n[1] button" * n, [])
+    m.stream(ask(page(2)), checkpoint_before=prompt.checkpoints)
+    assert [p for p, _ in seen] == ["/v1/completions"]
+    seen.clear()
+    m.stream(ask(page(20)), checkpoint_before=prompt.checkpoints)
+    assert [p for p, _ in seen] == ["/voxdom/score", "/v1/completions"] and seen[0][1].endswith("[1] button\n\n")
+
+
+def test_a_screen_read_ahead_stops_where_the_steps_begin(model):
+    from voxdom.brain import prompt
+    m, seen, _ = model
+    history = [{"action": {"tool": "click", "element_id": 1}, "target": "Notes", "result": "ok"}]
+    screen = 'Page: "Notes"' + "\n[1] button" * 20
+    for memory, end in ((None, "[1] button\n\n"), ('- "hi" -> did: none', "did: none\n")):
+        whole = lambda request: ask("Screen:\nof an example\nSteps so far: none\n" + prompt.user_message(request, screen, history, memory=memory))
+        m.prefill_screen(prompt.before_steps(whole(m.SENTINEL), m.SENTINEL), checkpoint_before=prompt.checkpoints)
+        assert whole("go")[0]["content"].startswith(seen[-1][1]) and seen[-1][1].endswith(end)
+        assert m.SENTINEL not in "".join(p for _, p in seen) and "1. click" not in "".join(p for _, p in seen)
+
+
+def test_a_long_text_it_read_is_kept_for_the_next_step(model):
+    from voxdom.brain import prompt
+    m, seen, _ = model
+    step = lambda n: {"action": {"tool": "read"}, "detail": "word " * n, "result": "ok"}
+    for n, points in ((50, 1), (600, 2)):
+        text = prompt.user_message("sum it up", 'Page: "Paper"\n[1] link', [step(n)])
+        marks = prompt.checkpoints(text)
+        assert len(marks) == points + 1
+        if points == 2:
+            assert text[marks[-1]:].startswith("Today: ")
+
+
+def test_items_are_judged_at_the_same_time_and_stay_in_order(model):
+    m, _, _ = model
+    at_once, most = [0], [0]
+
+    def yes(toks):
+        at_once[0] += 1
+        most[0] = max(most[0], at_once[0])
+        time.sleep(0.05)
+        at_once[0] -= 1
+        return 1.0 if ord("b") in toks[-2:] else 0.0
+    m._yes = yes
+    assert m.yes_each(ask("fits? {item}"), list("abcbaa")) == [False, True, False, True, False, False] and most[0] > 1
