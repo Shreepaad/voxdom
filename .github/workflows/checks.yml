@@ -57,7 +57,7 @@ jobs:
       # Left out: two tests of pages that react a moment late. The engine waits a fixed short time for them (50 ms for a
       # slider), and this machine is slow enough to miss it now and then. They pass on a Mac.
       - run: >-
-          uv run --no-sync pytest -q -rs $(grep -l VOXDOM_WEB_TEST tests/*.py)
+          uv run --no-sync pytest -q -rs $(grep -l "^@live" tests/*.py)
           --deselect "tests/test_items.py::test_slider_reaches_its_value[late]"
           --deselect tests/test_items.py::test_click_waits_for_a_menu_that_is_still_opening
 
