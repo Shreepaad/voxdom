@@ -750,6 +750,7 @@ public final class AXScraper {
                 seen += 1
                 let n = ask(e)
                 let add = { (s: String) in if !s.isEmpty, out.last != s { out.append(s) } }   // a heading and the text in it
+                if n.subrole == "AXSecureTextField" { continue }
                 if ["AXStaticText", "AXTextField", "AXTextArea"].contains(n.role) {
                     add(AX.valueText(n.value) ?? n.name)
                     continue

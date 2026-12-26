@@ -178,4 +178,11 @@ final class ReadAppTests: FakeAppCase {
                                                    mail("Friday is better.", 200), node("AXWebArea", at: box(0, 0, 0, 0), [text("tracking", at: box(0, 0, 0, 0))])]))
         XCTAssertEqual(act("read").detail, "Shall we meet on Thursday?\nFriday is better.")
     }
+
+    func testARowIsNotNamedByAPassword() {
+        let s = show(node("AXWindow", "Keys", at: screen, [node("AXTable", at: screen, [node("AXRow", at: box(0, 0, 500, 30), [
+            text("Router", at: box(0, 0, 100, 30)), node("AXTextField", at: box(100, 0, 200, 30), value: "hunter2", [kAXSubroleAttribute: "AXSecureTextField"])])])]))
+        XCTAssertFalse(s.text.contains("hunter2"), s.text)
+        XCTAssertGreaterThan(id("Router"), 0, s.text)
+    }
 }
