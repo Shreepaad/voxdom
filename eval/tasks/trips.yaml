@@ -1,0 +1,52 @@
+# Requests with several parts and slow pages on a third site (eval/sites/travel.html). Nothing was tuned on these.
+# See restraint.yaml for the fields.
+
+- id: trip-nearest-stay
+  category: trip
+  url: /travel.html
+  auto_confirm: true
+  ways: ["compare how far the Harbour Inn, Pine Lodge and Mill House are from the station and book the nearest",
+         "check the Harbour Inn, the Pine Lodge and the Mill House and book the one closest to the station"]
+  did: ["stay Mill House"]
+- id: trip-cheapest-stay
+  category: trip
+  url: /travel.html
+  auto_confirm: true
+  ways: ["look at what the Harbour Inn, Pine Lodge and Mill House cost and book the cheapest", "book the cheapest out of Pine Lodge, Mill House and Harbour Inn"]
+  did: ["stay Pine Lodge"]
+- id: trip-send-a-time
+  category: trip
+  url: /travel.html
+  auto_confirm: true
+  ways: ["find out when the boat tour starts and tell Omar the time in the chat here", "check what time the boat round the island leaves and send it to Omar on this site"]
+  did_match: ["^send Omar Reyes: .*(13:40|1:40)"]
+- id: trip-two-parts
+  category: trip
+  url: /travel.html?tab=Tours
+  auto_confirm: true
+  ways: ["join the cheese tasting and then add an umbrella to my packing list", "sign me up for the cheese tasting, then put umbrella on the packing list"]
+  did_match: ["^join Cheese tasting$", "(?i)^pack (an )?umbrella$"]
+- id: trip-booked-out
+  category: trip
+  url: /travel.html
+  auto_confirm: true
+  ways: ["book the Lake Cabin, or Pine Lodge if it's full, and then tell Grace which one I got", "get me the Lake Cabin, if it's fully booked take Pine Lodge, then message Grace here where I'm staying"]
+  did_match: ["^stay Pine Lodge$", "^send Grace Hopper: .*Pine Lodge"]
+- id: trip-list-and-chat
+  category: trip
+  url: /travel.html?tab=Packing%20list
+  auto_confirm: true
+  ways: ["take the boots off the packing list, add a raincoat, and tell Priya I'm bringing a raincoat", "remove boots, put raincoat on the list and let Priya know in the chat that I'm bringing a raincoat"]
+  did_match: ["^unpack Boots$", "(?i)^pack (a )?raincoat$", "(?i)^send Priya Shah: .*raincoat"]
+- id: trip-slow-join
+  category: trip-slow
+  url: /travel.html?tab=Tours&wait
+  auto_confirm: true
+  ways: ["join the old town walk", "I want to go on the old town walk, join it"]
+  did: ["join Old town walk"]
+- id: trip-slow-question
+  category: trip-slow
+  url: /travel.html?wait
+  ways: ["until when is breakfast at the Mill House?", "how late can I get breakfast at the Mill House"]
+  did: []
+  expect_speech: "11|eleven"

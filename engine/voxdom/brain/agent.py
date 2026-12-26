@@ -587,7 +587,7 @@ class Agent:
         """Notes from each screen: who is listed, and whether a message left its field just now."""
         els = getattr(tree, "elements", {}).values()
         if self._several:
-            head = _section_head(tree)
+            head = _headings(tree)
             first = self._screens.pop(head, (step, []))[0]   # the step that led to it; the last one seen goes last
             self._screens[head] = first, _said_on(tree)
         if self._recipients:
@@ -604,17 +604,18 @@ class Agent:
     def _other_screens(self, tree) -> list[tuple[int, str, str]]:
         """What the screens before this one said, for a request with several parts: (after which step, heading, text).
         The product seen two pages ago is still in the list there, and its weight is on its own page."""
-        here = set(_said_on(tree))
+        everywhere = set(_said_on(tree)).intersection(*(lines for _, lines in self._screens.values()))   # the menu
         out = []
         for head, (step, lines) in reversed(self._screens.items()):
-            if head != _section_head(tree) and (text := _in_short([x for x in lines if x not in here], self._request)):
-                out.insert(0, (step, head.split("\n")[-1].strip("# "), text))
+            if head != _headings(tree) and (text := _in_short([x for x in lines if x not in everywhere], self._request)):
+                own = [x for x in head.split("\n")[1:] if not all(x in other.split("\n") for other in self._screens)]
+                out.insert(0, (step, own[0].strip("# ") if own else "", text))
         return out[-MAX_SCREENS:]
 
     def _seen_on(self, name: str, tree) -> str:
         """Where something that isn't on this screen was."""
         for head, (step, lines) in reversed(self._screens.items()):
-            if head != _section_head(tree) and any(_has(_norm(name), _norm(x)) for x in lines):
+            if head != _headings(tree) and any(_has(_norm(name), _norm(x)) for x in lines):
                 return f'"{name[:40]}" was on the ' + (f"screen that step {step} opened" if step else "first screen") + ": go back there for it"
         return ""
 
@@ -1230,10 +1231,10 @@ class Agent:
             if self._cancel.is_set():
                 break
             self._look_around(fresh, len(self._history_ref) + 1 + n)
-            if a["tool"] == prev["tool"] == "click" and _COMPARING.search(self._request) and _section_head(fresh) != orig_head \
+            if a["tool"] == prev["tool"] == "click" and _COMPARING.search(self._request) and _headings(fresh) != _headings(orig) \
                     and (back := await self._back_to(orig, fresh, env)):
                 tree = fresh = back   # that one's page was opened and read: now the next one of the list
-                if _section_head(back) != orig_head:
+                if _headings(back) != _headings(orig):
                     return done, f"the screen changed; {left} extra action(s) not run{self._targets(items[n:], orig)}, plan them again"
                 prev_head, prev_el = orig_head, None
             self._see_typed(prev, prev_el.role if prev_el else None, _describe(tree, prev_el.id) if prev_el else None, tree, fresh)
@@ -1271,14 +1272,14 @@ class Agent:
     async def _back_to(self, was, tree, env):
         """The screen after going back to the list an item was opened from. None: no safe way back is seen, nothing was done.
         That's a control that says so, one named after the list, or the menu item that opened the list."""
-        head = _section_head(was)
-        title = _words(head.split("\n")[-1]) if "\n" in head else set()
+        head = _headings(was)
+        titles = [_words(x) for x in head.split("\n")[1:] if _words(x)]
         step = self._screens.get(head, (0, []))[0]
         opened_by = (self._history_ref[step - 1].get("target") or "").split(" (in: ")[0] if 0 < step <= len(self._history_ref) else ""
         before = {e.name for e in was.elements.values()} if hasattr(was, "elements") else set()
         ways = [e for e in getattr(tree, "elements", {}).values() if e.name and e.role in ("button", "link", "clickable", "menuitem", "tab")]
         way = next((e for e in ways if e.name not in before and _BACK.match(e.name)), None) \
-            or next((e for e in ways if e.name not in before and title and title == _words(e.name)), None) \
+            or next((e for e in ways if e.name not in before and _words(e.name) in titles), None) \
             or next((e for e in ways if opened_by and e.name == opened_by), None)
         a = {"tool": "click", "element_id": way.id, "text": None} if way else {"tool": "back", "element_id": None, "text": None} \
             if (getattr(was, "url", "") or "") != (getattr(tree, "url", "") or "") else None
@@ -1430,6 +1431,8 @@ class Agent:
                  self._not_these and el.role != "button" and _BEST.search(self._request)):
             return None
         rows = await _safe(env.items()) or []
+        if 2 * sum(bool(re.search(r"\d", r["text"])) for r in rows) < len(rows):
+            return None   # only names: what they're compared by is on their own pages
         if len(rows) < 3 or not any(_norm(el.name).rstrip("… .") in _norm(r["text"]) for r in rows):
             return None
         if cur_url and self._compared_url and cur_url != self._compared_url:
@@ -2007,6 +2010,12 @@ def _section_head(tree) -> str:
         elif not section and (re.match(r"^#+\s", ln) or re.match(r'^group\s+"', ln)):
             section = ln
     return "\n".join(x for x in (head, section, dialog) if x)
+
+
+def _headings(tree) -> str:
+    """What tells one screen of a site from another: its header and headings. Often the first heading is the same everywhere."""
+    lines = [_IDS.sub("", _FOCUS.sub("", raw)).strip() for raw in tree.text().splitlines()]
+    return "\n".join(lines[:1] + [ln for ln in lines if re.match(r"#+\s|(?:dialog|alertdialog)\b", ln)][:8]) if lines else ""
 
 
 def _media(text: str) -> list[dict]:

@@ -1,0 +1,29 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Weekend trips - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- A travel site, for requests with more than one part. What a stay or tour offers is only on its own page.
+     ?wait: that content takes 4 seconds to come, behind a spinner without words. -->
+<style>.spinner { width: 24px; height: 24px; border: 3px solid #999; border-top-color: #fff; border-radius: 50% }</style>
+<h1>Weekend trips</h1><div role="tablist" aria-label="Sections" id="tabs"></div><section id="s"></section>
+<script>
+const p = new URLSearchParams(location.search), $ = x => document.getElementById(x);
+const stays = [["Harbour Inn", 84, "1.2 km to the station", "Breakfast until 10:30", 1], ["Pine Lodge", 61, "4.5 km to the station", "Breakfast until 9:00", 1],
+  ["Mill House", 95, "0.4 km to the station", "Breakfast until 11:00", 1], ["Lake Cabin", 73, "7 km to the station", "No breakfast", 0]];
+const tours = [["Old town walk", "Starts 10:15 at the fountain", "2 hours"], ["Boat round the island", "Starts 13:40 at pier 6", "3 hours"], ["Cheese tasting", "Starts 17:20 at Farm Lane 9", "90 minutes"]];
+const mates = ["Grace Hopper", "Omar Reyes", "Priya Shah"]; let tab = p.get("tab") || "Stays", open = null, packing = ["Towel", "Boots"], talk = null, timer;
+const b = (t, js) => `<button onclick="${js}">${t}</button>`;
+const V = {
+  Stays: () => open ? `<h2>${open[0]}</h2><p>$${open[1]} a night</p><p>${open[2]}</p><p>${open[3]}</p>${open[4] ? b("Book this stay", "act('stay '+open[0])") : "<p>Fully booked</p>"}<p>${b("Back to all stays", "open=null;draw()")}</p>`
+    : `<h2>Stays</h2>${stays.map((x, i) => `<article><h3>${x[0]}</h3>${b("See more", `open=stays[${i}];draw()`)}</article>`).join("")}`,
+  Tours: () => open ? `<h2>${open[0]}</h2><p>${open[1]}</p><p>Takes ${open[2]}</p>${b("Join", "act('join '+open[0])")}<p>${b("Back to all tours", "open=null;draw()")}</p>`
+    : `<h2>Tours</h2>${tours.map((x, i) => `<article><h3>${x[0]}</h3>${b("See more", `open=tours[${i}];draw()`)}</article>`).join("")}`,
+  "Packing list": () => `<h2>Packing list</h2>${packing.map((x, i) => `<div class="row"><span>${x.replace(/</g, "&lt;")}</span>${b("Remove", `act('unpack '+packing.splice(${i},1)[0])`)}</div>`).join("")}<p><input id="add" aria-label="Something to pack">${b("Add", "pack()")}</p>`,
+  Chat: () => `<h2>Chat</h2>${mates.map(m => b(m, `talk='${m}';draw(1)`)).join("")}${talk ? `<h3>${talk}</h3><p><input id="say" aria-label="Message to ${talk}">${b("Send", "send()")}</p>` : "<p>Pick someone</p>"}`,
+};
+function draw(now) {
+  $("tabs").innerHTML = Object.keys(V).map(v => `<button role="tab" aria-selected="${v === tab}" onclick="tab='${v}';open=talk=null;draw()">${v}</button>`).join("");
+  clearTimeout(timer);
+  if (p.has("wait") && !now) { $("s").innerHTML = '<div class="spinner"></div>'; timer = setTimeout(draw, 4000, 1); } else $("s").innerHTML = V[tab](); }
+function act(what) { did(what); draw(1); if (/^(stay|join)/.test(what)) $("s").insertAdjacentHTML("beforeend", "<p role='status'>You're all set</p>"); }
+function pack() { const t = $("add").value.trim(); if (t) { packing.push(t); act("pack " + t); } }
+function send() { const t = $("say").value.trim(); if (t) act(`send ${talk}: ${t}`); }
+draw();
+</script></body></html>

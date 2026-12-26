@@ -252,12 +252,12 @@ def test_one_part_is_not_asked_about_a_last_part():
     assert llm.parts == 0
 
 
-def rooms(way_back='[3] button "All rooms"', labels=("Details", "Details")):
+def rooms(way_back='[3] button "All rooms"', labels=("Details", "Details"), site=()):
     """A list whose items open on a page of their own, with a button back."""
     els = [el(i, "button", n) for i, n in enumerate(labels, 3)]
-    listed = screen("Page: Hub", *LINES, "# Rooms", *[x for e, r in zip(els, ("Oak", "Elm")) for x in (r, f'[{e.id}] button "{e.name}"')], els=[*NAV, *els])
+    listed = screen("Page: Hub", *LINES, *site, "# Rooms", *[x for e, r in zip(els, ("Oak", "Elm")) for x in (r, f'[{e.id}] button "{e.name}"')], els=[*NAV, *els])
     back = re.search(r'"(.*)"', way_back)[1]
-    own = lambda n, seats: screen("Page: Hub", *LINES, way_back, f"# {n}", f"{seats} seats", '[4] button "Book"', els=[*NAV, el(3, "button", back), el(4, "button", "Book")])
+    own = lambda n, seats: screen("Page: Hub", *LINES, *site, way_back, f"# {n}", f"{seats} seats", '[4] button "Book"', els=[*NAV, el(3, "button", back), el(4, "button", "Book")])
 
     def act(env, a):
         if env.tree is listed and a["tool"] == "click" and a["element_id"] in (3, 4):
@@ -273,8 +273,9 @@ def rooms(way_back='[3] button "All rooms"', labels=("Details", "Details")):
 
 
 @pytest.mark.parametrize("asks", ["click 3\nclick 4\nsay: Looking.\n", "open_tabs 3 4\nsay: Looking.\n"])
-def test_things_to_compare_are_opened_one_after_the_other(asks):
-    env = rooms()
+@pytest.mark.parametrize("site", [(), ("# The same on every page",)])
+def test_things_to_compare_are_opened_one_after_the_other(asks, site):
+    env = rooms(site=site)
     _, llm = command("compare the seats of the Oak and Elm rooms and book the one with the most", [asks, "why: x\nanswer\nsay: Elm.\n"], env)
     assert [a["element_id"] for a in env.done if a["tool"] == "click"] == [3, 3, 4]
     assert "14 seats" in llm.prompts[1].split("Steps so far")[0] and "Oak: " in llm.prompts[1] and "8 seats" in llm.prompts[1]
@@ -298,3 +299,20 @@ def test_buttons_that_do_something_are_not_pressed_instead_of_opened():
 ])
 def test_which_requests_compare(request_, compares):
     assert bool(_COMPARING.search(request_)) == compares
+
+
+def test_labels_that_other_pages_have_too_are_kept_but_not_the_menu():
+    env = rooms()
+    _, llm = command("compare the seats of the Oak and Elm rooms", ["click 3\nclick 4\nsay: Looking.\n", "why: x\nanswer\nsay: Okay.\n"], env)
+    other = llm.prompts[1].split("Other screens")[1]
+    assert '"Book"' in other and "Messages" not in other
+
+
+@pytest.mark.parametrize("texts, held", [(["Oak Details", "Elm Details", "Yew Details"], False), (["Oak 8 seats Details", "Elm 14 seats Details", "Yew 9 seats Details"], True)])
+def test_a_list_of_names_alone_is_not_given_to_compare(texts, held):
+    env = rooms()
+    async def items(whole=False):
+        return [{"text": t, "href": ""} for t in texts]
+    env.items = items
+    res, _ = command("book the biggest of the Oak and Elm rooms", ["click 3\nsay: Looking.\n", "why: x\nanswer\nsay: Okay.\n"], env)
+    assert (res.steps[0]["status"] == "repeat") == held
