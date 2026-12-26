@@ -350,6 +350,19 @@ async def _no_text(page: Page, el: Element) -> str:
         return ""
 
 
+async def _type_keys(page: Page, text: str) -> None:
+    """Letter by letter: some fields put together what to suggest from the keys, not from what is in them."""
+    sends = []
+    for c in text:
+        if c.isascii() and c.isalnum():
+            p = key_event_params(8 if c.isupper() else 0, c)
+        else:
+            p = {"key": c, "text": c, "unmodifiedText": c}
+        sends.append(page.send("Input.dispatchKeyEvent", dict(p, type="keyDown")))
+        sends.append(page.send("Input.dispatchKeyEvent", {**{k: v for k, v in p.items() if "ext" not in k}, "type": "keyUp"}))
+    await asyncio.gather(*sends)   # they go out in this order
+
+
 async def type_text(page: Page, el: Element | None, text: str, clear: bool = False,
                     submit: bool = False) -> ActionResult:
     note = ""
@@ -386,7 +399,9 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
     if clear:
         await press_key(page, "Meta+A")
         await press_key(page, "Backspace")
-    if text:
+    if text and el is not None and el.role in ("combobox", "searchbox") and len(text) <= 60 and text.isprintable():
+        await _type_keys(page, text)
+    elif text:
         await page.send("Input.insertText", {"text": text})
         # Some dropdowns filter on keyup. Never Enter: some chats send on that.
         last_key = "Unidentified" if text[-1] in "\n\r" else text[-1]

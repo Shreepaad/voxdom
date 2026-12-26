@@ -232,6 +232,21 @@ def test_a_field_with_suggestions():
 
 
 @live
+def test_a_field_that_goes_by_the_keys():
+    html = """<input id=q role=combobox aria-label="State" aria-expanded=false><ul id=l role=listbox></ul><script>let f = "";
+    q.onkeyup = e => { if (e.key.length === 1) f += e.key; l.innerHTML = ["Alabama", "Alaska", "Louisiana"].filter(s => s.startsWith(f)).map(s => `<li role=option>${s}</li>`).join(""); }</script>"""
+
+    async def steps(s, page):
+        r = await click_named(s, page, "State", "type", text="Al")
+        await screen(s, page)
+        seen = names(s)
+        await click_named(s, page, "State", "type", text="São Tomé & Co. 5", clear=True)
+        return r, seen, await page.evaluate("q.value")
+    r, seen, value = on_page(html, steps)
+    assert r.ok and seen == ["State", "Alabama", "Alaska"] and value == "São Tomé & Co. 5"
+
+
+@live
 def test_a_calendar_to_pick_a_day_from():
     days = "".join(f"<td><a href='#' onclick=\"d.value='July {i}';cal.hidden=true;return false\">{i}</a></td>" + ("</tr><tr>" if i % 7 == 0 else "") for i in range(1, 32))
     html = f"""<input id=d aria-label="Check in" readonly onclick="cal.hidden=false"><div id=cal hidden style="position:absolute;background:#fff">
