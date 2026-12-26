@@ -524,6 +524,10 @@ class NativeSession:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def loading(self) -> bool:
+        """Whether a web page shows that more is coming. An app's window is judged by its text alone."""
+        return self.web is not None and not self._in_window and await self.web.loading()
+
     async def screen_rect(self, el: Element) -> list[float] | None:
         if self.web is not None and not (self.screen and self.screen.window_id(el.id) is not None):
             return await self.web.screen_rect(el)

@@ -6,7 +6,8 @@ import pytest
 from test_agent_loop import FakeEnv, Worker, el, screen, yes
 from test_restraint import Careful
 from voxdom.brain import prompt
-from voxdom.brain.agent import _SEVERAL, MAX_IDLE, Agent, _heading, _same_element
+from voxdom.brain.agent import _SEVERAL, MAX_IDLE, SCREEN_CHARS, Agent, _describe, _heading, _in_short, _same_element
+from voxdom.native.session import NativeResult
 
 NAV = [el(1, "button", "Calendar"), el(2, "button", "Messages")]
 LINES = ['[1] button "Calendar"', '[2] button "Messages"']
@@ -151,3 +152,56 @@ def test_a_number_from_another_screen_is_not_shown():
     assert "[10]" in prompt.format_history([step])
     shown = prompt.format_history([step | {"elsewhere": True}])
     assert "[10]" not in shown and '"Details"' in shown
+
+
+PRICES = [el(3, "button", "Arc kettle"), el(4, "button", "Drift kettle")]
+SHOP = screen("Page: Hub", *LINES, "# Kettles", '[3] button "Arc kettle"', "$49", '[4] button "Drift kettle"', "$27", els=[*NAV, *PRICES])
+ARC = screen("Page: Hub", *LINES, "# Arc kettle", "Warranty: 2 years", '[3] button "Add to cart"', els=[*NAV, el(3, "button", "Add to cart")])
+
+
+def shop(fails=False):
+    def act(env, a):
+        if a["tool"] == "click" and a["element_id"] is not None:
+            env.tree = {1: CALENDAR, 2: SHOP, 3: ARC}[a["element_id"]]
+    class Env(FakeEnv):
+        async def execute(self, a):
+            r = await super().execute(a)
+            return NativeResult(False, f"{a['text']!r} is not on this page") if a["element_id"] is None else r
+    return Env(screen("Page: Hub", *LINES, "# Welcome", "Open until 6", els=NAV), act)
+
+
+def test_what_earlier_screens_said_is_shown_until_it_is_in_front_again():
+    _, llm = command("compare the warranty of the Arc and Drift kettle", ["click 2\n", "why: a\nclick 3\n", "why: b\nclick 2\n", "why: c\nanswer\nsay: Okay.\n"], shop())
+    other = [p.split("Other screens")[1].split("Request:")[0] if "Other screens" in p else "" for p in llm.prompts]
+    assert "Kettles" not in other[1] and "at first, Welcome: Open until 6" in other[1]
+    assert 'after step 1, Kettles: "Arc kettle" / $49 / "Drift kettle" / $27' in other[2] and "Messages" not in other[2]
+    assert "Arc kettle: Warranty: 2 years" in other[3] and "$27" not in other[3]
+
+
+def test_other_screens_are_only_kept_for_several_parts():
+    _, llm = command("open the Arc kettle", ["click 2\n", "why: a\nclick 3\n", "why: b\nanswer\nsay: Okay.\n"], shop())
+    assert not any("Other screens" in p for p in llm.prompts)
+
+
+def test_it_is_told_where_something_was():
+    _, llm = command("compare the Arc kettle and the Drift kettle",
+                     ["click 2\n", "why: a\nclick 3\n", 'why: b\nclick "Drift kettle (in: $27)"\n', "why: c\nanswer\nsay: Okay.\n"], shop())
+    assert '"Drift kettle" was on the screen that step 1 opened: go back there for it' in llm.prompts[3]
+
+
+def test_a_long_screen_is_kept_in_short_with_what_the_request_is_about():
+    lines = [f"Something else entirely, number {i}" for i in range(100)]
+    lines[70] = "Warranty: 2 years"
+    text = _in_short(lines, "compare the warranty")
+    assert "Warranty: 2 years" in text and len(text) <= SCREEN_CHARS
+
+
+def test_the_text_below_a_button_is_not_taken_for_the_next_one():
+    assert _describe(SHOP, 4) == "Drift kettle"
+    done = screen("Page: To-do", "Water", '[1] button "Done"', "Bank", '[2] button "Done"', els=[el(1, "button", "Done"), el(2, "button", "Done")])
+    assert _describe(done, 2) == "Done (in: Bank)"
+
+
+def test_actions_that_were_not_run_are_named():
+    _, llm = command("compare the Arc and the Drift kettle", ["click 2\n", "why: a\nclick 3\nclick 4\nsay: Opening.\n", "why: b\nanswer\nsay: Okay.\n"], shop())
+    assert 'the screen changed; 1 extra action(s) not run ("Drift kettle"), plan them again' in llm.prompts[2]

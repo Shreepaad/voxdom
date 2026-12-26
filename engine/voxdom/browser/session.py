@@ -19,6 +19,14 @@ STATE_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "stat
 
 LOADED_JS = "document.readyState === 'complete' && location.href !== 'about:blank'"
 
+# Something in view that says more is coming: a spinner, a part marked busy, a bar without a value.
+LOADING_JS = r"""(() => document.readyState === "loading" ||
+    [...document.querySelectorAll("[role=progressbar]:not([aria-valuenow]),progress:not([value]),[aria-busy=true],[class*=spinner i],[class*=skeleton i]")].some(e => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth &&
+            e.checkVisibility({opacityProperty: true, visibilityProperty: true});
+    }))()"""
+
 
 def _shares_a_word(a: str, b: str) -> bool:
     words = lambda t: {w for w in re.findall(r"\w+", t.lower()) if len(w) > 3}
@@ -339,6 +347,9 @@ class BrowserSession:
         if self.page is not None:
             quiet, cap = self.SETTLE.get(kind, self.SETTLE["full"])
             await A.wait_settle(self.page, quiet_ms=quiet, cap_ms=cap)
+
+    async def loading(self) -> bool:
+        return self.page is not None and bool(await asyncio.wait_for(self.page.evaluate(LOADING_JS), 1))
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         """Element rect in macOS screen points (for the HUD highlight)."""

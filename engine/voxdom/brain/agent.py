@@ -158,6 +158,8 @@ class Agent:
         self._failed_on: dict[tuple, str] = {}      # action -> the screen it failed on last
         self._hopeless: set[tuple] = set()          # those of them that can't work there
         self._same_error: dict[tuple, int] = {}     # (page, action without its numbers, error) -> times
+        self._screens: dict[str, tuple[int, list[str]]] = {}   # what each screen said, for later ones -> after which step
+        self._wait = True                           # for a page that is still loading: not after waiting in vain
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
 
         try:
@@ -228,6 +230,8 @@ class Agent:
                     seen_on = h.get("seen_on", seen_on)
                     h["elsewhere"] = self._several and seen_on != here
                     h["note"] = h.get("noted") if seen_on != here else None
+                if history:
+                    history[-1]["screens"] = self._other_screens(tree)
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
                                     changes, sounds_like(request, _names(tree)), self.notes.text())
@@ -255,6 +259,14 @@ class Agent:
                     if self._returns >= MAX_RETURNS:   # going round in circles
                         result = AgentResult("stuck", _WHICH_PAGE)
                         break
+                t_wait = time.perf_counter()
+                if (loaded := await self._until_loaded(tree, env, msgs)) is not None:
+                    tree = loaded
+                    page_wait_ms += round((time.perf_counter() - t_wait) * 1000)
+                    self._look_around(tree, len(history))
+                    screen_text, changes = self._view.show(tree)
+                    msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
+                                        changes, sounds_like(request, _names(tree)), self.notes.text())
                 # Nothing it tried did anything: in real logs only 2 of 9 such commands still worked out, and
                 # "restart the computer" went on for 19 steps. It has to say so now.
                 give_up = len(history) >= MAX_TRIES and not any(h["result"].startswith("ok") and (
@@ -489,6 +501,23 @@ class Agent:
                 self.worker.submit(self.llm.keep_prefix, prompt.system_messages())
         return result
 
+    async def _until_loaded(self, tree, env, msgs):
+        """The page says that it's still loading, and what the request needs next isn't there yet: the screen once it
+        is (at most LOAD_WAIT_S later). None: nothing to wait for. A page that is ready is never waited for."""
+        if not self._wait or not hasattr(self.llm, "yes") or not await _loading(tree, env) or 0.5 > await asyncio.wrap_future(
+                self.worker.submit(self.llm.yes, prompt.loading_question(msgs), checkpoint_before=prompt.checkpoints)):
+            return None
+        t0 = time.perf_counter()
+        while not self._cancel.is_set():
+            await asyncio.sleep(0.2)
+            tree = await _safe(env.snapshot()) or tree
+            if not await _loading(tree, env):
+                break
+            if time.perf_counter() - t0 > LOAD_WAIT_S:
+                self._wait = False
+                break
+        return tree
+
     def _must_own_up(self) -> bool:
         """Some of a request with several parts worked: the next step has to say what is missing, instead of
         "I'm stuck". False: that isn't so, or it was given that step already."""
@@ -545,6 +574,10 @@ class Agent:
     def _look_around(self, tree, step: int) -> None:
         """Notes from each screen: who is listed, and whether a message left its field just now."""
         els = getattr(tree, "elements", {}).values()
+        if self._several:
+            head = _section_head(tree)
+            first = self._screens.pop(head, (step, []))[0]   # the step that led to it; the last one seen goes last
+            self._screens[head] = first, _said_on(tree)
         if self._recipients:
             items = [e for e in els if e.role in recipient.ITEMS and e.name]
             self._items_seen |= {e.name for e in items}
@@ -555,6 +588,23 @@ class Agent:
             self._sent.setdefault(out, step)
             self._sent_to.setdefault(out, set()).add(self._open_with(self._last_seen))
         self._last_seen = tree
+
+    def _other_screens(self, tree) -> list[tuple[int, str, str]]:
+        """What the screens before this one said, for a request with several parts: (after which step, heading, text).
+        The product seen two pages ago is still in the list there, and its weight is on its own page."""
+        here = set(_said_on(tree))
+        out = []
+        for head, (step, lines) in reversed(self._screens.items()):
+            if head != _section_head(tree) and (text := _in_short([x for x in lines if x not in here], self._request)):
+                out.insert(0, (step, head.split("\n")[-1].strip("# "), text))
+        return out[-MAX_SCREENS:]
+
+    def _seen_on(self, name: str, tree) -> str:
+        """Where something that isn't on this screen was."""
+        for head, (step, lines) in reversed(self._screens.items()):
+            if head != _section_head(tree) and any(_has(_norm(name), _norm(x)) for x in lines):
+                return f'"{name[:40]}" was on the ' + (f"screen that step {step} opened" if step else "first screen") + ": go back there for it"
+        return ""
 
     def _open_with(self, tree) -> str:
         return recipient.open_with(tree, self._items_seen) if self._recipients else ""
@@ -1150,12 +1200,12 @@ class Agent:
             fresh = await env.snapshot()
             if self._cancel.is_set():
                 break
-            self._look_around(fresh, len(self._history_ref) + 1)
+            self._look_around(fresh, len(self._history_ref) + 1 + n)
             self._see_typed(prev, prev_el.role if prev_el else None, _describe(tree, prev_el.id) if prev_el else None, tree, fresh)
             if a["element_id"] is not None:
                 new_id = _same_element(orig, fresh, self._view.real_id(orig, a["element_id"]))
                 if new_id is None:
-                    return done, f"the screen changed; {left} extra action(s) not run, plan them again"
+                    return done, f"the screen changed; {left} extra action(s) not run{self._targets(items[n:], orig)}, plan them again"
                 a["element_id"] = new_id
             next_el = fresh.find(a["element_id"]) if a.get("element_id") is not None and hasattr(fresh, "find") else None
             fresh_head = _section_head(fresh)
@@ -1167,7 +1217,7 @@ class Agent:
                     and (next_el.role, next_el.name) == (prev_el.role, prev_el.name)
                 )
                 if not same_control:
-                    return done, f"the screen changed; {left} extra action(s) not run, plan them again"
+                    return done, f"the screen changed; {left} extra action(s) not run{self._targets(items[n:], orig)}, plan them again"
             tree = fresh
             prev_head = fresh_head
             _emit(emit, {"type": "action_planned", "action": a, "step": None,
@@ -1182,6 +1232,12 @@ class Agent:
             prev = a
             prev_el = el
         return done, ""
+
+    def _targets(self, items: list[dict], tree) -> str:
+        """What actions were meant for: on the next screen their numbers belong to something else."""
+        els = [tree.find(self._view.real_id(tree, i["element_id"])) for i in items if i.get("element_id") is not None and hasattr(tree, "find")]
+        names = [f'"{e.name[:40]}"' for e in els if e is not None and e.name]
+        return f' ({", ".join(names)})' if names else ""
 
     # ------------------------------------------------------------------ a whole list at once
 
@@ -1517,7 +1573,9 @@ class Agent:
                     + (f' (others: {", ".join(repr(h) for h in hint[1:4])})' if len(hint) > 1 else "")
                     if hint and verb in BY_TEXT else "")
         elif tool in BY_TEXT and (action.get("text") or "").strip():
-            pass  # click "Some text": the environment finds it by its text
+            if tool in ("click", "double_click", "right_click", "hover"):   # written as the steps show it
+                action = dict(action, text=re.sub(r"(?<=\S) \(in: .*\)$", "", action["text"]))
+            # click "Some text": the environment finds it by its text
         elif tool in NEEDS_ELEMENT:
             return "error", f"{tool} needs an element_id"
         if tool == "click" and el is not None and _ON & set(el.states) and _TURN_ON.search(self._request) \
@@ -1702,6 +1760,8 @@ class Agent:
             # The model knows elements by their shown numbers (stable numbering); "clicked [14]"
             # for its [47] made it think something else was clicked.
             detail = _renumbered(detail, self._view.to_model)
+        if not ok and "not on this page" in detail and (was := self._seen_on(action.get("text") or "", tree)):
+            detail += "; " + was
         if tool == "find" and not ok:
             box = next((e for e in getattr(tree, "elements", {}).values() if e.role in _SEARCH_ROLES), None)
             if box is not None:   # a table or list that only shows part of itself
@@ -1820,6 +1880,28 @@ def _renumbered(detail: str, to_model: dict[int, int]) -> str:
     """The element numbers in our own words, not in quotes: those are from the screen."""
     return _ID_OR_QUOTE.sub(lambda m: f"[{to_model.get(int(m[1]), m[1])}]" if m[1] else m[0], detail)
 _FOCUS = re.compile(r"\s?\(focused\)|\bfocused,?\s?|^Focused: .*$", re.M)
+
+
+MAX_SCREENS = 6      # earlier ones that are kept in the prompt
+SCREEN_CHARS = 400   # of each
+_ROLE = re.compile(r'(?:^|(?<=· ))[a-z]+ (?=")')
+
+
+def _said_on(tree) -> list[str]:
+    """The lines of a screen as text: no numbers, no kinds of control, no header."""
+    return [ln for raw in tree.text().splitlines() if (ln := _ROLE.sub("", _IDS.sub("", _FOCUS.sub("", raw)).strip()))
+            and not ln.startswith(("Page:", "App:", "Tabs:", "Menus:", "Shortcuts:", "Every element", "Media:", "Focused:", "---", "#"))
+            and not ln.endswith(":")]
+
+
+def _in_short(lines: list[str], request: str) -> str:
+    """As many of them as fit, those with words of the request first."""
+    said, room, keep = _words(request), SCREEN_CHARS, set()
+    for i in sorted(range(len(lines)), key=lambda i: -len(_words(lines[i]) & said)):
+        if len(lines[i][:120]) + 3 <= room:
+            keep.add(i)
+            room -= len(lines[i][:120]) + 3
+    return " / ".join(lines[i][:120] for i in sorted(keep))
 
 
 def _heading(tree, el) -> str:
@@ -2189,6 +2271,16 @@ async def _wait_for_page(env, tree):
     return tree
 
 
+LOAD_WAIT_S = 8.0      # most the content of a page is waited for, when the page says that it's loading
+_LOADING = re.compile(r'(?:^|")\s*(?:(?:still |now )?(?:loading|fetching)|please wait|(?:just )?(?:a|one) moment)\b[^"\n]{0,60}?(?:…|\.\.\.)|'
+                      r'(?:^|")\s*(?:loading|please wait)\W*$', re.I | re.M)
+
+
+async def _loading(tree, env) -> bool:
+    """The screen says that more is coming."""
+    return bool(_LOADING.search(_IDS.sub("", tree.text()))) or bool(hasattr(env, "loading") and await _safe(env.loading()))
+
+
 _MORE = re.compile(r"more (interactive )?elements (below|above|outside)")
 _SEARCH_ROLES = {"searchfield", "searchbox"}
 
@@ -2370,6 +2462,15 @@ def _target_name(tree, element_id) -> str | None:
     return el.name[:60] if el and el.name else None
 
 
+def _after_another(tree, el, lines: list[str], i: int) -> bool:
+    """The text above an element belongs to the one before it: a list of buttons with their own names, each with
+    its text below it."""
+    above = next((m for ln in reversed(lines[:i]) if (m := re.match(r"\s*\[(\d+)\] ", ln))), None)
+    prev = tree.find(int(above[1])) if above else None
+    return prev is not None and prev.role == el.role and prev.name != el.name and \
+        sum(e.role == el.role and e.name == el.name for e in tree.elements.values()) == 1
+
+
 def _describe(tree, element_id) -> str | None:
     """Element name plus the text line it belongs to, for the step history."""
     if element_id is None or not hasattr(tree, "find"):
@@ -2386,6 +2487,8 @@ def _describe(tree, element_id) -> str | None:
             for back in reversed(lines[max(0, i - 4):i]):
                 b = back.strip()
                 if b and not b.startswith("[") and not b.endswith(":") and not b.startswith("Page:"):
+                    if _after_another(tree, el, lines, i):   # "$49" is the price of the one above, not this one's
+                        break
                     return f"{el.name} (in: {b[:40]})"
             break
     return el.name
