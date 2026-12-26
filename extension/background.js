@@ -36,6 +36,7 @@ let lastTry = 0;
 let failures = 0;
 const opened = new Set();     // tabs Voxdom asked for since it connected
 const attached = new Set();
+const attaching = new Map();   // tab -> the attach under way: commands sent at once share it
 const frames = new Map();   // sessions of frames from other sites -> the tab they are in
 let releaseTimer = null;
 
@@ -113,8 +114,12 @@ function scheduleRelease() {
 
 async function attach(tabId) {
   if (attached.has(tabId)) return;
-  await chrome.debugger.attach({ tabId }, "1.3");
-  attached.add(tabId);
+  if (!attaching.has(tabId)) {
+    attaching.set(tabId, chrome.debugger.attach({ tabId }, "1.3")
+      .then(() => { attached.add(tabId); })
+      .finally(() => attaching.delete(tabId)));
+  }
+  await attaching.get(tabId);
 }
 
 function releaseAll() {

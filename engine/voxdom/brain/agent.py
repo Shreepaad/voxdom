@@ -169,6 +169,7 @@ class Agent:
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
         self._first_screen = ""                     # before it did anything
         self._yes_to: list[str] = []                # the button just pressed, if the user said yes to it
+        self._yes_who: set[str] = set()             # "send this to X (I heard Y)" questions they said yes to
         self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
         self._waiting: dict[str, float] = {}        # questions that came up, and how likely the screen waits for an answer
         self._open_question = ""                    # one that is still open at the end
@@ -285,7 +286,7 @@ class Agent:
                     self._look_around(tree, len(history))
                     screen_text, changes = self._view.show(tree)
                     msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                        changes, sounds_like(request, _names(tree)), self.notes.text())
+                                        changes, [*self._doubtful, *sounds_like(request, _names(tree))], self.notes.text())
                 # Nothing it tried did anything: in real logs only 2 of 9 such commands still worked out, and
                 # "restart the computer" went on for 19 steps. It has to say so now.
                 give_up = len(history) >= MAX_TRIES and not any(h["result"].startswith("ok") and (
@@ -1994,7 +1995,7 @@ class Agent:
             if verdict.needs_confirmation and verdict.reason != f'{tool.replace("_", " ")} "{name}"':
                 why = f"{verdict.reason}, and {why}"
             verdict, risky = Verdict(needs_confirmation=True, reason=why), True
-        elif says and self.guard.agreed(name, self._yes_to) and not person and not unsure \
+        elif says and self.guard.agreed(name, self._yes_to) and not person and (not unsure or unsure in self._yes_who) \
                 and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         agreed = False
@@ -2009,6 +2010,8 @@ class Agent:
             if not ok:
                 return "cancelled", "user declined"
             agreed = True
+            if unsure:   # for the app's own "Send?" after it; another send is asked about again
+                self._yes_who.add(unsure)
             if person:
                 self._agreed.add(self._open_with(tree))
 
