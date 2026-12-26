@@ -16,6 +16,7 @@ const RELEASE_AFTER_MS = 15000;
 let ws = null;
 let connecting = false;
 const attached = new Set();
+const frames = new Map();   // sessions of frames from other sites -> the tab they are in
 let releaseTimer = null;
 
 const sid = (tabId) => `tab-${tabId}`;
@@ -89,6 +90,7 @@ async function attach(tabId) {
 function releaseAll() {
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
   attached.clear();
+  frames.clear();
 }
 
 function info(t) {
@@ -98,9 +100,11 @@ function info(t) {
 
 async function run({ method, params = {}, sessionId }) {
   if (sessionId) {
-    const tabId = tabOf(sessionId);
+    const inFrame = frames.has(sessionId);
+    const tabId = inFrame ? frames.get(sessionId) : tabOf(sessionId);
+    if (!tabId) throw new Error("that frame is gone");
     await attach(tabId);
-    return chrome.debugger.sendCommand({ tabId }, method, params);
+    return chrome.debugger.sendCommand(inFrame ? { tabId, sessionId } : { tabId }, method, params);
   }
   switch (method) {
     case "Voxdom.activeTab": {
@@ -140,7 +144,10 @@ async function run({ method, params = {}, sessionId }) {
 }
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
-  if (src.tabId !== undefined && !src.sessionId) post({ method, params, sessionId: sid(src.tabId) });
+  if (src.tabId === undefined) return;
+  if (method === "Target.attachedToTarget") frames.set(params.sessionId, src.tabId);
+  if (method === "Target.detachedFromTarget") frames.delete(params.sessionId);
+  post({ method, params, sessionId: src.sessionId || sid(src.tabId) });
 });
 
 chrome.debugger.onDetach.addListener((src, reason) => {

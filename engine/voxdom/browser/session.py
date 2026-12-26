@@ -149,16 +149,20 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
 
+    ON_ELEMENT = {"click", "double_click", "hover", "right_click", "type", "type_submit", "scroll", "select"}
+
     async def _execute(self, action: dict) -> A.ActionResult:
         tool = action.get("tool")
         page = self.page or await self.refresh_page()
         eid = action.get("element_id")
         text = action.get("text") or ""
+        if eid is not None and tool in self.ON_ELEMENT:
+            page = page.within(self.element(eid).frame_id)
         if tool in ("click", "double_click") and eid is None and text.strip():
             return await A.click_text(page, text, double=tool == "double_click")
         if tool == "click":
             el = self.element(eid)
-            if el.role != "link":
+            if el.role != "link" or page is not self.page:   # in a frame: only it changes, or all of it goes
                 return await A.click(page, el)
             before = await page.evaluate("location.href")
             r = await A.click(page, el)

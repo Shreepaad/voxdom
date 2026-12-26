@@ -146,7 +146,8 @@ async def center_of(page: Page, el: Element) -> tuple[float, float]:
     if not quads:
         raise ActionError(f"element [{el.id}] is not visible")
     q = max(quads, key=_quad_area)
-    return sum(q[0::2]) / 4, sum(q[1::2]) / 4
+    x, y = await page.corner()
+    return x + sum(q[0::2]) / 4, y + sum(q[1::2]) / 4
 
 
 def _quad_area(q: list[float]) -> float:
@@ -552,7 +553,8 @@ END_WAIT = 2        # the same while the page is still loading something
 async def _scroll_to_end(page: Page, direction: str, x: float, y: float, own: bool) -> ActionResult:
     """`own`: only the area at that point, not what is around it."""
     far = 1e9 if direction == "bottom" else -1e9
-    step = lambda mode: page.evaluate(SCROLL_JS % (x, y, 0, far, json.dumps(mode)))
+    left, top = await page.corner()
+    step = lambda mode: page.evaluate(SCROLL_JS % (x - left, y - top, 0, far, json.dumps(mode)))
     async with requests_of(page) as asked:   # before the first step, which can already make it load more
         moved = await step("own" if own else "any")
         if moved is None:
@@ -592,7 +594,8 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
         return ActionResult(False, f"unknown scroll direction {direction!r}")
     # Scroll the scrollable area under the point directly: instant, no animation to wait for.
     try:
-        moved = await page.evaluate(SCROLL_JS % (x, y, dx, dy, "null"))
+        left, top = await page.corner()
+        moved = await page.evaluate(SCROLL_JS % (x - left, y - top, dx, dy, "null"))
     except CDPError:
         moved = False
     if not moved:

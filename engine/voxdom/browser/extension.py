@@ -22,7 +22,7 @@ log = logging.getLogger("voxdom.extension")
 
 PORT = int(os.environ.get("VOXDOM_EXT_PORT", "47615"))
 EXTENSION_ID = "odbcipabonmpffcabpkioeanebhffgoi"   # fixed by the key in extension/manifest.json
-VERSION = "0.2.0"   # as in extension/manifest.json; raise both when the extension changes
+VERSION = "0.3.0"   # as in extension/manifest.json; raise both when the extension changes
 ORIGIN = f"chrome-extension://{EXTENSION_ID}"
 # Pages a browser won't let extensions use: these stay on Accessibility.
 _OFF_LIMITS = ("chrome://", "brave://", "edge://", "arc://", "chrome-extension://", "devtools://",

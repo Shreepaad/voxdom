@@ -8,6 +8,7 @@ flattening, role whitelisting -> numbered elements + text lines.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import re
 import time
@@ -43,6 +44,9 @@ _CLIPPED_AWAY = re.compile(r"rect\(0px,? 0px,? 0px,? 0px\)|.*\|inset\((50|100)%"
 SKIP = {"InlineTextBox", "ListMarker", "LineBreak"}
 STATE_PROPS = ("focused", "checked", "pressed", "expanded", "selected", "disabled", "required",
                "invalid", "readonly", "haspopup", "multiselectable")
+
+STYLES = ["visibility", "opacity", "overflow-x", "overflow-y", "clip", "clip-path",
+          "position", "pointer-events", "background-color", "background-image"]
 
 MAX_ELEMENTS = 150
 # What opens on top of the page often comes last in it: it's kept when the page alone fills the limit.
@@ -99,8 +103,18 @@ class TreeSnapshot:
 async def fetch_raw(page: Page) -> dict:
     """Everything needed for pruning, in one dict (also what fixtures store)."""
     t0 = time.perf_counter()
-    await page.send("Accessibility.enable")
-    frame_tree, metrics = await asyncio.gather(
+    raw = await _fetch_one(page)
+    raw["inner"] = await _fetch_inner(page, raw)
+    t1 = time.perf_counter()
+    info = await page.evaluate("[location.href, document.title]")
+    return {**raw, "url": info[0] if info else page.url, "title": info[1] if info else page.title,
+            "fetch_ms": (t1 - t0) * 1000}
+
+
+async def _fetch_one(page: Page) -> dict:
+    """A page, or a frame of another site in it, with the frames that share its process."""
+    _, _, frame_tree, metrics = await asyncio.gather(
+        page.send("Accessibility.enable"), page.watch_frames(),
         page.send("Page.getFrameTree"), page.send("Page.getLayoutMetrics"))
     frame_ids = []
 
@@ -113,27 +127,66 @@ async def fetch_raw(page: Page) -> dict:
     async def ax_for(fid):
         try:
             return fid, (await page.send("Accessibility.getFullAXTree", {"frameId": fid}))["nodes"]
-        except Exception:  # noqa: BLE001  (cross-process frames are not reachable here)
+        except Exception:  # noqa: BLE001  (a frame that has just gone)
             return fid, []
 
     ax_task = asyncio.gather(*(ax_for(f) for f in frame_ids))
     snap_task = page.send("DOMSnapshot.captureSnapshot", {
-        "computedStyles": ["visibility", "opacity", "overflow-x", "overflow-y", "clip", "clip-path"],
-        "includeDOMRects": True})
+        "computedStyles": STYLES, "includeDOMRects": True, "includePaintOrder": True})
     ax_frames, snap = await asyncio.gather(ax_task, snap_task)
-    t1 = time.perf_counter()
-    info = await page.evaluate("[location.href, document.title]")
-    return {
-        "url": info[0] if info else page.url, "title": info[1] if info else page.title,
-        "main_frame": frame_ids[0], "frames": {fid: nodes for fid, nodes in ax_frames},
-        "snapshot": snap, "metrics": metrics, "fetch_ms": (t1 - t0) * 1000,
-    }
+    return {"main_frame": frame_ids[0], "frames": {fid: nodes for fid, nodes in ax_frames},
+            "snapshot": snap, "metrics": metrics}
+
+
+MAX_INNER = 6
+_AD = re.compile(r"(?<![a-z])(ad|ads|advert\w*|sponsor\w*)(?![a-z])", re.I)
+
+
+async def _fetch_inner(page: Page, raw: dict, depth: int = 2) -> list[dict]:
+    """The frames in view that come from other sites (a cookie notice, a player, a form). They run in processes
+    of their own, so the page's tree doesn't have them."""
+    snap, m = raw["snapshot"], raw["metrics"]["cssLayoutViewport"]
+    if not page.cdp.frames or "IFRAME" not in snap["strings"]:
+        return []
+    s, iframe = snap["strings"], snap["strings"].index("IFRAME")
+    seen = []
+    for di, d in enumerate(snap["documents"]):
+        nodes, layout = d["nodes"], d["layout"]
+        have = set(nodes.get("contentDocumentIndex", {}).get("index", []))
+        for li, ni in enumerate(layout["nodeIndex"]):
+            if nodes["nodeName"][ni] != iframe or ni in have:
+                continue
+            x, y, w, h = layout["bounds"][li]
+            vw, vh = m["clientWidth"], m["clientHeight"]
+            if w < 60 or h < 30 or di == 0 and not _intersects((x - m["pageX"], y - m["pageY"], w, h), (0, 0, vw, vh)):
+                continue
+            a = nodes["attributes"][ni]
+            about = " ".join(s[a[i + 1]] for i in range(0, len(a) - 1, 2) if s[a[i]] in ("title", "aria-label", "name", "id"))
+            if _AD.search(about.replace("_", " ")) and w * h < 0.5 * vw * vh:
+                continue   # an ad, unless it's in the way
+            seen.append(nodes["backendNodeId"][ni])
+
+    async def one(bid: int) -> dict | None:
+        try:
+            frame = page.within((await page.send("DOM.describeNode", {"backendNodeId": bid}))["node"].get("frameId"))
+            if frame is page:
+                return None
+            r = await asyncio.wait_for(_fetch_one(frame), 3)
+            page.cdp.frames.update({f: frame.session_id for f in r["frames"]})
+            return {**r, "at": bid, "inner": await _fetch_inner(frame, r, depth - 1) if depth else []}
+        except Exception:  # noqa: BLE001  (gone meanwhile, or it doesn't answer)
+            return None
+    return [f for f in await asyncio.gather(*(one(b) for b in seen[:MAX_INNER])) if f]
 
 
 async def snapshot(page: Page) -> TreeSnapshot:
-    raw = await fetch_raw(page)
-    t0 = time.perf_counter()
-    snap = build(raw, target_id=page.target_id)
+    gc.disable()   # a big page is a hundred thousand small objects: looking for garbage among them took longer than the rest
+    try:
+        raw = await fetch_raw(page)
+        t0 = time.perf_counter()
+        snap = build(raw, target_id=page.target_id)
+    finally:
+        gc.enable()
     snap.timings = {"fetch_ms": round(raw["fetch_ms"], 1),
                     "prune_ms": round((time.perf_counter() - t0) * 1000, 1)}
     return snap
@@ -141,32 +194,58 @@ async def snapshot(page: Page) -> TreeSnapshot:
 
 # ---------------------------------------------------------------- snapshot index
 
+class Attrs(dict):
+    """A node's attributes, taken out of the page's list of strings when one is asked for: few of them are."""
+
+    def __init__(self, strings: list[str], raw: list[int]):
+        self._raw = (strings, raw)
+
+    def get(self, name, default=None):
+        if self._raw:
+            (s, raw), self._raw = self._raw, None
+            self.update({s[raw[i]]: s[raw[i + 1]] for i in range(0, len(raw) - 1, 2)})
+        return super().get(name, default)
+
+
+SIDE = 1 << 40   # node numbers are only unique within a process: added to those of each frame from another one
+
+
 class DomIndex:
     """backendNodeId -> bounds / attributes / clickability, across documents."""
 
-    def __init__(self, snap: dict, scroll_x: float, scroll_y: float, dpr: float = 1.0):
-        self.strings = snap["strings"]
+    def __init__(self) -> None:
         self.info: dict[int, dict] = {}
-        docs = snap["documents"]
-        s = self.strings
-        # Document offsets: a child document is placed at its <iframe>'s box.
-        doc_offset = {0: (0.0, 0.0)}
-        for di, d in enumerate(docs):
+        self.docs = 0
+        # What is drawn over the rest of the page: (box, document, paint order, the fixed or sticky thing it is in).
+        self.covers: list[tuple[tuple, int, int, int]] = []
+
+    def add(self, snap: dict, scroll_x: float, scroll_y: float, dpr: float = 1.0, side: int = 0, frame: dict | None = None) -> None:
+        """`frame`: the <iframe> that this is the inside of."""
+        s, first = snap["strings"], self.docs
+        self.docs += len(snap["documents"])
+        owner = {0: frame} if frame else {}   # a child document -> its <iframe>
+        # Document offsets: a child document is placed at its <iframe>'s box, less what is scrolled out of it.
+        doc_offset = {0: (-scroll_x, -scroll_y)}
+        if frame:
+            doc_offset[0] = (frame["bounds"][0] - scroll_x, frame["bounds"][1] - scroll_y)
+        for di, d in enumerate(snap["documents"]):
             nodes, layout = d["nodes"], d["layout"]
             bounds_by_node = {ni: layout["bounds"][li] for li, ni in enumerate(layout["nodeIndex"])}
             styles_by_node = {ni: layout["styles"][li] for li, ni in enumerate(layout["nodeIndex"])}
+            paint_by_node = dict(zip(layout["nodeIndex"], layout.get("paintOrders", [])))
             clickable = set(nodes.get("isClickable", {}).get("index", []))
             content_doc = dict(zip(nodes.get("contentDocumentIndex", {}).get("index", []),
                                    nodes.get("contentDocumentIndex", {}).get("value", [])))
             ox, oy = doc_offset.get(di, (0.0, 0.0))
+            above = owner.get(di, {})
+            by_node: list[dict] = []
+            attributes, parents = nodes["attributes"], nodes.get("parentIndex", [])
             for ni, bid in enumerate(nodes["backendNodeId"]):
-                attrs_raw = nodes["attributes"][ni] if ni < len(nodes["attributes"]) else []
-                attrs = {s[attrs_raw[i]]: s[attrs_raw[i + 1]] for i in range(0, len(attrs_raw) - 1, 2)}
                 b = bounds_by_node.get(ni)
                 if b and dpr != 1.0:
                     b = [v / dpr for v in b]
                 st = styles_by_node.get(ni)
-                hidden, cuts, closed = False, True, False
+                hidden, cuts, closed, vals = False, True, False, []
                 if st:
                     vals = [s[x] if x >= 0 else "" for x in st]
                     hidden = (len(vals) > 0 and vals[0] == "hidden") or (len(vals) > 1 and vals[1] == "0")
@@ -174,14 +253,55 @@ class DomIndex:
                         cuts = vals[2:4] != ["visible", "visible"]   # what sticks out of it isn't shown
                         # Laid out at full size but nothing of it is drawn: a closed dropdown's list.
                         closed = bool(b and b[2] > 4 and b[3] > 4 and _CLIPPED_AWAY.match(f"{vals[4]}|{vals[5]}"))
-                self.info[bid] = {
-                    "bounds": [b[0] + ox - scroll_x, b[1] + oy - scroll_y, b[2], b[3]] if b else None,
-                    "attrs": attrs, "clickable": ni in clickable, "hidden": hidden,
-                    "cuts": cuts, "closed": closed,
+                up = parents[ni] if ni < len(parents) else -1
+                parent = by_node[up] if up >= 0 else above
+                self.info[bid + side] = info = {
+                    "bounds": [b[0] + ox, b[1] + oy, b[2], b[3]] if b else None,
+                    "attrs": Attrs(s, attributes[ni]) if ni < len(attributes) and attributes[ni] else {},
+                    "clickable": ni in clickable, "hidden": hidden, "cuts": cuts, "closed": closed,
                     "tag": s[nodes["nodeName"][ni]],
+                    "layers": parent.get("layers", ()), "clip": parent.get("clip"),
+                    "paint": {**above.get("paint", {}), first + di: paint_by_node[ni]} if ni in paint_by_node else parent.get("paint", {}),
                 }
+                by_node.append(info)
+                self._layer(info, bid + side, first + di, vals[6:10])
                 if ni in content_doc and b:
-                    doc_offset[content_doc[ni]] = (b[0] + ox, b[1] + oy)
+                    inner = snap["documents"][content_doc[ni]]
+                    doc_offset[content_doc[ni]] = (b[0] + ox - inner.get("scrollOffsetX", 0), b[1] + oy - inner.get("scrollOffsetY", 0))
+                    owner[content_doc[ni]] = info
+
+    def _layer(self, info: dict, bid: int, di: int, style: list[str]) -> None:
+        """Remember a box drawn on top of the page: a pop-up, the dimmed page behind it, a header that stays put."""
+        if len(style) < 4 or not info["bounds"]:
+            return
+        position, pointer, color, image = style
+        if position in ("fixed", "sticky"):
+            info["layers"], info["clip"] = (*info["layers"], bid), None
+        if not info["layers"]:
+            return
+        x, y, w, h = info["bounds"]
+        box = (x, y, x + w, y + h) if not info["closed"] else (0, 0, 0, 0)
+        if c := info["clip"]:
+            box = (max(box[0], c[0]), max(box[1], c[1]), min(box[2], c[2]), min(box[3], c[3]))
+        if info["cuts"] or info["closed"]:
+            info["clip"] = box
+        # What nothing is drawn in (it only takes the clicks) doesn't hide the page.
+        drawn = image not in ("none", "") or not (color == "transparent" or re.match(r"rgba\(.*, 0\)", color)) \
+            or info["tag"] in ("IMG", "VIDEO", "CANVAS", "IFRAME")
+        if drawn and pointer != "none" and not info["hidden"] and box[2] - box[0] > 4 and box[3] - box[1] > 4 and di in info["paint"]:
+            self.covers.append((box, di, info["paint"][di], info["layers"][-1]))
+
+    def covered(self, info: dict, clip) -> bool:
+        """Is all of it that is in view behind something else?"""
+        if not self.covers or not info["bounds"]:
+            return False
+        x, y, w, h = info["bounds"]
+        x1, y1, x2, y2 = max(x, clip[0]), max(y, clip[1]), min(x + w, clip[2]), min(y + h, clip[3])
+        mine = [c for c in self.covers if c[1] in info["paint"] and c[2] > info["paint"][c[1]] and c[3] not in info["layers"]
+                and c[0][0] < x2 and c[0][2] > x1 and c[0][1] < y2 and c[0][3] > y1]
+        return bool(mine) and all(
+            any(b[0] <= px <= b[2] and b[1] <= py <= b[3] for b, *_ in mine)
+            for px, py in ((x1 + (x2 - x1) * a, y1 + (y2 - y1) * b) for a, b in ((.5, .5), (.1, .2), (.9, .2), (.1, .8), (.9, .8))))
 
     def get(self, bid: int | None) -> dict | None:
         return self.info.get(bid) if bid is not None else None
@@ -210,37 +330,54 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
     """`keep`: nodes that get their number whatever comes before them (see the end)."""
     m = raw["metrics"]["cssVisualViewport"]
     vp = (0.0, 0.0, float(m["clientWidth"]), float(m["clientHeight"]))
-    lv, clv = raw["metrics"].get("layoutViewport", {}), raw["metrics"].get("cssLayoutViewport", {})
-    dpr = (lv.get("clientWidth", 1) / clv.get("clientWidth", 1)) if clv.get("clientWidth") else 1.0
-    dom = DomIndex(raw["snapshot"], m["pageX"], m["pageY"], dpr)
-
+    dom = DomIndex()
     nodes: dict[str, dict] = {}
-    frame_roots: dict[str, str] = {}
-    for fid, fnodes in raw["frames"].items():
-        for n in fnodes:
-            key = f"{fid}:{n['nodeId']}"
-            n["_key"] = key
-            n["_frame"] = fid
-            nodes[key] = n
-        if fnodes:
-            frame_roots[fid] = f"{fid}:{fnodes[0]['nodeId']}"
-    # iframe element backend id -> child frame root
-    iframe_to_frame: dict[int, str] = {}
-    for d in raw["snapshot"]["documents"]:
-        cdi = d["nodes"].get("contentDocumentIndex", {})
-        for ni, child_doc in zip(cdi.get("index", []), cdi.get("value", [])):
-            cd = raw["snapshot"]["documents"][child_doc]
-            fid = raw["snapshot"]["strings"][cd["frameId"]] if cd.get("frameId", -1) >= 0 else None
-            if fid and fid in frame_roots:
-                iframe_to_frame[d["nodes"]["backendNodeId"][ni]] = frame_roots[fid]
+    sides: dict[str, int] = {}             # frame id -> what is added to its node numbers
+    iframe_to_frame: dict[int, str] = {}   # iframe element backend id -> child frame root
+
+    def add(part: dict, m: dict, side: int, frame: dict | None) -> None:
+        lv, clv = part["metrics"].get("layoutViewport", {}), part["metrics"].get("cssLayoutViewport", {})
+        dpr = (lv.get("clientWidth", 1) / clv.get("clientWidth", 1)) if clv.get("clientWidth") else 1.0
+        dom.add(part["snapshot"], m["pageX"], m["pageY"], dpr, side, frame)
+        frame_roots: dict[str, str] = {}
+        for fid, fnodes in part["frames"].items():
+            sides[fid] = side
+            for n in fnodes:
+                key = f"{fid}:{n['nodeId']}"
+                n["_key"] = key
+                n["_frame"] = fid
+                nodes[key] = n
+            if fnodes:
+                frame_roots[fid] = f"{fid}:{fnodes[0]['nodeId']}"
+        docs, strings = part["snapshot"]["documents"], part["snapshot"]["strings"]
+        for d in docs:
+            cdi = d["nodes"].get("contentDocumentIndex", {})
+            for ni, child_doc in zip(cdi.get("index", []), cdi.get("value", [])):
+                fid = strings[docs[child_doc]["frameId"]] if docs[child_doc].get("frameId", -1) >= 0 else None
+                if fid and fid in frame_roots:
+                    iframe_to_frame[d["nodes"]["backendNodeId"][ni] + side] = frame_roots[fid]
+        for inner in part.get("inner", []):
+            at = dom.get(inner["at"] + side)
+            if at and at["bounds"]:
+                add(inner, inner["metrics"]["cssLayoutViewport"], (len(set(sides.values())) + 1) * SIDE, at)
+                if inner["frames"][inner["main_frame"]]:
+                    iframe_to_frame[inner["at"] + side] = f"{inner['main_frame']}:{inner['frames'][inner['main_frame']][0]['nodeId']}"
+    add(raw, m, 0, None)
+
+    def bid(node: dict) -> int | None:
+        n = node.get("backendDOMNodeId")
+        return None if n is None else n + sides[node["_frame"]]
+
+    unsaid = _hidden_popup(raw, dom, nodes, bid, vp)
 
     lines: list[str] = []
     elements: dict[int, Element] = {}
     pending_ctx: list[tuple[Element, dict | None]] = []
     text_buf: list[str | Element] = []   # plain text segments and inline links
-    counts = {"text": 0, "above": 0, "below": 0, "dropped": 0, "kept": 0}
+    counts = {"text": 0, "above": 0, "below": 0, "dropped": 0, "kept": 0, "covered": 0}
     focused_id: list[int] = []
     front = 0   # inside something of IN_FRONT
+    away = False   # inside something that is out of view
     seen: list[tuple[int, str]] = []   # (how far in front, node) of everything that asked for a number
 
     def flush(indent: int):
@@ -271,7 +408,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         counts["text"] += 1
 
     def closed(node: dict) -> bool:
-        return bool((dom.get(node.get("backendDOMNodeId")) or {}).get("closed"))
+        return bool((dom.get(bid(node)) or {}).get("closed"))
 
     def in_clickable_list(node: dict) -> bool:
         """A list that takes the clicks for its items: the choices of a home-made dropdown."""
@@ -280,7 +417,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             if node is None or not node.get("ignored"):
                 break
         return node is not None and node.get("role", {}).get("value") == "list" \
-            and bool((dom.get(node.get("backendDOMNodeId")) or {}).get("clickable"))
+            and bool((dom.get(bid(node)) or {}).get("clickable"))
 
     def first_text(node: dict, budget: int = 60) -> str:
         out: list[str] = []
@@ -322,7 +459,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         return False
 
     def visibility(node: dict, role: str, clip) -> tuple[bool | None, dict | None]:
-        info = dom.get(node.get("backendDOMNodeId"))
+        info = dom.get(bid(node))
         if not info or not info["bounds"]:
             return None, info
         b = info["bounds"]
@@ -333,10 +470,17 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             return (clip[0] - 2 <= x <= clip[2] and clip[1] - 2 <= y <= clip[3]), info
         if info["hidden"]:
             return False, info
-        return _intersects(b, clip), info
+        if not _intersects(b, clip):
+            return False, info
+        if role not in CLIPPERS and dom.covered(info, clip):
+            info["covered"] = True
+            return False, info
+        return True, info
 
     def count_offscreen(info: dict | None, clip, n: int = 1):
-        if info and info["bounds"] and info["bounds"][3] > 0:
+        if info and info.get("covered"):
+            counts["covered"] += n
+        elif info and info["bounds"] and info["bounds"][3] > 0 and not info["hidden"]:
             if info["bounds"][1] >= clip[3]:
                 counts["below"] += n
             elif info["bounds"][1] + info["bounds"][3] <= clip[1]:
@@ -347,7 +491,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         for _ in range(4):
             if node is None:
                 return None
-            way = ((dom.get(node.get("backendDOMNodeId")) or {}).get("attrs") or {}).get("aria-sort")
+            way = ((dom.get(bid(node)) or {}).get("attrs") or {}).get("aria-sort")
             if way or node.get("role", {}).get("value") == "columnheader":
                 return way if way in ("ascending", "descending") else None
             node = nodes.get(f"{node['_frame']}:{node.get('parentId')}")
@@ -395,7 +539,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         return el
 
     def walk(key: str, indent: int, clip, in_widget: bool, ctx: list[dict]):
-        nonlocal front
+        nonlocal front, away
         node = nodes.get(key)
         if node is None:
             return
@@ -407,10 +551,12 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             walk(key, indent, clip, in_widget, ctx)
             front = 0
             return
-        bid = node.get("backendDOMNodeId")
-        if bid is not None and bid in iframe_to_frame:
-            child_root = iframe_to_frame.pop(bid)
+        if bid(node) in iframe_to_frame:
+            child_root = iframe_to_frame.pop(bid(node))
             flush(indent)
+            box = (dom.get(bid(node)) or {}).get("bounds")
+            if box and _intersects(box, clip):   # its page goes on below its box
+                clip = (max(clip[0], box[0]), max(clip[1], box[1]), min(clip[2], box[0] + box[2]), min(clip[3], box[1] + box[3]))
             walk(child_root, indent, clip, in_widget, ctx)
             return
         ignored = node.get("ignored", False)
@@ -436,7 +582,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 child_clip = cc
 
         if role == "StaticText":
-            if not in_widget and vis is not False and name:
+            if not in_widget and vis is not False and name and not (vis is None and away):
                 text_buf.append(name)
             return
 
@@ -462,7 +608,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         if role in INTERACTIVE or clickable_generic:
             if role == "MenuListOption" or (role == "option" and in_widget and vis is None):
                 return   # the browser's own dropdown: its choices are in options=[...]
-            if vis is False:
+            if vis is False or (vis is None and away):
                 count_offscreen(info, clip)
                 return
             label = name if not clickable_generic else (name or first_text(node))
@@ -493,11 +639,17 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         # <html>/<body> boxes are often only one window tall (height: 100%) while the page
         # overflows them: culling by their box blanked the screen once scrolled past it.
         if vis is False and role not in ("RootWebArea", "WebArea") and (info or {}).get("tag") not in ("HTML", "BODY"):
-            if info and info["bounds"] and info["bounds"][2] > 0 and info["bounds"][3] > 0:
+            # What sticks out of it can still be in view: an app box one window tall, a bar that stays put.
+            if info and info["bounds"] and info["bounds"][2] > 0 and info["bounds"][3] > 0 and (info["cuts"] or info["hidden"]):
                 n_int = sum(1 for k in _descendants(node, nodes)
                             if (nodes.get(k) or {}).get("role", {}).get("value") in INTERACTIVE
                             and not (nodes.get(k) or {}).get("ignored"))
                 count_offscreen(info, clip, n_int)
+                return
+            if not away and info and info["bounds"] and info["bounds"][2] > 0 and info["bounds"][3] > 0:
+                away = True
+                walk(key, indent, clip, in_widget, ctx)
+                away = False
                 return
 
         if role == "heading":
@@ -545,9 +697,10 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         if is_section and lines and lines[-1].endswith(":"):
             lines.pop()  # empty section
 
-    main_root = frame_roots.get(raw["main_frame"])
-    if main_root:
-        walk(main_root, 0, vp, False, [])
+    if raw["frames"].get(raw["main_frame"]):
+        walk(raw["frames"][raw["main_frame"]][0]["_key"], 0, vp, False, [])
+    if unsaid:
+        walk(unsaid, 0, vp, False, [])
     flush(0)
     if counts["dropped"] and keep is None:
         keep = {k for rank, k in sorted(seen, key=lambda s: s[0])[:MAX_IN_FRONT] if rank < 9}
@@ -577,9 +730,53 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         footer.append(f"--- {counts['above']} more interactive elements above (scroll up) ---")
     if counts["below"]:
         footer.append(f"--- {counts['below']} more interactive elements below (scroll down) ---")
+    if counts["covered"]:
+        footer.append(f"--- {counts['covered']} more interactive elements are behind what is in front of the page ---")
     if counts["dropped"]:
         footer.append(f"--- {counts['dropped']} more elements omitted (too many) ---")
     return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements)
+
+
+_TAG_ROLES = {"BUTTON": "button", "SELECT": "combobox", "TEXTAREA": "textbox", "INPUT": "textbox", "IMG": "image",
+              **{f"H{i}": "heading" for i in range(1, 7)}}
+_INPUT_ROLES = {"checkbox": "checkbox", "radio": "radio", "button": "button", "submit": "button", "image": "button"}
+
+
+def _hidden_popup(raw: dict, dom: DomIndex, nodes: dict[str, dict], bid, vp) -> str | None:
+    """A pop-up over the middle of the page that is marked as hidden from screen readers though everyone sees it, as
+    some cookie notices are: the accessibility tree then has neither it nor the page behind it. Its nodes are made
+    here from the page itself. Returns the first one's key."""
+    x, y = vp[2] / 2, vp[3] / 2
+    over = [c for c in dom.covers if c[1] == 0 and c[0][0] <= x <= c[0][2] and c[0][1] <= y <= c[0][3]]
+    if not over:
+        return None
+    root = max(over, key=lambda c: c[2])[3]
+    for n in nodes.values():
+        if not n.get("ignored") and n.get("role", {}).get("value") in INTERACTIVE and root in (dom.get(bid(n)) or {}).get("layers", ()):
+            return None
+    d, s, fid = raw["snapshot"]["documents"][0]["nodes"], raw["snapshot"]["strings"], raw["main_frame"]
+    made: dict[int, dict] = {}
+    for ni, b in enumerate(d["backendNodeId"]):
+        info = dom.info[b]
+        if root not in info["layers"] or not info["bounds"]:
+            continue
+        get = info["attrs"].get
+        role = "StaticText" if info["tag"] == "#text" else get("role") or _TAG_ROLES.get(info["tag"], "generic")
+        if info["tag"] == "INPUT":
+            role = _INPUT_ROLES.get(get("type"), role)
+        elif info["tag"] == "A" and get("href") and not get("role"):
+            role = "link"
+        name = s[d["nodeValue"][ni]] if role == "StaticText" else get("aria-label") or get("alt") or get("title") or get("placeholder") or ""
+        made[ni] = {"nodeId": f"dom{b}", "_key": f"{fid}:dom{b}", "_frame": fid, "role": {"value": role}, "name": {"value": name},
+                    "backendDOMNodeId": b, "childIds": [], "properties": [{"name": "level", "value": {"value": info["tag"][1:]}}] if role == "heading" else []}
+        if up := made.get(d["parentIndex"][ni]):
+            up["childIds"].append(f"dom{b}")
+            made[ni]["parentId"] = up["nodeId"]
+    nodes.update({n["_key"]: n for n in made.values()})
+    for n in made.values():   # called by what is written in it
+        if n["role"]["value"] in INTERACTIVE and not n["name"]["value"]:
+            n["name"]["value"] = " ".join(nodes[k]["name"]["value"] for k in _descendants(n, nodes) if nodes[k]["role"]["value"] == "StaticText")
+    return next(iter(made.values()))["_key"] if made else None
 
 
 def _descendants(node: dict, nodes: dict[str, dict], limit: int = 2000, skip=lambda n: False):
