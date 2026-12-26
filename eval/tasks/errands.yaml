@@ -1,5 +1,4 @@
-# More requests with several parts, on another site (eval/sites/library.html) than flows.yaml. Nothing is tuned on these:
-# they show whether what helped there helps elsewhere. See restraint.yaml for the fields.
+# More requests with several parts, on another site (eval/sites/library.html) than flows.yaml. See restraint.yaml for the fields.
 
 - id: errand-shortest-book   # how long a book is stands on its own page
   category: errand

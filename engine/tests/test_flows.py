@@ -1,12 +1,13 @@
 """Requests with several parts: what is remembered between them, going back for the next one, and going round in circles."""
 import asyncio
+import re
 
 import pytest
 
 from test_agent_loop import FakeEnv, Worker, el, screen, yes
 from test_restraint import Careful
 from voxdom.brain import prompt
-from voxdom.brain.agent import _SEVERAL, MAX_IDLE, SCREEN_CHARS, Agent, _describe, _heading, _in_short, _last_part, _same_element
+from voxdom.brain.agent import _COMPARING, _SEVERAL, MAX_IDLE, SCREEN_CHARS, Agent, _describe, _heading, _in_short, _last_part, _same_element
 from voxdom.native.session import NativeResult
 
 NAV = [el(1, "button", "Calendar"), el(2, "button", "Messages")]
@@ -203,7 +204,7 @@ def test_the_text_below_a_button_is_not_taken_for_the_next_one():
 
 
 def test_actions_that_were_not_run_are_named():
-    _, llm = command("compare the Arc and the Drift kettle", ["click 2\n", "why: a\nclick 3\nclick 4\nsay: Opening.\n", "why: b\nanswer\nsay: Okay.\n"], shop())
+    _, llm = command("open the Arc and the Drift kettle", ["click 2\n", "why: a\nclick 3\nclick 4\nsay: Opening.\n", "why: b\nanswer\nsay: Okay.\n"], shop())
     assert 'the screen changed; 1 extra action(s) not run ("Drift kettle"), plan them again' in llm.prompts[2]
 
 
@@ -249,3 +250,51 @@ def test_done_is_not_accepted_once_while_the_last_part_is_missing():
 def test_one_part_is_not_asked_about_a_last_part():
     _, llm, _ = parts("open the calendar", ["click 1\n", "why: a\ndone\nsay: Done.\n"], enough=[0.9])
     assert llm.parts == 0
+
+
+def rooms(way_back='[3] button "All rooms"', labels=("Details", "Details")):
+    """A list whose items open on a page of their own, with a button back."""
+    els = [el(i, "button", n) for i, n in enumerate(labels, 3)]
+    listed = screen("Page: Hub", *LINES, "# Rooms", *[x for e, r in zip(els, ("Oak", "Elm")) for x in (r, f'[{e.id}] button "{e.name}"')], els=[*NAV, *els])
+    back = re.search(r'"(.*)"', way_back)[1]
+    own = lambda n, seats: screen("Page: Hub", *LINES, way_back, f"# {n}", f"{seats} seats", '[4] button "Book"', els=[*NAV, el(3, "button", back), el(4, "button", "Book")])
+
+    def act(env, a):
+        if env.tree is listed and a["tool"] == "click" and a["element_id"] in (3, 4):
+            env.tree = own(*(("Oak", 8), ("Elm", 14))[a["element_id"] - 3])
+        elif a["element_id"] == 3 and back == "All rooms":
+            env.tree = listed
+
+    class Env(FakeEnv):
+        async def execute(self, a):
+            r = await super().execute(a)
+            return NativeResult(False, "these aren't links") if a["tool"] == "open_tabs" else r
+    return Env(listed, act)
+
+
+@pytest.mark.parametrize("asks", ["click 3\nclick 4\nsay: Looking.\n", "open_tabs 3 4\nsay: Looking.\n"])
+def test_things_to_compare_are_opened_one_after_the_other(asks):
+    env = rooms()
+    _, llm = command("compare the seats of the Oak and Elm rooms and book the one with the most", [asks, "why: x\nanswer\nsay: Elm.\n"], env)
+    assert [a["element_id"] for a in env.done if a["tool"] == "click"] == [3, 3, 4]
+    assert "14 seats" in llm.prompts[1].split("Steps so far")[0] and "Oak: " in llm.prompts[1] and "8 seats" in llm.prompts[1]
+
+
+def test_without_a_way_back_nothing_else_is_pressed():
+    env = rooms(way_back='[3] button "Report a problem"')
+    _, llm = command("compare the seats of the Oak and Elm rooms", ["click 3\nclick 4\nsay: Looking.\n", "why: x\nanswer\nsay: Okay.\n"], env)
+    assert [a["element_id"] for a in env.done] == [3] and "1 extra action(s) not run" in llm.prompts[1]
+
+
+def test_buttons_that_do_something_are_not_pressed_instead_of_opened():
+    env = rooms(labels=("Reserve", "Reserve"))
+    command("compare the seats of the Oak and Elm rooms", ["open_tabs 3 4\nsay: Looking.\n", "why: x\nanswer\nsay: Okay.\n"], env)
+    assert not [a for a in env.done if a["tool"] == "click"]
+
+
+@pytest.mark.parametrize("request_, compares", [
+    ("compare Arc and Drift", True), ("put the lightest in my cart", True), ("reserve whichever has the fewest pages", True),
+    ("open the Arc and the Drift kettle", False), ("add a request for guest access", False), ("save the rest and the latest test", False),
+])
+def test_which_requests_compare(request_, compares):
+    assert bool(_COMPARING.search(request_)) == compares

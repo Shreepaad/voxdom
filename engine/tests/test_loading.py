@@ -1,5 +1,6 @@
 """Pages that take seconds to fill: waited for only while the page says so and the request needs what is coming."""
 import asyncio
+import time
 
 import pytest
 
@@ -47,12 +48,26 @@ def test_the_model_is_shown_the_page_once_its_content_is_there():
     env = Slow(3)
     res, llm = view_march(env)
     assert "March statement" in llm.prompts[0] and "Loading your" not in llm.prompts[0]
-    assert res.status == "done" and [a["tool"] for a in env.done] == ["click"] and llm.asked == 1
+    assert res.status == "done" and [a["tool"] for a in env.done] == ["click"]
+
+
+def full(line):
+    return screen("Page: Bank", 'March statement: [1] button "View"', *["Something the bank has to say"] * 30, line, els=[el(1, "button", "View")])
 
 
 def test_what_loads_may_have_nothing_to_do_with_the_request():
-    res, llm = view_march(FakeEnv(screen("Page: Bank", 'March statement: [1] button "View"', "Loading more…", els=[el(1, "button", "View")])), needed=0.1)
-    assert "Loading more" in llm.prompts[0] and res.status == "done"
+    res, llm = view_march(FakeEnv(full("Loading offers…")), needed=0.1)
+    assert "Loading offers" in llm.prompts[0] and res.status == "done" and llm.asked
+
+
+def test_a_full_page_is_waited_for_when_the_model_says_so():
+    _, llm = view_march(Slow(3, full("Loading statements…")), needed=0.9)
+    assert "Loading statements" not in llm.prompts[0]
+
+
+def test_a_list_that_has_more_to_load_is_ready():
+    _, llm = view_march(FakeEnv(full("Loading more…")))
+    assert llm.asked == 0 and "Loading more" in llm.prompts[0]
 
 
 def test_a_ready_page_is_not_asked_about():
@@ -62,13 +77,14 @@ def test_a_ready_page_is_not_asked_about():
 
 def test_waiting_has_a_limit_and_is_done_once(monkeypatch):
     monkeypatch.setattr(A, "LOAD_WAIT_S", 0.3)
+    t0 = time.perf_counter()
     _, llm = view_march(FakeEnv(WAITING), ["scroll down\nsay: Looking.\n", "why: x\nanswer\nsay: It's still loading.\n"])
-    assert len(llm.prompts) == 2 and llm.asked == 1
+    assert len(llm.prompts) == 2 and time.perf_counter() - t0 < 1
 
 
 @pytest.mark.parametrize("line, loading", [
     ("Loading your statements…", True), ("  Loading...", True), ('[3] button "Loading…"', True), ("Please wait", True),
-    ("Loading", True), ("Just a moment…", True), ("Loading dock 4: ask at the desk", False), ("Downloading music is easy…", False),
+    ("Loading", True), ("Loading more…", False), ("Just a moment…", True), ("Loading dock 4: ask at the desk", False), ("Downloading music is easy…", False),
     ('[2] link "How page loading works"', False), ("Please wait outside until you are called", False),
 ])
 def test_which_lines_say_that_it_is_loading(line, loading):

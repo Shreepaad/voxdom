@@ -304,6 +304,12 @@ class Agent:
                 t_act = time.perf_counter()
                 if act_task is not None:
                     status, detail = await act_task
+                if tool == "open_tabs" and status == "error" and "aren't links" in detail and (ids := self._openers(final, tree)):
+                    # Buttons open here, not in tabs: one after the other.
+                    final = {**final, "tool": "click", "element_id": ids[0], "text": None,
+                             "then": [{"tool": "click", "element_id": i, "text": None} for i in ids[1:]]}
+                    tool = "click"
+                    status, detail = await self._try(final, tree, env, emit, confirm)
                 # More actions on the same screen ("then"), e.g. the rest of a form.
                 batch: list[dict] = []
                 then_note = ""
@@ -504,8 +510,14 @@ class Agent:
     async def _until_loaded(self, tree, env, msgs):
         """The page says that it's still loading, and what the request needs next isn't there yet: the screen once it
         is (at most LOAD_WAIT_S later). None: nothing to wait for. A page that is ready is never waited for."""
-        if not self._wait or not hasattr(self.llm, "yes") or not await _loading(tree, env) or 0.5 > await asyncio.wrap_future(
-                self.worker.submit(self.llm.yes, prompt.loading_question(msgs), checkpoint_before=prompt.checkpoints)):
+        if not self._wait or not await _loading(tree, env):
+            return None
+        # Next to nothing there yet, or the last step did nothing: that's what it waits for. Else it's asked: something
+        # else may be loading. (Its answer alone wasn't enough: 0.1 to 0.7 for a list that wasn't there yet.)
+        h = self._history_ref[-1] if self._history_ref else None
+        if len(tree.text()) > EMPTY_CHARS and not (h and "no visible change" in h["result"]) and (
+                not hasattr(self.llm, "yes") or 0.5 > await asyncio.wrap_future(self.worker.submit(
+                    self.llm.yes, prompt.loading_question(msgs), checkpoint_before=prompt.checkpoints))):
             return None
         t0 = time.perf_counter()
         while not self._cancel.is_set():
@@ -1218,6 +1230,12 @@ class Agent:
             if self._cancel.is_set():
                 break
             self._look_around(fresh, len(self._history_ref) + 1 + n)
+            if a["tool"] == prev["tool"] == "click" and _COMPARING.search(self._request) and _section_head(fresh) != orig_head \
+                    and (back := await self._back_to(orig, fresh, env)):
+                tree = fresh = back   # that one's page was opened and read: now the next one of the list
+                if _section_head(back) != orig_head:
+                    return done, f"the screen changed; {left} extra action(s) not run{self._targets(items[n:], orig)}, plan them again"
+                prev_head, prev_el = orig_head, None
             self._see_typed(prev, prev_el.role if prev_el else None, _describe(tree, prev_el.id) if prev_el else None, tree, fresh)
             if a["element_id"] is not None:
                 new_id = _same_element(orig, fresh, self._view.real_id(orig, a["element_id"]))
@@ -1249,6 +1267,34 @@ class Agent:
             prev = a
             prev_el = el
         return done, ""
+
+    async def _back_to(self, was, tree, env):
+        """The screen after going back to the list an item was opened from. None: no safe way back is seen, nothing was done.
+        That's a control that says so, one named after the list, or the menu item that opened the list."""
+        head = _section_head(was)
+        title = _words(head.split("\n")[-1]) if "\n" in head else set()
+        step = self._screens.get(head, (0, []))[0]
+        opened_by = (self._history_ref[step - 1].get("target") or "").split(" (in: ")[0] if 0 < step <= len(self._history_ref) else ""
+        before = {e.name for e in was.elements.values()} if hasattr(was, "elements") else set()
+        ways = [e for e in getattr(tree, "elements", {}).values() if e.name and e.role in ("button", "link", "clickable", "menuitem", "tab")]
+        way = next((e for e in ways if e.name not in before and _BACK.match(e.name)), None) \
+            or next((e for e in ways if e.name not in before and title and title == _words(e.name)), None) \
+            or next((e for e in ways if opened_by and e.name == opened_by), None)
+        a = {"tool": "click", "element_id": way.id, "text": None} if way else {"tool": "back", "element_id": None, "text": None} \
+            if (getattr(was, "url", "") or "") != (getattr(tree, "url", "") or "") else None
+        if a is None or self.guard.check(a, tree).blocked or self.guard.check(a, tree).needs_confirmation:
+            return None
+        await _tried(env.execute(a))
+        await env.settle("full")
+        return await env.snapshot()
+
+    def _openers(self, action: dict, tree) -> list[int]:
+        """The numbers it wanted opened in tabs, if these are several buttons that only open something: "Details" of
+        each item, or the items the request names. Not "Reserve"."""
+        ids = tab_numbers(action)
+        els = [tree.find(self._view.real_id(tree, i)) for i in ids] if hasattr(tree, "find") else []
+        opens = lambda e: e is not None and (bool(_OPENER.match(e.name)) or bool(_words(e.name)) and _words(e.name) <= _words(self._request))
+        return ids if len(els) > 1 and all(map(opens, els)) and len({(e.name, e.context or _describe(tree, e.id)) for e in els}) == len(els) else []
 
     def _targets(self, items: list[dict], tree) -> str:
         """What actions were meant for: on the next screen their numbers belong to something else."""
@@ -2032,6 +2078,11 @@ def _last_part(request: str) -> str:
     return last if len(parts) > 1 and _words(last) and not re.search(r"\b(?:or|if|unless|but|before|after|when)\b", last, re.I) else ""
 
 
+# Things are held against each other, which may take opening each one.
+_COMPARING = re.compile(r"\b(?:compare|whichever|which (?:one|of)|the most|the least|the fewest|"
+                        r"(?!(?:request|interest|suggest|harvest|forest|latest|honest|protest|contest|invest|digest|guest|quest|arrest|chest)\b)\w{3,}est)\b", re.I)
+_BACK = re.compile(r"^\W*(?:(?:go )?back|return to)\b", re.I)
+_OPENER = re.compile(r"^\W*(?:(?:view|show|see|open|more|full|read)\b\W*)*(?:details?|info|information|page|more|view|open|show)?\W*$", re.I)
 # Asks for words to be written to someone or somewhere ("text" and the like only before a name).
 _WRITES = re.compile(r"\b(?:[Tt]ell|[Aa]sk|[Ww]rite|[Tt]ype)\b|\b(?:[Mm]essage|[Tt]ext|[Ee]mail) (?=[A-Z])")
 _AGAIN = re.compile(r"\b(again|twice|times|repeat|resend|another)\b", re.I)
@@ -2301,8 +2352,9 @@ async def _wait_for_page(env, tree):
     return tree
 
 
+EMPTY_CHARS = 700      # a screen with no more text than this and a sign that it's loading has nothing but its menu
 LOAD_WAIT_S = 8.0      # most the content of a page is waited for, when the page says that it's loading
-_LOADING = re.compile(r'(?:^|")\s*(?:(?:still |now )?(?:loading|fetching)|please wait|(?:just )?(?:a|one) moment)\b[^"\n]{0,60}?(?:…|\.\.\.)|'
+_LOADING = re.compile(r'(?:^|")\s*(?:(?:still |now )?(?:loading|fetching)(?! more\b)|please wait|(?:just )?(?:a|one) moment)\b[^"\n]{0,60}?(?:…|\.\.\.)|'
                       r'(?:^|")\s*(?:loading|please wait)\W*$', re.I | re.M)
 
 
