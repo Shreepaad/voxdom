@@ -73,6 +73,8 @@ class Agent:
     async def warm(self) -> None:
         prompt.APPS = apps.installed()
         await asyncio.wrap_future(self.worker.submit(self.llm.warm_prefix, prompt.system_messages()))
+        if hasattr(self.llm, "choose"):   # the start of that question is read now, not with the first command
+            await asyncio.wrap_future(self.worker.submit(self.llm.choose, prompt.kind_question("warm up", ""), prompt.KINDS, prompt.KIND_START))
         # One real generation compiles the GPU kernels for this shape of request.
         await asyncio.wrap_future(self.worker.submit(
             self.llm.stream, prompt.build("warm up", "Page: \"Blank\" | about:blank", []), max_tokens=40))
@@ -675,7 +677,7 @@ class Agent:
         if not hasattr(self.llm, "choose") or "asked" in last:
             return False
         ask = lambda fn, *a: asyncio.wrap_future(self.worker.submit(fn, *a))
-        kind, p = await ask(self.llm.choose, prompt.kind_question(request, last.get("did", "")), prompt.KINDS)
+        kind, p = await ask(self.llm.choose, prompt.kind_question(request, last.get("did", "")), prompt.KINDS, prompt.KIND_START)
         self._scrap = kind == prompt.SCRAP and p > SURELY_SCRAP
         self._kind = kind, round(p, 2)
         if kind != prompt.ASKS:

@@ -241,3 +241,25 @@ def test_items_are_judged_at_the_same_time_and_stay_in_order(model):
         return 1.0 if ord("b") in toks[-2:] else 0.0
     m._yes = yes
     assert m.yes_each(ask("fits? {item}"), list("abcbaa")) == [False, True, False, True, False, False] and most[0] > 1
+
+
+def test_the_start_of_a_question_asked_every_time_is_read_once(model):
+    m, seen, _ = model
+    real, lost = m._score, []
+    m._score = lambda toks, *a: (real(toks, *a)[0], 0 if lost else len(toks))
+    ask_kind = lambda request: m.choose(ask("Which kind is it? " * 10 + request), ("✓", "✗"), "Which kind is it? " * 10)
+    assert ask_kind("open it") == ("✓", pytest.approx(0.88, abs=0.01))
+    ask_kind("close it")
+    assert [p.count("it?") for _, p in seen] == [10] * 3 and seen[0][1].endswith("it? ")
+    lost.append(1)
+    ask_kind("why")   # Splash hadn't kept it: read again before the next one
+    seen.clear()
+    ask_kind("stop")
+    assert len(seen) == 2
+
+
+def test_what_changes_in_the_question_about_a_request_comes_last():
+    from voxdom.brain import prompt
+    a, b = (prompt.kind_question(r, d)[0]["content"] for r, d in (("open it", ""), ("why", 'click "A"')))
+    assert a.startswith(prompt.KIND_START) and b.startswith(prompt.KIND_START)
+    assert len(a) - len(prompt.KIND_START) < 100

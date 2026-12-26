@@ -72,6 +72,7 @@ class SplashLLM(LLM):
     used = Counter()    # since it started, see _count
     _counting = threading.Lock()
     _start: list[int] = []   # what every step starts with
+    _choice: list[int] = []  # and every question that choose() was given a `start` for
     _lost_opening = 0   # times in a row that keep_prefix found it gone
 
     def __init__(self, model_id: str = DEFAULT_MODEL):
@@ -242,6 +243,20 @@ class SplashLLM(LLM):
         with self._lock:
             self._read_points(text, toks, checkpoint_before)
             return self._yes(toks)
+
+    def choose(self, messages: list[dict], options: tuple[str, ...], start: str = "") -> tuple[str, float]:
+        """See LLM.choose. `start`: what the question always begins with, read only the first time."""
+        text = self.render(messages)
+        toks, ids = self.encode(text), [self.encode(o)[0] for o in options]
+        with self._lock:
+            head = self.encode(text[: text.index(start) + len(start)]) if start else []
+            if head and head != self._choice and toks[: len(head)] == head:
+                self._score(head, ids)
+                self._choice = head
+            ps, cached = self._score(toks, ids)
+            if cached < len(head) - STATE_EVERY:   # Splash dropped it
+                self._choice = []
+        return options[ps.index(max(ps))], max(ps)
 
     def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
         before, after = self.render(messages).split(slot)

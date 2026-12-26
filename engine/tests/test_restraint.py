@@ -159,7 +159,7 @@ class Careful(FakeLLM):
             self.outputs.pop(0)
         return super().stream(messages, first_words=first_words, **kw)
 
-    def choose(self, messages, options):
+    def choose(self, messages, options, start=""):
         return self.kind, self.sure
 
     def yes(self, messages, checkpoint_before=None):
