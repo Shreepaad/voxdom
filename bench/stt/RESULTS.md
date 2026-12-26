@@ -72,6 +72,11 @@ Notes
 - `brain/soundalike.py` is still needed. Names either written right or matched by it, 50 words: 120 of 164 with it alone,
   103 with the list alone, 128 with both (`check.tsv`: 46, 28 and 49 of 64).
 
+- A name put right may still be someone else's, so a message to it waits for "Did you mean ...?". Counted on the same clips with 50
+  words, without and with the list: 21 and 32 of the 160 clips with a name are asked about, 11 and 11 of the 56 with a similar name,
+  none of the 160 ordinary ones. The 11 more are all messages to a name that was first written wrong ("Bjorn Helversen").
+  `check.tsv`: 15 and 15 of 64, 10 and 10 of 20, none of 56.
+
 Run again: `python3 names.py clips`, `python3 names.py jobs 50`, then `neural-engine/.build/release/fb v3 --jobs out/names50.tsv app`
 (or `ctc`, `bias`, `none`) `> out/x.tsv`, or `[PRESET=dictation] FAST=1 ./apple_speech --jobs out/names50.tsv list`, and
 `python3 names.py score out/none.tsv out/x.tsv`. `SET=check` for the other sentences.

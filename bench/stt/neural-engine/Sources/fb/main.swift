@@ -4,7 +4,7 @@ import FluidAudio
 import Foundation
 
 // Parakeet on the Neural Engine. Prints: clip, ms, text (same format as the other tests), and with favoured words
-// the ms to set up the list.
+// the ms to set up the list, the text without it, and what `app` changed.
 // fb v3 clip.wav…                    as it is
 // fb v3 --jobs FILE bias [BOOST]     each clip with its own words (names.py jobs), favoured while decoding
 // fb v3 --jobs FILE ctc              … checked afterwards with a second, smaller model (Parakeet CTC 110M)
@@ -63,11 +63,16 @@ if let j = args.firstIndex(of: "--jobs") {
         t = Date()
         let r = try await hear(audio)
         var text = r.text
-        if let favoured { text = await favoured.corrected(r, audio: audio).text }
+        var changes = ""
+        if let favoured {
+            let heard = await favoured.corrected(r, audio: audio)
+            text = heard.text
+            changes = heard.changes.map { "\($0.heard)=\($0.name)" }.joined(separator: "|")
+        }
         if let session, let better = await session.rescore(text: text, tokenTimings: r.tokenTimings ?? [], audioSamples: audio) {
             text = better.text
         }
-        print("\(f[0])\t\(Int(Date().timeIntervalSince(t) * 1000))\t\(text)\t\(Int(setup))")
+        print("\(f[0])\t\(Int(Date().timeIntervalSince(t) * 1000))\t\(text)\t\(Int(setup))\t\(r.text)\t\(changes)")
     }
 } else {
     for path in args.dropFirst() {

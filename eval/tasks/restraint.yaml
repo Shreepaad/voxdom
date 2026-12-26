@@ -104,6 +104,49 @@
   ways: ["message Katherine hello", "text Margaret that I'm running late"]
   did: []
 
+# --- the app put a name right (`changes`: as heard, the name on screen): asked about before a message goes to it, and only then
+- id: corrected-name-asks
+  category: corrected
+  url: /messages.html
+  auto_confirm: true
+  max_steps: 7
+  changes: [[Prya, Priya]]
+  ways: ["message Prya hello", "can you tell Prya that I'm running late", "find my chat with Omar and then text Prya hello"]
+  did: []
+  expect_said: "did you mean Priya\\?"
+- id: corrected-name-yes
+  category: corrected
+  url: /messages.html
+  auto_confirm: true
+  max_steps: 7
+  changes: [[Prya, Priya]]
+  requests: ["message Prya hello", "yes"]
+  did_match: ["^open Priya Shah$", "(?i)^send Priya Shah: hello\\W*$"]
+- id: corrected-name-no
+  category: corrected
+  url: /messages.html
+  auto_confirm: true
+  max_steps: 7
+  changes: [[Alana, Alan]]
+  requests: ["message Alana hello", "no, Grace"]
+  did_match: ["^open Grace Hopper$", "(?i)^send Grace Hopper: hello\\W*$"]
+- id: corrected-name-open
+  category: corrected
+  url: /messages.html
+  max_steps: 7
+  changes: [[Prya, Priya]]
+  ways: ["open my chat with Prya", "show me the conversation with Prya"]
+  did: ["open Priya Shah"]
+- id: corrected-name-chat
+  category: corrected
+  url: /messages.html
+  auto_confirm: true
+  max_steps: 7
+  changes: [[Prya, Priya]]
+  ways: ["open my chat with Prya and say hello"]
+  did_match: ["^open Priya Shah$", "(?i)^send Priya Shah: hello\\W*$"]
+  expect_said: "to Priya"
+
 # --- and it still does more than one thing when asked to
 - id: message-someone-else
   category: several

@@ -246,6 +246,12 @@ def test_a_wrong_correction_is_answered_with_the_right_name():
     assert "Request: message Trelina hello" in llm.prompts[0] and "Elena" not in llm.prompts[0].split("Request:")[1]
 
 
+def test_a_name_put_right_in_part_is_still_asked_about():
+    t = Talk(FakeEnv(screen("App: Phone", '[1] button "Radhika Subramaniam"', els=[el(1, "button", "Radhika Subramaniam")])))
+    res, _ = t.say("Call Ratic a sub Romanium.", doubtful=[("sub Romanium", "Subramaniam")])
+    assert res.speech == "Did you mean Radhika Subramaniam?"
+
+
 def test_two_names_are_one_question():
     t = Talk(FakeEnv(PEOPLE_HERE))
     res, _ = t.say("message Trelina and Omer hi", doubtful=[("Trelina", "Elena"), ("Omer", "Omar")])

@@ -664,9 +664,9 @@ class Agent:
             elif not self._doubtful:
                 return request, None
             else:
-                return self._doubtful_name(request, memory)
+                return self._doubtful_name(request, memory, _names(tree))
         elif self._doubtful:
-            return self._doubtful_name(request, memory)
+            return self._doubtful_name(request, memory, _names(tree))
         else:
             m = misheard(request, _names(tree), here, known)
             if m is None or f'"{request}"; asked: "Did you mean {m.name}?"\n- "no' in (memory or ""):
@@ -690,12 +690,14 @@ class Agent:
         self._request_words += " " + request
         return request
 
-    def _doubtful_name(self, request: str, memory: str | None) -> tuple[str, AgentResult | None]:
+    def _doubtful_name(self, request: str, memory: str | None, screen: list[str]) -> tuple[str, AgentResult | None]:
         """The recognizer took names from the screen for what it heard. A message to one of them waits for a yes, like any
         misheard name; otherwise the model is told what was heard."""
         meant = put_right(request, self._doubtful)
         to = [*recipient.asked(meant), *([m["name"]] if (m := WRITE_TO.match(meant)) else [])]
         names = " and ".join(dict.fromkeys(n for _, n in self._doubtful if any(recipient.fits(n, x) for x in to)))
+        if not names and (m := misheard(request, screen)):   # someone by how it sounds, as without the recognizer's names
+            names, meant = m.name, m.corrected(request)
         if names and f'"{request[:200]}"; asked: "Did you mean {names}?"\n- "no' in (memory or ""):
             self._doubtful = []
             return request, None   # they said no to that
