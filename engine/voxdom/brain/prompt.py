@@ -368,18 +368,24 @@ def format_step(h: dict, sent: str = "") -> str:
     return out + (" -> " + "; ".join(what) if what else "")
 
 
+# Everything that stays the same comes first, so it is read once: asked before every command, this took 270 ms, now 60.
+KIND_START = ("A voice assistant controls the user's computer. You are told what it just did and what the user says now. "
+              "What the user says\n"
+              "1. asks or tells the assistant to do something now: to do it, undo it, fix it, or find something out (any "
+              "question about something else than why it did that), also in a hint like \"it's too dark\"\n"
+              "2. only talks about what the assistant did: complains, says it was wrong without telling it what to do "
+              "instead, asks why, or thanks it\n"
+              "3. makes no sense as a request: a scrap of talk, or misheard words\n"
+              'Examples: "no, the second tab" 1. "that was the wrong file" 2. "why did you close that" 2. '
+              '"so then he was" 3. "put it back" 1. "next" 1. "undo" 1. "I did not ask you to do that" 2.\n')
+
+
 def kind_question(request: str, did: str) -> list[dict]:
     """Is it something to do, or only talk? "I did not ask you to close both" made it close another one.
-    (An earlier wording got 47 of 49 made-up sentences right; this one hasn't been measured.)"""
-    return [{"role": "user", "content": "A voice assistant controls the user's computer. It just did: "
-             f"""{did or "nothing yet"}\nNow the user says: "{request}"\nWhat the user says\n"""
-             "1. asks or tells the assistant to do something now: to do it, undo it, fix it, or find something out\n"
-             "2. only talks about what the assistant did: complains, says it was wrong without telling it what to do "
-             "instead, asks why, or thanks it\n"
-             "3. makes no sense as a request: a scrap of talk, or misheard words\n"
-             'Examples: "no, the second tab" 1. "that was the wrong file" 2. "why did you close that" 2. '
-             '"so then he was" 3. "put it back" 1. "next" 1. "undo" 1. "I did not ask you to do that" 2.\n'
-             'Answer with the number.'}]
+    Of 363 sentences (made up, and the test tasks) 352 were taken right, and 350 with the fixed part last."""
+    return [{"role": "user", "content": KIND_START + f"""\nIt just did: {did or "nothing yet"}
+Now the user says: "{request}"
+Answer with the number."""}]
 
 
 def wrong_question(request: str, did: str) -> list[dict]:
@@ -452,22 +458,30 @@ def which_tabs(request: str, memory: str | None, titles: list[str]) -> list[dict
 
 EARLIER = "Earlier in this conversation (oldest first):"
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
+LONG_STEPS = 800   # characters
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
 
 def checkpoints(text: str) -> list[int]:
     """Where to save the model's reading state in a rendered prompt: after the screen's top
     lines (app, menus, shortcuts / page, tabs), which stay the same while the rest of the screen
-    changes, and just before CHECKPOINT (after the whole screen). A step whose screen changed
-    then re-reads only from the first changed line instead of the whole screen."""
+    changes, just before CHECKPOINT (after the whole screen), and after the steps if they are long.
+    A step whose screen changed then re-reads only from the first changed line."""
     end = text.rfind(CHECKPOINT)
     if end <= 0:
         return []
+    if text.rfind("Screen:\n") > end:   # (those of the examples)
+        end = len(text)
     scr = text.rfind("Screen:\n", 0, end)
     # On later steps the conversation, with the request in it, stands between the screen and the steps. The
     # screen is read ahead before the request is filled in, so the state has to be saved before both.
     talk = text.rfind("\n" + EARLIER, max(scr, 0), end)
     points = [end] if talk < 0 else [talk + 1, end]
+    # The next step has the same ones before its own, if the screen stays: a page it read took 4 s again every time.
+    today = text.rfind("\nToday: ", end)
+    now = text.rfind("\nScreen now: ", end, max(today, end))
+    if today - end > LONG_STEPS:
+        points.append((today if now < 0 else now) + 1)
     if scr >= 0:
         i = scr + len("Screen:\n")
         while i < end and text.startswith(_STABLE_TOP, i):
@@ -478,6 +492,13 @@ def checkpoints(text: str) -> list[int]:
         if i > scr + len("Screen:\n"):
             points.insert(0, i)
     return points
+
+
+def before_steps(msgs: list[dict], request: str) -> list[dict]:
+    """The same prompt up to the steps, or to the `request` if that comes first: all that is known of the next
+    one before its screen has settled. What the last step did is still to be added."""
+    text = msgs[-1]["content"]
+    return msgs[:-1] + [dict(msgs[-1], content=text[:min(text.index(request), text.rindex(CHECKPOINT))] + request)]
 
 
 def user_message(request: str, screen: str, history: list[dict], selection: str | None = None,

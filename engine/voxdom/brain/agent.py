@@ -50,6 +50,7 @@ class AgentResult:
     speech: str = ""
     steps: list[dict] = field(default_factory=list)
     timings: dict = field(default_factory=dict)
+    used: dict = field(default_factory=dict)   # what the model did for it, see SplashLLM._count
     did: str = ""               # one-line summary of the actions taken (for the conversation memory)
 
 
@@ -72,6 +73,8 @@ class Agent:
     async def warm(self) -> None:
         prompt.APPS = apps.installed()
         await asyncio.wrap_future(self.worker.submit(self.llm.warm_prefix, prompt.system_messages()))
+        if hasattr(self.llm, "choose"):   # the start of that question is read now, not with the first command
+            await asyncio.wrap_future(self.worker.submit(self.llm.choose, prompt.kind_question("warm up", ""), prompt.KINDS, prompt.KIND_START))
         # One real generation compiles the GPU kernels for this shape of request.
         await asyncio.wrap_future(self.worker.submit(
             self.llm.stream, prompt.build("warm up", "Page: \"Blank\" | about:blank", []), max_tokens=40))
@@ -110,6 +113,7 @@ class Agent:
         confirm = confirm or _deny
         history: list[dict] = []
         trace = {"request": request, "t0": time.time(), "steps": [], **(meta or {})}
+        used = dict(getattr(self.llm, "used", {}))
         t_start = time.perf_counter()
         errors = 0
         blocked = 0
@@ -199,17 +203,13 @@ class Agent:
                     # target disappears (archive) or that shows nothing (call) looks undone.
                     last_h = history[-1]
                     last_h["changes_noted"] = True
-                    together = last_h.get("batched")
                     before = prev_tree.text() if prev_tree is not None else ""
                     change = screen_change(before, tree.text())
                     events = env.take_events() if hasattr(env, "take_events") else []
                     if events:
                         # What the app itself reported (window closed, popover opened, focus moved).
                         last_h["result"] += "; app reported: " + "; ".join(events)
-                    if last_h["action"]["tool"] not in _NO_SCREEN_CHANGE_EXPECTED and last_h["result"].startswith("ok"):
-                        note = change or "no visible change on screen"
-                        # Several actions ran in one step: the change belongs to all of them together.
-                        last_h["result"] += f"; this step's actions together: {note}" if together else f"; {note}"
+                    last_h["result"] += _change_note(last_h, change)
                     self._see_typed(last_h["action"], last_h.get("role"), last_h["target"], prev_tree, tree)
                     last_h["sent"] = _went_out(prev_tree, tree)
                     left = self._check_sent(last_h, tree)
@@ -482,6 +482,7 @@ class Agent:
             result.steps = trace["steps"]
             result.did = self.last_did = prompt.format_did(history)
             result.timings = {"total_ms": round((time.perf_counter() - t_start) * 1000)}
+            result.used = trace["used"] = {k: n - used.get(k, 0) for k, n in getattr(self.llm, "used", {}).items()}
             trace.update(status=result.status, speech=result.speech, total_ms=result.timings["total_ms"])
             _write_trace(trace)
             _emit(emit, {"type": "agent_done", "status": result.status, "speech": result.speech})
@@ -675,7 +676,7 @@ class Agent:
         if not hasattr(self.llm, "choose") or "asked" in last:
             return False
         ask = lambda fn, *a: asyncio.wrap_future(self.worker.submit(fn, *a))
-        kind, p = await ask(self.llm.choose, prompt.kind_question(request, last.get("did", "")), prompt.KINDS)
+        kind, p = await ask(self.llm.choose, prompt.kind_question(request, last.get("did", "")), prompt.KINDS, prompt.KIND_START)
         self._scrap = kind == prompt.SCRAP and p > SURELY_SCRAP
         self._kind = kind, round(p, 2)
         if kind != prompt.ASKS:
@@ -970,6 +971,7 @@ class Agent:
                 early = await env.snapshot()
                 screen_text, changes = self._view.show(early, commit=False)
                 msgs = prompt.build(self.llm.SENTINEL, screen_text, history, None, extra, memory, changes, notes=self.notes.text())
+                msgs = prompt.before_steps(msgs, self.llm.SENTINEL)
                 # queued ahead of the next step
                 stop = threading.Event()
                 self._running.append(stop.set)
@@ -1884,6 +1886,14 @@ def media_change(before: str, after: str) -> list[str]:
         return [f'the {m["kind"]} is playing now' for m in now if m["state"] == "playing"][:1]
     say = {"state": "the {kind} is {} now", "sound": "its sound is {} now", "captions": "its captions are {} now", "speed": "its speed is {}x now"}
     return list(dict.fromkeys(say[k].format(n[k], kind=n["kind"]) for w, n in zip(was, now) for k in say if w[k] != n[k]))
+
+
+def _change_note(h: dict, change: str) -> str:
+    """What to add to a step's result about the screen after it."""
+    if h["action"]["tool"] in _NO_SCREEN_CHANGE_EXPECTED or not h["result"].startswith("ok"):
+        return ""
+    # Several actions ran in one step: the change belongs to all of them together.
+    return ("; this step's actions together: " if h.get("batched") else "; ") + (change or "no visible change on screen")
 
 
 def screen_change(before: str, after: str, limit: int = 2) -> str:

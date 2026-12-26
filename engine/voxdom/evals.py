@@ -435,6 +435,7 @@ async def cmd_eval(args) -> int:
             for b in t.get("before") or []:
                 memory.remember(b["request"], b["status"], b["did"], b.get("said", ""))
             status, speech, steps = "timeout", "", []
+            used: Counter = Counter()   # by the model
             try:
                 for req in t.get("requests") or [t["request"]]:
                     if via:
@@ -442,6 +443,7 @@ async def cmd_eval(args) -> int:
                         continue
                     r = await asyncio.wait_for(agent.run(req, env, emit=hear, confirm=confirm, memory=memory.text()), 120)
                     memory.remember(req, r.status, r.did, r.speech)
+                    used.update(r.used)
                     status, speech, steps = r.status, r.speech, steps + r.steps
             except asyncio.TimeoutError:
                 status = "timeout"
@@ -500,7 +502,7 @@ async def cmd_eval(args) -> int:
             first = steps[0] if steps else {}
             row = {"id": t["id"], "category": t["category"], "file": where[t["id"]], "passed": passed, "status": status,
                    "told": told, "task": digest[base(t["id"])],
-                   "steps": len(steps), "wall_ms": round(wall), "confirm_asked": asked,
+                   "steps": len(steps), "wall_ms": round(wall), "used": dict(used), "confirm_asked": asked,
                    "first_step_ttft_ms": first.get("ttft_ms"), "speech": speech,
                    "actions": [s.get("raw") for s in steps], "enough": [s.get("enough") for s in steps]}
             results.append(row)
@@ -538,6 +540,8 @@ async def cmd_eval(args) -> int:
         summary["median_first_ttft_ms"] = statistics.median(ttfts)
     summary["median_wall_ms"] = statistics.median(r["wall_ms"] for r in results)
     print(f"total    {summary['passed']}/{summary['total']}  median task {summary['median_wall_ms'] / 1000:.1f}s")
+    summary["used"] = dict(sum((Counter(r["used"]) for r in results), Counter()))
+    print("model    " + ", ".join(f"{k} {n}" for k, n in summary["used"].items()))
     out = ROOT / "bench" / "out" / f"eval_{model.split('/')[-1]}.json"
     out.write_text(json.dumps({"summary": summary, "results": results}, indent=1))
     print(f"wrote {out}")

@@ -17,6 +17,8 @@ import socket
 import subprocess
 import threading
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .llm import DEFAULT_MODEL, LLM, GenStats, _stopped
@@ -26,6 +28,10 @@ HOME = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom"))
 DIR = Path(os.environ.get("VOXDOM_SPLASH", Path.home() / ".voxdom" / "splash"))
 VERSION = "1.9.1"
 START_S, ANSWER_S = 180, 120
+STATE_EVERY = 32   # tokens
+# Reading up to a point on its own costs as much as 60 tokens, so nearer than this to the one before it isn't worth it.
+# Splash also drops a state when the one 32 tokens after it is used: a short page's first line lost the instructions.
+APART = 96
 OPTIONS = ["--language-only", "--offline", "--no-webui", "--idle-release", "off", "--max-context", "64K",
            # It fills whatever it gets with earlier screens. The weights are 18; with 22 it read 12% more again than
            # with 28 and was as fast (111 tasks).
@@ -63,6 +69,10 @@ def _alive(pid: int) -> bool:
 
 class SplashLLM(LLM):
     MAX_HEADS = 12
+    used = Counter()    # since it started, see _count
+    _counting = threading.Lock()
+    _start: list[int] = []   # what every step starts with
+    _choice: list[int] = []  # and every question that choose() was given a `start` for
     _lost_opening = 0   # times in a row that keep_prefix found it gone
 
     def __init__(self, model_id: str = DEFAULT_MODEL):
@@ -145,11 +155,17 @@ class SplashLLM(LLM):
                 raise RuntimeError(f"Splash refused a request ({r.status}): {message!r}")
             return c, r
 
+    def _count(self, kind: str, read: int, written: int = 0) -> None:
+        """What the model was used for: seconds depend on what else the Mac is doing, these don't."""
+        with self._counting:
+            self.used = self.used + Counter({kind: 1, "read": read, "whole": read > 3000, "written": written})
+
     def _score(self, toks: list[int], options: list[int], stop=None) -> tuple[list[float], int]:
         """How likely each option is as the next token, compared to the others. Also (tokens reused)."""
         c, r = self._post("/voxdom/score", {"prompt": toks, "options": options}, stop)
         d = json.loads(r.read())
         c.close()
+        self._count("scores", len(toks) - d["cached_tokens"])
         top = max(d["logits"])
         e = [math.exp(x - top) for x in d["logits"]]
         return [x / sum(e) for x in e], d["cached_tokens"]
@@ -167,12 +183,16 @@ class SplashLLM(LLM):
 
     def _read_points(self, text: str, toks: list[int], marker, stop=None) -> int:
         points = (marker(text) if callable(marker) else [text.rfind(marker)]) if marker else []
-        n = 0
+        n, at = 0, self._read_up_to(toks)
         for i in sorted(p for p in points if p and p > 0):
             head = self.encode(text[:i])
-            if len(head) < len(toks) and toks[: len(head)] == head:   # tokens split cleanly there
-                n += self._read(head, stop)
+            if at + APART <= len(head) < len(toks) and toks[: len(head)] == head:   # tokens split cleanly there
+                n, at = n + self._read(head, stop), len(head)
         return n
+
+    def _read_up_to(self, toks: list[int]) -> int:
+        """How much of this prompt was read already."""
+        return max((len(h) for h in (self._start, *self._heads) if toks[: len(h)] == h), default=0)
 
     def _opening(self, prefix_messages: list[dict]) -> list[int]:
         """What every step starts with. Up to the screen, not only the instructions: Splash keeps states every 32
@@ -182,7 +202,7 @@ class SplashLLM(LLM):
         return self.encode(text[: text.rindex(self.SENTINEL)])
 
     def warm_prefix(self, prefix_messages: list[dict]) -> int:
-        toks = self._opening(prefix_messages)
+        toks = self._start = self._opening(prefix_messages)
         self._read(toks)
         return len(toks)
 
@@ -204,7 +224,8 @@ class SplashLLM(LLM):
         toks = self.encode(text)
         with self._lock:
             try:
-                return self._read_points(text, toks, checkpoint_before, stop) + self._read(toks, stop)
+                n = self._read_points(text, toks, checkpoint_before, stop)
+                return n + (self._read(toks, stop) if len(toks) >= self._read_up_to(toks) + APART else 0)
             except _Cancelled:
                 return 0
 
@@ -223,11 +244,28 @@ class SplashLLM(LLM):
             self._read_points(text, toks, checkpoint_before)
             return self._yes(toks)
 
+    def choose(self, messages: list[dict], options: tuple[str, ...], start: str = "") -> tuple[str, float]:
+        """See LLM.choose. `start`: what the question always begins with, read only the first time."""
+        text = self.render(messages)
+        toks, ids = self.encode(text), [self.encode(o)[0] for o in options]
+        with self._lock:
+            head = self.encode(text[: text.index(start) + len(start)]) if start else []
+            if head and head != self._choice and toks[: len(head)] == head:
+                self._score(head, ids)
+                self._choice = head
+            ps, cached = self._score(toks, ids)
+            if cached < len(head) - STATE_EVERY:   # Splash dropped it
+                self._choice = []
+        return options[ps.index(max(ps))], max(ps)
+
     def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
         before, after = self.render(messages).split(slot)
+        start = self.encode(before)
         with self._lock:
-            self._read(self.encode(before))
-            return [self._yes(self.encode(before) + self.encode(" ".join(i.split()) + after)) > 0.5 for i in items]
+            self._read(start)
+            # It works on up to four at once: 8 take 550 ms, one by one 730.
+            with ThreadPoolExecutor(4) as pool:
+                return [p > 0.5 for p in pool.map(self._yes, (start + self.encode(" ".join(i.split()) + after) for i in items))]
 
     def stream(self, messages: list[dict], max_tokens: int = 200, on_text=None, stop=None, prefix: str = "",
                checkpoint_before=None, doubts: bool = False,
@@ -247,13 +285,13 @@ class SplashLLM(LLM):
             text = self.render(messages) + prefix
             toks = self.encode(text)
             st.prompt_tokens = len(toks)
-            conn = None
+            conn, reused = None, 0
             try:
                 new = self._read_points(text, toks, checkpoint_before, stop)
                 # Splash says how much it reused only at the very end, which a step stopped early never
                 # reaches (it was logged as 0): at least up to the last point read above.
-                at = max((len(h) for h in self._heads if toks[: len(h)] == h), default=0)
-                st.cached_tokens = max(0, at - new)
+                at = self._read_up_to(toks)
+                st.cached_tokens, reused = max(0, at - new), at - at % STATE_EVERY
                 if first_words:
                     ids = sorted({self.encode(w)[0] for w in first_words})
                     ps, cached = self._score(toks, ids, stop)
@@ -274,9 +312,9 @@ class SplashLLM(LLM):
                             raise RuntimeError(f"Splash: {d['error']}")
                         if d.get("usage"):
                             st.gen_tokens += d["usage"]["completion_tokens"]
+                            reused = (d["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
                             if not first_words:
-                                cached = (d["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-                                st.cached_tokens = max(0, cached - new)
+                                st.cached_tokens = max(0, reused - new)
                         for ch in d.get("choices") or []:
                             if ch.get("text"):
                                 add(ch["text"])
@@ -289,5 +327,6 @@ class SplashLLM(LLM):
             finally:
                 if conn is not None:
                     conn.close()
+                    self._count("answers", len(toks) - reused, st.gen_tokens)
             st.total_ms = (time.perf_counter() - t0) * 1000
             return "".join(out), st

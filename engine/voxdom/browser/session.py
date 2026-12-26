@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +18,7 @@ from .tree import Element, TreeSnapshot, snapshot
 STATE_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "state"
 
 
+LINK_WAIT_S = 1.0
 LOADED_JS = "document.readyState === 'complete' && location.href !== 'about:blank'"
 
 
@@ -161,16 +163,20 @@ class BrowserSession:
             if el.role != "link":
                 return await A.click(page, el)
             before = await page.evaluate("location.href")
+            href = await A.link_href(page, el)
+            leads = href.startswith(("http://", "https://")) and href.split("#")[0] != before.split("#")[0]
+            # A link without an address of its own is a button: the page only has to do something.
+            reacted = None if leads else asyncio.ensure_future(A.reacts(page, el, LINK_WAIT_S))
             r = await A.click(page, el)
             # Sites like GitHub switch pages in place: the DOM goes quiet before the new page is
             # drawn, so the next screen would still show the old one ("the click did nothing").
-            for _ in range(10):
+            end = time.monotonic() + LINK_WAIT_S
+            while time.monotonic() < end and not (reacted and reacted.done()):
                 if await page.evaluate("location.href") != before:
                     return r
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.03)
             # Still here: a page still starting up can drop the click (BBC "Sport"). Open the link.
-            href = await A.link_href(page, el)
-            if href and href.split("#")[0] != before.split("#")[0] and href.startswith(("http://", "https://")):
+            if leads:
                 await A.navigate(page, href)
                 return A.ActionResult(True, f"{r.detail}; it didn't open, so opened its link {href[:80]}")
             return r

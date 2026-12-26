@@ -205,6 +205,23 @@ async def click(page: Page, el: Element, double: bool = False) -> ActionResult:
     return ActionResult(True, f"clicked [{el.id}] via DOM (element covered or hidden)")
 
 
+REACTS_JS = """function(ms) { return new Promise(done => {
+    const stop = () => { obs.disconnect(); done(); };
+    const obs = new MutationObserver(all => { if (all.some(m => !this.contains(m.target))) stop(); });
+    obs.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+    setTimeout(stop, ms);
+}); }"""
+
+
+async def reacts(page: Page, el: Element, within_s: float) -> None:
+    """Returns once something outside the element changes on the page, or after that time."""
+    try:
+        await page.send("Runtime.callFunctionOn", {"objectId": await _object_id(page, el), "awaitPromise": True,
+                                                   "arguments": [{"value": round(within_s * 1000)}], "functionDeclaration": REACTS_JS})
+    except Exception:  # noqa: BLE001
+        pass   # another page already
+
+
 MEDIA_JS = """(() => {
     const out = [];
     for (const m of document.querySelectorAll("video, audio")) {

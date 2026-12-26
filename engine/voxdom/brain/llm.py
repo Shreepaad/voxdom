@@ -261,8 +261,9 @@ class LLM:
         p = st.marks.get("first_p", 1.0)
         return p if out.strip().lower() == "yes" else 1 - p
 
-    def choose(self, messages: list[dict], options: tuple[str, ...]) -> tuple[str, float]:
-        """Which of the options (one token each) it answers with, and how likely that is."""
+    def choose(self, messages: list[dict], options: tuple[str, ...], start: str = "") -> tuple[str, float]:
+        """Which of the options (one token each) it answers with, and how likely that is. `start`: what the question
+        always begins with."""
         out, st = self.stream(messages, max_tokens=1, first_words=options)
         return out.strip(), st.marks.get("first_p", 1.0)
 
