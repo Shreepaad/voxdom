@@ -12,6 +12,7 @@ final class FakeApp: AXSource {
         var actions: [String]
         var settable: Set<String> = []
         var children: [Node] { didSet { children.forEach { $0.parent = self } } }
+        var opens: (at: Date, children: [Node])?   // children that appear a moment later
         weak var parent: Node?
         var gone = false
         var frame: CGRect? { didSet { if let old = oldValue, let f = frame { children.forEach { $0.move(f.minX - old.minX, f.minY - old.minY) } } } }
@@ -61,6 +62,7 @@ final class FakeApp: AXSource {
 
     private func node(_ el: AXUIElement) -> Node? {
         guard let n = Node.of(el) else { return nil }
+        if let o = n.opens, o.at < Date() { (n.children, n.opens) = (o.children, nil) }
         var top: Node? = n
         while let t = top, !t.gone, t !== app { top = t.parent }
         return top === app ? n : nil
@@ -126,7 +128,7 @@ final class FakeApp: AXSource {
     /// The last one drawn there, inside everything around it that cuts it off.
     func at(_ p: CGPoint) -> Node? {
         func hit(_ n: Node) -> Node? {
-            if ["AXScrollArea", "AXWindow"].contains(n.role), n.frame?.contains(p) != true { return nil }
+            if n.role == "AXScrollArea", n.frame?.contains(p) != true { return nil }
             for c in n.children.reversed() { if let h = hit(c) { return h } }
             return n.frame?.contains(p) == true ? n : nil
         }

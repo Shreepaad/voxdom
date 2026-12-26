@@ -180,8 +180,7 @@ final class ActAppTests: FakeAppCase {
                 i.onAction = { [unowned p] _ in p.value = o; p.children = []; return .success }
                 return i
             }
-            let open = { p.children = [node("AXMenu", at: box(0, 20, 100, 200), items)] }
-            if slow { DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { open() } } else { open() }
+            p.opens = (Date().addingTimeInterval(slow ? 0.4 : -1), [node("AXMenu", at: box(0, 20, 100, 200), items)])
             return slow ? .cannotComplete : .success
         }
         return p
@@ -214,6 +213,22 @@ final class ActAppTests: FakeAppCase {
         XCTAssertFalse(r.ok)
         XCTAssertTrue(r.detail.hasPrefix("pressed it, but it opened no menu"), r.detail)
         XCTAssertTrue(fake.keys.isEmpty)
+    }
+
+    /// The page doesn't take text that is set directly: typed, it offers what fits.
+    func testChoosingInAFieldThatOnlyTakesKeys() {
+        let f = field("AXComboBox", "Boston", web: true)
+        XCTAssertEqual(act("select", 1, "Lisbon").detail, "typed 6 chars")
+        XCTAssertEqual(f.value, "Lisbon")
+    }
+
+    func testASuggestionOutsideTheWindowIsClicked() {
+        let option = node("AXGroup", "Lisbon", at: box(100, 820, 200, 20))
+        let f = node("AXComboBox", "City", at: box(100, 770, 200, 24), value: "", [node("AXScrollArea", at: box(100, 800, 200, 100), [option])])
+        show(node("AXWindow", "Trip", at: screen, [f]))
+        XCTAssertNotNil(AXActions(scraper: scraper).clickPoint(option.el))
+        option.move(0, 500)   // scrolled away
+        XCTAssertNil(AXActions(scraper: scraper).clickPoint(option.el))
     }
 
     // MARK: - Typing

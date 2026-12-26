@@ -475,7 +475,7 @@ public final class AXActions {
         let points = [0, -0.25, 0.25].map { CGPoint(x: p.x, y: p.y + (box?.height ?? 0) * $0) }
         let seen = points.compactMap { AX.at($0, in: app) }, before = seen.map(AX.frame)
         Input.scroll(at: p, dy: dy, dx: dx)
-        guard Self.moved(before, before, in: box) != nil else { usleep(useconds_t(patience * 500_000)); return nil }
+        guard Self.moved(before, before, in: box) != nil else { return nil }
         return Self.wait(patience) { Self.moved(before, seen.map(AX.frame), in: box) == true }
     }
 
@@ -497,7 +497,9 @@ public final class AXActions {
         }
         let box = area.flatMap(AX.frame)
         return Self.ended(Self.untilStill(stopped: { Stop.asked }) {
-            wheel(at: p, dy: end == "top" ? 4000 : -4000, box: box, app: app, patience: 0.15)
+            let moved = wheel(at: p, dy: end == "top" ? 4000 : -4000, box: box, app: app, patience: 0.15)
+            if moved == nil { usleep(150_000) }
+            return moved
         }, end)
     }
 
@@ -894,7 +896,9 @@ public final class AXActions {
         if role == "AXComboBox" || role == "AXTextField" {
             let accepted = AX.set(el, kAXValueAttribute, option as CFString) == .success
             AX.perform(el, kAXConfirmAction)
-            return Self.chosen(option, accepted: accepted, shows: shown(el, after: option))
+            let shows = shown(el, after: option)
+            if shows?.lowercased().contains(option.lowercased()) == false { return try typeText(el, option, clear: true, submit: false) }
+            return Self.chosen(option, accepted: accepted, shows: shows)
         }
         if AXScraper.rangeRoles.contains(role) { return setNumber(el, option) }
         let want = option.lowercased()

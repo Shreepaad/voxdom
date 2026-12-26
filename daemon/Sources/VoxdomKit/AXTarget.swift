@@ -100,7 +100,10 @@ extension AXActions {
         let boxes = { (areas.map(\.area) + (window.map { [$0] } ?? [])).compactMap(AX.frame) }
         if let p = Self.middle(f, in: boxes(), atLeast: 0.3) { return p }
         _ = reveal(el)
-        return AX.frame(el).flatMap { Self.middle($0, in: boxes(), atLeast: 0) }
+        if let p = AX.frame(el).flatMap({ Self.middle($0, in: boxes(), atLeast: 0) }) { return p }
+        // A field's list of suggestions can hang out of the window: then the app says that it is there.
+        guard let p = center(el), let there = AX.at(p, in: AXUIElementCreateApplication(AX.pid(el))), related(there, el) else { return nil }
+        return p
     }
 
     static func middle(_ f: CGRect, in boxes: [CGRect], atLeast part: CGFloat) -> CGPoint? {
