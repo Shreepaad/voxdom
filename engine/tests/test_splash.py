@@ -180,3 +180,10 @@ def test_a_missing_splash_says_what_to_run(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="get-splash.sh"):
         m._start_server()
     assert splash._alive(os.getpid())
+
+
+def test_what_the_model_did_is_counted(model):
+    m, _, _ = model
+    m.yes(ask("is it?"))
+    m.stream(ask("go"))
+    assert m.used == {"scores": 1, "answers": 1, "read": len("is it?\n") + len("go\n") - 2 * 4, "written": 9}

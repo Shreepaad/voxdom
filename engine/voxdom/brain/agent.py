@@ -50,6 +50,7 @@ class AgentResult:
     speech: str = ""
     steps: list[dict] = field(default_factory=list)
     timings: dict = field(default_factory=dict)
+    used: dict = field(default_factory=dict)   # what the model did for it, see SplashLLM._count
     did: str = ""               # one-line summary of the actions taken (for the conversation memory)
 
 
@@ -110,6 +111,7 @@ class Agent:
         confirm = confirm or _deny
         history: list[dict] = []
         trace = {"request": request, "t0": time.time(), "steps": [], **(meta or {})}
+        used = dict(getattr(self.llm, "used", {}))
         t_start = time.perf_counter()
         errors = 0
         blocked = 0
@@ -482,6 +484,7 @@ class Agent:
             result.steps = trace["steps"]
             result.did = self.last_did = prompt.format_did(history)
             result.timings = {"total_ms": round((time.perf_counter() - t_start) * 1000)}
+            result.used = trace["used"] = {k: n - used.get(k, 0) for k, n in getattr(self.llm, "used", {}).items()}
             trace.update(status=result.status, speech=result.speech, total_ms=result.timings["total_ms"])
             _write_trace(trace)
             _emit(emit, {"type": "agent_done", "status": result.status, "speech": result.speech})
