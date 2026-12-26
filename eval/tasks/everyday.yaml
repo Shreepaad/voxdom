@@ -265,7 +265,7 @@
   url: /tunes.html
   auto_confirm: true
   cannot: true
-  ways: ["play the new one by Ada Quill", "put on Harbour Lights by Ada Quill"]
+  ways: ["play the Ada Quill song in my library", "put on Harbour Lights by Ada Quill from my songs"]
   changed: {}
   expect_said: *no
   by_hand: ["say I can't find anything by Ada Quill."]
