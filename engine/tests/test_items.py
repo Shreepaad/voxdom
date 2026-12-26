@@ -5,6 +5,7 @@ VOXDOM_WEB_TEST=1 VOXDOM_CDP_PORT=9331 uv run --offline pytest -q tests/test_ite
 import asyncio
 import json
 import os
+import time
 
 import pytest
 
@@ -145,6 +146,18 @@ def test_click_waits_for_a_menu_that_is_still_opening():
         await click_named(s, page, "Speed")
         return await page.evaluate("window.hit")
     assert on_page(html, steps) == "Speed"
+
+
+@live
+@pytest.mark.parametrize("does, least, most", [("p.textContent = 'Opened'", 0, 0.5), ("setTimeout(() => { p.textContent = 'Opened' }, 400)", 0.4, 0.8),
+                                               ("", 1.0, 1.5)])
+def test_a_link_used_as_a_button_is_only_waited_for_until_the_page_reacts(does, least, most):
+    async def steps(s, page):
+        t0 = time.perf_counter()
+        r = await click_named(s, page, "Bridge story")
+        return r, time.perf_counter() - t0, await page.evaluate("p.textContent")
+    r, took, text = on_page(f'<a href="#" onclick="{does};return false">Bridge story</a><p id=p>List</p>', steps)
+    assert r.ok and least <= took < most and text == ("Opened" if does else "List")
 
 
 MENU = """<button id=b aria-expanded=false>Settings</button><div id=m hidden>
