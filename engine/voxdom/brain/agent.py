@@ -352,7 +352,7 @@ class Agent:
                 if tool in ("done", "answer", "ask_user"):
                     say = final.get("speech", "")
                     if tool in ("answer", "ask_user") and (final.get("text") or "").strip():
-                        say = final["text"].strip()  # what was actually spoken (see _generate)
+                        say = self._told(tool, final["text"].strip())  # what was actually spoken (see _generate)
                     if tool == "done" and spoke_ack and step <= 1:
                         say = ""  # single action: the acknowledgement was enough
                     if not say.strip() and history and history[-1].get("detail") and history[-1]["result"].startswith("ok") \
@@ -622,6 +622,10 @@ class Agent:
     def _cannot_tell(self) -> str:
         return f'I pressed {self._unsure["name"][:40]}, but nothing on the screen shows whether it worked. I didn\'t press it again.' \
             if self._unsure else ""
+
+    def _told(self, tool: str, text: str) -> str:
+        """An answer to a command, while nothing shows that it worked: "The order is placed" would be made up."""
+        return text if tool != "answer" or _WANTS_ANSWER.search(self._request) else self._cannot_tell() or text
 
     async def _second_look(self, env, tree, history):
         """It pressed something and the screen is still the same. If pressing it again would do it twice (send, buy,
@@ -1179,8 +1183,9 @@ class Agent:
                     elif tool in ("answer", "ask_user") and (val.get("text") or "").strip():
                         # The answer/question written on the action line is the real content
                         # (the say: line after it is often just "Summarized it."): speak that.
-                        _emit(emit, {"type": "speech_delta", "text": val["text"].strip()})
-                        speech_parts.append(val["text"].strip())
+                        text = self._told(tool, val["text"].strip())
+                        _emit(emit, {"type": "speech_delta", "text": text})
+                        speech_parts.append(text)
                         line_spoken = True
                         speak = False
                     _emit(emit, {"type": "action_planned", "action": val, "step": step + 1,

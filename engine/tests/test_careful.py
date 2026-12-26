@@ -147,6 +147,14 @@ def test_it_does_not_order_twice(again):
     assert "It may have" in llm.prompts[1]
 
 
+def test_an_answer_does_not_claim_what_nothing_shows():
+    claim = "answer: The order has been placed.\nsay: Done.\n"
+    res, _, _ = go("buy the lamp", ["click 1\n", claim], FakeEnv(shop()), twice=0.9)
+    assert "nothing on the screen shows" in res.speech and "has been placed" not in res.speech
+    res, _, _ = go("what does the lamp cost", ["click 1\n", "answer: It costs 24.\n"], FakeEnv(shop()), twice=0.9)
+    assert res.speech == "It costs 24."   # a question still gets its answer
+
+
 def test_it_may_still_look_for_a_sign():
     env = FakeEnv(shop(), lambda e, a: setattr(e, "tree", PAGE) if a["element_id"] == 3 else None)
     res, _, _ = go("buy the lamp", ["click 1\n", "why: x\nclick 3\n"], env, twice=0.9, same=0.1, finished=0.9)
