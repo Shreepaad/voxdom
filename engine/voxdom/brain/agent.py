@@ -1339,8 +1339,6 @@ class Agent:
                 self._held_before.add("part")
                 self._held, speak = f'this part of the request isn\'t done yet: "{part}"', False
             elif not await self._finished(msgs):
-                self._held, speak = "the screen doesn't show that everything in the request has happened", False
-            if not await self._finished(msgs):
                 self._held, speak = f'the screen asks "{self._open_question[:160]}" and waits for the answer; nothing happens before that' \
                     if self._open_question else "the screen doesn't show that everything in the request has happened", False
             elif speak or self._not_all():
