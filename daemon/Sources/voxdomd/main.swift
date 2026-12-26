@@ -103,6 +103,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSLog("voxdom: speech model failed to load: %@", "\(error)")
                 self?.hud.setPart("Speech recognition", .failed)
             }
+            do { try await Transcriber.shared.loadNames() } catch { NSLog("voxdom: names model failed to load: %@", "\(error)") }
             do {
                 let s = try await Voice.shared.load()
                 NSLog("voxdom: voice ready in %.1fs (Neural Engine)", s)
@@ -200,6 +201,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hud.begin(dictating: dictate)
         recording.reset()
+        Task.detached { await Transcriber.shared.favour([]) }   // those of the last screen
         // Mic first: every millisecond before it runs is speech that gets cut off.
         do { try mic.start() } catch { hud.set(.error, line: "Mic error: \(error.localizedDescription)"); return }
         stopSaying()
@@ -229,10 +231,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let s = rec.snapshot()
                 if s.count < 9600 || s.count - last < 4000 { continue }   // 0.6 s, then 0.25 s more
                 last = s.count
-                let text = await Transcriber.shared.transcribe(s)
+                let heard = await Transcriber.shared.hear(s)
                 if Task.isCancelled { return }
-                rec.setPartial(count: s.count, text: text)
-                if !text.isEmpty { DispatchQueue.main.async { self?.hud.setHeard(text, live: true) } }
+                rec.setPartial(count: s.count, heard)
+                if !heard.text.isEmpty { DispatchQueue.main.async { self?.hud.setHeard(heard.text, live: true) } }
             }
         }
     }
@@ -258,13 +260,14 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let t0 = Date()
             await live?.value   // a live pass in flight may already cover everything
             let samples = rec.snapshot()
-            var text = "", reused = false
+            var heard = Heard(""), reused = false
             if let p = rec.latestPartial(), SpeechGate.onlySilenceAfter(samples, start: p.count) {
-                text = p.text
+                heard = p.heard
                 reused = true
             } else {
-                text = await Transcriber.shared.transcribe(samples)
+                heard = await Transcriber.shared.hear(samples)
             }
+            let text = heard.text
             let ms = (Date().timeIntervalSince(t0) * 1000).rounded()
             if dictate {
                 DispatchQueue.main.async { self?.write(text) }
@@ -274,8 +277,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.hud.set(.error, line: "The engine is restarting. Say that again in a moment.")
                 return
             }
-            self?.link.send(["type": "ptt_up", "mic_start_ms": micMs, "text": text, "stt_ms": ms,
-                             "reused_live": reused, "audio_s": (Double(samples.count) / 160).rounded() / 100])
+            var up: [String: Any] = ["type": "ptt_up", "mic_start_ms": micMs, "text": text, "stt_ms": ms,
+                                     "reused_live": reused, "audio_s": (Double(samples.count) / 160).rounded() / 100]
+            up["heard"] = heard.message
+            self?.link.send(up)
         }
     }
 
@@ -359,6 +364,10 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Main thread only.
     func handle(_ m: [String: Any]) {
         let type = m["type"] as? String ?? ""
+        if type == "names" {   // on screen when the key went down
+            if !dictating { Task.detached { [recording] in await Transcriber.shared.favour(message: m, for: recording) } }
+            return
+        }
         if dictation.holds(m) {
             // Its time limit waits until you can see it (see endDictation).
             if type == "confirm_request" { link.send(["type": "confirm_shown", "shown": false]) }

@@ -1,18 +1,13 @@
 # Ideas to test later
 
-## Favoured words for speech recognition (the user wants to test this)
-Apple's SpeechAnalyzer takes a list of words to favour (`AnalysisContext.contextualStrings`).
-Voxdom could fill it at key-down with words it already knows: contact names, app names, the
-labels on screen, recent sites. That targets exactly the misses seen in real use ("onechess.com",
-"on ISO", "Geethub").
-- Apple's recogniser was less accurate than Parakeet without the list (bench/stt/RESULTS.md:
-  8.9% vs 4.9% word errors), so the list would have to win that back.
-- Parakeet has a similar option: FluidAudio's CTC "vocabulary boosting" (custom terms). Worth
-  testing side by side, since Parakeet is the one in use.
-- Test: add names/sites to bench/stt/lines.txt, rerun both with and without the list.
-
-Partly covered since 2026-12-21: heard words that aren't English are matched by sound to names on
-screen and the model is told (`brain/soundalike.py`). That fixes the choice, not the transcript.
+## Favoured words for speech recognition: built in (2026-12-25)
+Names on screen, of apps and of sites are sent to the app at key-down, and what was heard is checked against them in the
+audio (`Favoured.swift`, results in bench/stt/RESULTS.md). Heard names that aren't fixed by that are still matched by
+sound (`brain/soundalike.py`): both are needed. Left to do:
+- A name heard as another ordinary word stays wrong ("vessel tab" for Vercel, "lead code" for LeetCode): replacing words
+  that are spelled right did far more harm than good.
+- Dictation doesn't use the list: the engine isn't told when it starts, so no names are read.
+- Only tried on synthetic voices.
 
 ## Set the cutoffs again for another model (2026-12-25)
 Voxdom asks the model how sure it is and acts on the number: `ENOUGH`, `NOT_AGAIN`, `SURELY_NOT`,

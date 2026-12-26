@@ -25,7 +25,7 @@ from .llm import LLM, MLXWorker
 from .notes import Notes
 from .screenview import ScreenView
 from .schema import BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS, parse_action, tab_numbers
-from .soundalike import misheard, sounds_like
+from .soundalike import WRITE_TO, misheard, put_right, sounds_like
 from .stream import StreamParser
 
 LOG_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "logs"
@@ -65,6 +65,7 @@ class Agent:
         # The inspector window is open: send what the model sees and decides (live only, never saved).
         self.inspect = False
         self.last_did = ""
+        self._offered = ("", "", "")  # the last "Did you mean ...?" about the recognizer's names: heard, names, meant
         self.notes = Notes()          # what you told it that stays true
 
     def cancel(self) -> None:
@@ -81,7 +82,9 @@ class Agent:
 
     async def run(self, request: str, env: Env, *, emit: Emit | None = None, confirm: Confirm | None = None,
                   look: Look | None = None, first_tree=None, selection: str | None = None,
-                  extra: str | None = None, memory: str | None = None, meta: dict | None = None) -> AgentResult:
+                  extra: str | None = None, memory: str | None = None, meta: dict | None = None,
+                  doubtful: list[tuple[str, str]] = ()) -> AgentResult:
+        """`doubtful`: (what was heard, a name on screen that fits the sound better), see soundalike.surely_right."""
         self._cancel.clear()
         self.last_did = ""
         self._look = look
@@ -128,6 +131,7 @@ class Agent:
         self._people: set[str] = set()              # those listed next to someone the message is for
         self._agreed: set[str] = set()              # who the user said yes to, under another name
         self._read_texts = [memory or ""]           # every screen of this command, and the answers before it
+        self._doubtful = list(doubtful)             # names the recognizer put in, which may be someone else
         self._last_seen = None                      # the screen read last, also between actions of one step
         self._typed: str | None = None
         self._typed_step = 0
@@ -245,7 +249,7 @@ class Agent:
                     h["note"] = h.get("noted") if seen_on != here else None
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                    changes, sounds_like(request, _names(tree)), self.notes.text())
+                                    changes, [*self._doubtful, *sounds_like(request, _names(tree))], self.notes.text())
                 wrong_page = False
                 prev_url = _url_key(prev_tree)
                 compared_here = self._compared and (not prev_url or not self._compared_url or prev_url == self._compared_url)
@@ -596,8 +600,7 @@ class Agent:
         if sending and action["tool"] != "type_submit" and not self._wrote and recipient.SEND_THIS.search(self._request):
             return None   # the draft that was there
         if action["tool"] in ("type", "type_submit", "key"):
-            field = el or next((e for e in getattr(tree, "elements", {}).values() if "focused" in e.states), None)
-            if not recipient.is_message_field(field) or any(recipient.fits(r, text) for r in self._recipients) and len(text.split()) < 4:
+            if not recipient.is_message_field(_field(el, tree)) or any(recipient.fits(r, text) for r in self._recipients) and len(text.split()) < 4:
                 return None   # looking for them
         if any(recipient.fits(r, x) for r in self._recipients for x in recipient.labels(tree)):
             return None
@@ -616,6 +619,14 @@ class Agent:
         return "error", f'not done: the open conversation is with "{who[:40]}", but the message is for {names}. Open theirs. ' \
                         f"If they aren't listed, don't send it to anyone else: say that you couldn't find them, or use " \
                         "ask_user if this may be them"
+
+    def _unsure_who(self, action: dict, el, tree, asks: str) -> str:
+        """What to ask before sending to someone whose name the recognizer put in, unless what it `asks` already says who."""
+        if recipient.sends(action, el) and (action["tool"] in ("click", "double_click") or recipient.is_message_field(_field(el, tree))):
+            for heard, name in self._doubtful:
+                if any(recipient.fits(name, x) for x in recipient.labels(tree)) and not recipient.fits(name, asks):
+                    return f'send this to {name[:40]} (I heard "{heard[:40]}")'
+        return ""
 
     def _not_all(self) -> str:
         """What to say instead of "done"."""
@@ -746,10 +757,18 @@ class Agent:
         if asked := _DID_YOU_MEAN.search(memory or ""):   # the last thing it said
             if _NO.match(request):
                 return request, AgentResult("answer", "Okay. Please say it again.")
+            said, name, meant = self._offered
             m = _YES.match(request) and misheard(asked[1], [asked[2]], here, known)
-            if not m or m.name != asked[2]:
+            if _YES.match(request) and (said[:200], name) == (asked[1], asked[2]):
+                request = meant
+            elif m and m.name == asked[2]:
+                request = m.corrected(asked[1])
+            elif not self._doubtful:
                 return request, None
-            request = m.corrected(asked[1])
+            else:
+                return self._doubtful_name(request, memory, _names(tree))
+        elif self._doubtful:
+            return self._doubtful_name(request, memory, _names(tree))
         else:
             m = misheard(request, _names(tree), here, known)
             if m is None or f'"{request}"; asked: "Did you mean {m.name}?"\n- "no' in (memory or ""):
@@ -764,11 +783,30 @@ class Agent:
             if not (m.harmless and m.sure):
                 return request, AgentResult("ask_user", f"Did you mean {m.name}?")
             request = m.corrected(request)
+        return self._now_means(request), None
+
+    def _now_means(self, request: str) -> str:
         self._request, self._opens_one = request, _opens_one(request)
         self._recipients = recipient.asked(request)
         self._several = bool(_SEVERAL.search(request))
         self._request_words += " " + request
-        return request, None
+        return request
+
+    def _doubtful_name(self, request: str, memory: str | None, screen: list[str]) -> tuple[str, AgentResult | None]:
+        """The recognizer took names from the screen for what it heard. A message to one of them waits for a yes, like any
+        misheard name; otherwise the model is told what was heard."""
+        meant = put_right(request, self._doubtful)
+        to = [*recipient.asked(meant), *([m["name"]] if (m := WRITE_TO.match(meant)) else [])]
+        names = " and ".join(dict.fromkeys(n for _, n in self._doubtful if any(recipient.fits(n, x) for x in to)))
+        if not names and (m := misheard(request, screen)):   # someone by how it sounds, as without the recognizer's names
+            names, meant = m.name, m.corrected(request)
+        if names and f'"{request[:200]}"; asked: "Did you mean {names}?"\n- "no' in (memory or ""):
+            self._doubtful = []
+            return request, None   # they said no to that
+        if names:
+            self._offered = request, names, meant
+            return request, AgentResult("ask_user", f"Did you mean {names}?")
+        return self._now_means(meant), None
 
     async def _only_talk(self, request: str, memory: str | None) -> bool:
         """It's a remark about what was done, or no request at all: only a reply fits, never an action.
@@ -1804,14 +1842,17 @@ class Agent:
             strange = check_address(written, self._request_words, read, getattr(tree, "url", "") or "")
             if strange.needs_confirmation and not (hasattr(env, "has_address") and await _safe(env.has_address(written))):
                 verdict = strange
+        unsure = ""
         if person:
             verdict = Verdict(needs_confirmation=True, reason=person[1])
+        elif unsure := self._unsure_who(action, el, tree, verdict.reason if verdict.needs_confirmation else ""):
+            verdict = Verdict(needs_confirmation=True, reason=unsure)
         risky = verdict.needs_confirmation
         says, p = await self._loses(action, el, tree)
         if p > LOSES:
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
             verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
-        elif says and self.guard.agreed(name, self._yes_to) and not person \
+        elif says and self.guard.agreed(name, self._yes_to) and not person and not unsure \
                 and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
@@ -2350,6 +2391,11 @@ async def _wait_for_page(env, tree):
 
 _MORE = re.compile(r"more (interactive )?elements (below|above|outside)")
 _SEARCH_ROLES = {"searchfield", "searchbox"}
+
+
+def _field(el, tree):
+    """The one text goes into: this one, or the one with the cursor."""
+    return el or next((e for e in getattr(tree, "elements", {}).values() if "focused" in e.states), None)
 
 
 def _names(tree) -> list[str]:

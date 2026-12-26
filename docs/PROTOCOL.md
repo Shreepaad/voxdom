@@ -29,7 +29,7 @@ The engine answers `{"type":"hello_ok","model":"...","speech":true}` once the mo
 | message | meaning |
 |---|---|
 | `ptt_down {context}` | push-to-talk pressed. `context = {app, bundle, pid, chrome_debug: bool}` |
-| `ptt_up {text, stt_ms, reused_live, audio_s, mic_start_ms}` | key released: run what was said (the daemon transcribes) |
+| `ptt_up {text, stt_ms, reused_live, audio_s, mic_start_ms, heard?}` | key released: run what was said (the daemon transcribes). `heard = {text, changes: [[as heard, name], ...]}`, only if names were put right: the text before that and what was changed, in order. The engine asks before a message goes to such a name. Never logged |
 | `dictation {text}` | said with Shift + the talk key: write it at the cursor. Answered with the event `dictated {ok, text, detail}` |
 | `text_command {text, context}` | a typed command: run it like a spoken one |
 | `inspector {on}` | the Inspector window is open: send the `inspect_*` events |
@@ -70,6 +70,7 @@ All JSON, broadcast to the daemon and to the CLI that started the request:
 - `confirm_request {reason, rect}` (sent again if the answer wasn't clear) · `confirm_result {ok}` (always follows, also when stopped)
 - `speech_delta {text}` · `speech_end`
 - `say {utterance, text}`: speak this phrase (the daemon synthesizes it) · `audio_stop {utterance}`
+- `names {names}`: names on screen, of apps and of sites, sent when the key goes down so they are heard right. Only to the daemon, never logged
 - `inspect_step`, `inspect_text`, `inspect_result`, `inspect_settle`: what the model saw, wrote and got back. Only while the Inspector is open; never saved
 - `agent_done {status, speech}` · `error {message}`
 

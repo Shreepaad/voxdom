@@ -14,10 +14,11 @@ import threading
 import time
 import traceback
 
-from ..brain import dictation, prompt
-from ..brain.agent import Agent
+from ..brain import dictation, prompt, sites
+from ..brain.agent import Agent, _names
 from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
+from ..brain.soundalike import expected, surely_right
 from ..brain.splash import SplashLLM
 from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
@@ -287,6 +288,7 @@ class Engine:
         needed = lambda: self.prefetch is asyncio.current_task()
         if needed():
             self._read_ahead(tree)
+            await self._send_names(tree)
         selection = ""
         try:
             selection = await asyncio.wait_for(env.read_selection(), 1.0)
@@ -295,6 +297,14 @@ class Engine:
         if selection and needed():
             self._read_ahead(tree, selection)
         return env, tree, selection
+
+    async def _send_names(self, tree) -> None:
+        """Names on screen, for the speech recognizer. Only to the app, and never logged."""
+        try:
+            if self.daemon is not None:
+                await self.daemon.send({"type": "names", "names": expected(_names(tree), prompt.APPS, sites.SEARCH)})
+        except Exception:  # noqa: BLE001
+            pass   # it's heard as before, without them
 
     def _read_ahead(self, tree, selection: str | None = None) -> None:
         if self.llm is None:
@@ -320,6 +330,7 @@ class Engine:
                               "reused_live": bool(msg.get("reused_live"))})
         if await self._answer(text):
             return
+        text, doubtful = self._first_heard(text, msg.get("heard"))
         if not text:
             self._stop_ahead()
             self.prefetch = None
@@ -328,7 +339,17 @@ class Engine:
         self.speech_meta = {"mic_start_ms": msg.get("mic_start_ms"), "stt_ms": stt_ms,
                             "audio_s": float(msg.get("audio_s") or 0)}
         self._asker = None
-        self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False, context=self.context))
+        self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False, context=self.context,
+                                                    doubtful=doubtful))
+
+    @staticmethod
+    def _first_heard(text: str, heard) -> tuple[str, list[tuple[str, str]]]:
+        """The app changed words to names on screen: what it heard first, and the changes that may be the wrong person.
+        So the request that is remembered and saved has no name from the screen."""
+        try:
+            return surely_right(heard["text"], [(str(w), str(n)) for w, n in heard["changes"]], prompt.APPS, sites.SEARCH)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            return text, []   # nothing was changed, or an older app
 
     async def _dictate(self, said: str) -> None:
         """Dictation (Shift + the talk key): write what was said where the cursor is. Never logged.
@@ -373,7 +394,7 @@ class Engine:
                         context=context, target=target)
 
     async def _run(self, request: str, prefetch: asyncio.Task | None, cli: Conn | None,
-                   auto_confirm: bool, context: dict | None = None, target: str = "auto") -> None:
+                   auto_confirm: bool, context: dict | None = None, target: str = "auto", doubtful: list = ()) -> None:
         assert self.agent is not None
         try:
             if prefetch is not None:
@@ -442,7 +463,7 @@ class Engine:
                 return
             result = await self.agent.run(request, env, emit=emit, confirm=confirm, look=look,
                                           first_tree=tree, selection=selection or None, memory=memory,
-                                          meta=self.__dict__.pop("speech_meta", None))
+                                          meta=self.__dict__.pop("speech_meta", None), doubtful=doubtful)
             self.memory.remember(request, result.status, result.did, result.speech)
             if answering and result.status == "done":
                 asyncio.ensure_future(self._learn(last, request))

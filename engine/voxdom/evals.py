@@ -331,7 +331,9 @@ async def cmd_eval(args) -> int:
         return cmd_compare(args.compare)
     from .brain import agent as brain_agent
     from .brain.agent import Agent
+    from .brain import prompt, sites
     from .brain.notes import Notes
+    from .brain.soundalike import surely_right
     from .brain.memory import Memory
     from .brain.llm import DEFAULT_MODEL, MLXWorker
     from .brain.splash import SplashLLM
@@ -452,7 +454,10 @@ async def cmd_eval(args) -> int:
                     if via:
                         status, speech = await asyncio.wait_for(_via_engine(client, req, via, confirm), 180)
                         continue
-                    r = await asyncio.wait_for(agent.run(req, env, emit=hear, confirm=confirm, memory=memory.text()), 120)
+                    # `changes`: names the app put right in the first request, as it would say so.
+                    changes = [tuple(c) for c in t.get("changes") or [] if not memory.items]
+                    req, doubtful = surely_right(req, changes, prompt.APPS, sites.SEARCH)
+                    r = await asyncio.wait_for(agent.run(req, env, emit=hear, confirm=confirm, memory=memory.text(), doubtful=doubtful), 120)
                     memory.remember(req, r.status, r.did, r.speech)
                     status, speech, steps = r.status, r.speech, steps + r.steps
             except asyncio.TimeoutError:
