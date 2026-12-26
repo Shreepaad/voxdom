@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from urllib.parse import urlsplit
 
 from ..safety.guard import Guard, Verdict, shortcut_command
+from ..safety.untrusted import as_lines, check_address
 from . import apps, prompt, recipient, sites
 from .llm import LLM, MLXWorker
 from .notes import Notes
@@ -126,6 +127,7 @@ class Agent:
         self._items_seen: set[str] = set()          # names of buttons, links and rows
         self._people: set[str] = set()              # those listed next to someone the message is for
         self._agreed: set[str] = set()              # who the user said yes to, under another name
+        self._read_texts = [memory or ""]           # every screen of this command, and the answers before it
         self._last_seen = None                      # the screen read last, also between actions of one step
         self._typed: str | None = None
         self._typed_step = 0
@@ -545,6 +547,7 @@ class Agent:
     def _look_around(self, tree, step: int) -> None:
         """Notes from each screen: who is listed, and whether a message left its field just now."""
         els = getattr(tree, "elements", {}).values()
+        self._read_texts.append(tree.text())
         if self._recipients:
             items = [e for e in els if e.role in recipient.ITEMS and e.name]
             self._items_seen |= {e.name for e in items}
@@ -1437,6 +1440,7 @@ class Agent:
 
     async def _act(self, action: dict, tree, env, emit, confirm) -> tuple[str, str]:
         tool = action["tool"]
+        written = action.get("text") if tool in ("navigate", "new_tab") else None   # an address the model wrote itself
         el = None
         self._each_say = ""
         shown_id = action.get("element_id")  # the number the model used
@@ -1445,7 +1449,7 @@ class Agent:
         if tool == "read" and shown_id is not None:
             # `read 2`: the page has no parts to read by number, so it's the other tab with that number.
             el = tree.find(self._view.real_id(tree, shown_id))
-            if (shown_id in _tabs_line(tree) and not re.search(rf"[: ]{shown_id}\. [^·]*\(this tab\)", _tabs_text(tree))) \
+            if (shown_id in _tabs_line(tree) and shown_id != tree.this_tab) \
                     or (el is not None and el.role in ("tab", "radio") and "selected" not in el.states):
                 action, tool = {"tool": "read_tabs", "element_id": None, "text": str(shown_id)}, "read_tabs"
             elif el is None:   # this tab's own number
@@ -1640,7 +1644,7 @@ class Agent:
                 answer = await self._look(action.get("text") or "", env)
             except Exception as e:  # noqa: BLE001
                 return "error", f"vision failed: {e}"
-            self._last_look = answer
+            self._last_look = answer = as_lines(answer)
             return "ok", answer
         if tool == "type" and el is not None and el.options and action.get("text"):
             action = dict(action, tool="select")  # a dropdown: choose the option instead of typing
@@ -1665,6 +1669,11 @@ class Agent:
                 return other
             if other:
                 verdict = Verdict(needs_confirmation=True, reason=other[1])
+        if tool in ("navigate", "new_tab") and action.get("text") == written and not verdict.needs_confirmation:
+            read = self._read_texts + [h.get("detail") or "" for h in self._history_ref]
+            strange = check_address(written, self._request_words, read, getattr(tree, "url", "") or "")
+            if strange.needs_confirmation and not (hasattr(env, "has_address") and await _safe(env.has_address(written))):
+                verdict = strange
         if person:
             verdict = Verdict(needs_confirmation=True, reason=person[1])
         if verdict.needs_confirmation:
@@ -1696,6 +1705,8 @@ class Agent:
             return "error", why
         ok = getattr(r, "ok", True)
         detail = getattr(r, "detail", "")
+        if tool in ("read", "read_tabs"):
+            detail = as_lines(detail)
         if detail.startswith("not repeated:"):
             return "repeat", detail
         if tool not in ("read", "read_tabs") and tree is self._view.tree:
@@ -2113,14 +2124,9 @@ def _rows(tree) -> list:
     return best if len(best) >= 2 else []
 
 
-def _tabs_text(tree) -> str:
-    return next((ln for ln in getattr(tree, "lines", [])[:6] if ln.startswith("Tabs: ")), "")
-
-
 def _tabs_line(tree) -> dict[int, str]:
     """The tabs numbered in the page's own `Tabs:` line (empty when tabs are elements on screen)."""
-    line = _tabs_text(tree)
-    return {int(n): name for n, name in re.findall(r"(?:^Tabs: | · )(\d+)\. (.*?)(?: \(this tab\))?(?= · \d+\. |$)", line)}
+    return getattr(tree, "tab_names", {})
 
 
 _WINDOWLESS = re.compile(r'^App: (.+?) \| Window: ""\n(?:.*\n)*?\(no window\)', re.M)

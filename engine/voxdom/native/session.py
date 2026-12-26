@@ -27,6 +27,18 @@ class NativeTree:
     def front_app(self) -> str:
         return self.app
 
+    @property
+    def labels(self) -> list[str]:
+        """The window's title, headings and named groups. The app puts text that looks like one of these in quotes."""
+        out = []
+        for ln in self.lines:
+            t = ln.strip()
+            if m := re.match(r'(?:Page: |App: .*\| Window: )"(.*?)"', t):
+                out += re.split(r" [-–—|·] ", m.group(1))
+            elif m := re.match(r'#+ (.+)|(?:dialog|group) "(.+?)":?$', t):
+                out.append(m.group(1) or m.group(2))
+        return out
+
     def text(self) -> str:
         return "\n".join(self.lines)
 
@@ -45,6 +57,7 @@ class BrowserWindow:
     def __init__(self, page, window: NativeTree, tabs: list[dict] | None = None):
         self.page, self.window = page, window
         self.url, self.title = page.url, page.title
+        self.labels = page.labels + window.labels
         self.timings = {**page.timings, **window.timings}
         self.apps, self.front_app = window.apps, window.app
         self.offset = max(page.elements, default=0)
@@ -523,6 +536,9 @@ class NativeSession:
                 await self.web.settle(kind)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def has_address(self, url: str) -> bool:
+        return self.web is not None and await self.web.has_address(url)
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         if self.web is not None and not (self.screen and self.screen.window_id(el.id) is not None):
