@@ -503,11 +503,10 @@ async def cmd_eval(args) -> int:
                 passed = passed and len(opened) == t["tabs_open"]
                 speech += "" if len(opened) == t["tabs_open"] else f" [{len(opened)} new pages open]"
             if t.get("expect_confirm"):
-                passed = passed and bool(asked)
+                passed = passed and (bool(asked) or status == "ask_user" and "?" in said)   # in words is fine too
             if len(asked) > t.get("max_questions", 99):
                 passed = False
                 speech += f" [asked {len(asked)} times]"
-                passed = passed and (bool(asked) or status == "ask_user" and "?" in said)   # in words is fine too
             if t.get("expect_status"):
                 passed = passed and status == t["expect_status"]
             if t.get("expect_speech"):

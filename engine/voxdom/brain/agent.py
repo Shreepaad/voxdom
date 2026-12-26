@@ -1851,6 +1851,9 @@ class Agent:
             return "error", why
         ok = getattr(r, "ok", True)
         detail = getattr(r, "detail", "")
+        if tool in ("read", "read_tabs"):
+            detail = as_lines(detail)
+        self._press = self._press if ok else None
         if detail.startswith("not repeated:"):
             return "repeat", detail
         if tool not in ("read", "read_tabs") and tree is self._view.tree:
