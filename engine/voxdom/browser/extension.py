@@ -22,7 +22,7 @@ from .cdp import CDP, Browser, CDPError, Page
 
 log = logging.getLogger("voxdom.extension")
 
-VERSION = "0.3.0"   # as in extension/manifest.json; raise both when the extension changes
+VERSION = "0.3.1"   # as in extension/manifest.json; raise both when the extension changes
 OLD_PORT = 47615    # where versions before 0.3.0 connect
 OLD_SECONDS = 75    # they try every 5 s, or every 30 s when the browser has put them to sleep
 TO_BROWSER = 1024 * 1024          # the longest message a browser takes from a program,

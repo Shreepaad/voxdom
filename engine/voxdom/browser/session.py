@@ -69,6 +69,7 @@ class BrowserSession:
         self._tabs: list[dict] = []   # as numbered in the last "Tabs:" line
         self.shown_as: dict[int, str] = {}   # those numbers as the screen gives them, where it numbers tabs itself
         self.items_more = False   # the list goes on after what the last items() gave
+        self.hung: set[str] = set()   # frames that didn't answer: waited for only briefly
         self._links: dict[str, str] = {}   # list items' own links, to know one again when its text changed
 
     @classmethod
@@ -84,7 +85,7 @@ class BrowserSession:
 
     async def snapshot(self) -> TreeSnapshot:
         page = await self.refresh_page()
-        self.tree = await snapshot(page)
+        self.tree = await snapshot(page, self.hung)
         try:
             media = await asyncio.wait_for(page.evaluate(A.MEDIA_JS), 0.5)
         except Exception:  # noqa: BLE001
@@ -184,6 +185,13 @@ class BrowserSession:
         page = self.page or await self.refresh_page()
         eid = action.get("element_id")
         text = action.get("text") or ""
+        if self.tree and self.tree.frames:   # a tab the extension let go of has new sessions for them
+            await page.watch_frames()
+            for f in self.tree.frames:   # and those inside them, outermost first
+                try:   # one that is stuck must not keep the action from happening
+                    await asyncio.wait_for(page.within(f).watch_frames(), 0.3)
+                except TimeoutError:
+                    pass
         if eid is not None and tool in self.ON_ELEMENT:
             page = page.within(self.element(eid).frame_id)
         if tool in ("click", "double_click") and eid is None and text.strip():

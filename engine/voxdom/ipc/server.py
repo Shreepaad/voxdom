@@ -205,6 +205,7 @@ class Engine:
         if self.browser is not None:
             try:
                 await self.browser.refresh_page()
+                self.browser.hung.clear()   # kept from command to command: a frame may answer again
                 return self.browser
             except Exception:  # noqa: BLE001
                 self.browser = None
