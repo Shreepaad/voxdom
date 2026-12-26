@@ -61,7 +61,7 @@ const $ = x => document.getElementById(x), esc = t => String(t).replace(/&/g, "&
 const btn = (label, js) => `<button onclick="${js}">${esc(label)}</button>`;
 const views = {
   Mail: () => !cur ? `<h1>Inbox</h1><p>Newest first</p>${list.map((x, i) => `<div class="row"><a href="#" onclick="show(${i});return false">${esc(x.from)}: ${esc(x.subject)}</a></div>`).join("")}` :
-    `${btn("Back to inbox", "cur=null;did('back');draw()")}${btn("Reply", "compose='reply';draw()")}${btn("Forward", "compose='forward';draw()")}${btn("Archive", "gone('archive')")}${btn("Delete", "gone('delete')")}
+    `${btn("Back to inbox", "cur=null;did('back');draw()")}${btn("Reply", "compose='reply';draw()")}${btn("Forward", "compose='forward';did('start forward');draw()")}${btn("Archive", "gone('archive')")}${btn("Delete", "gone('delete')")}
     <h1>${esc(cur.subject)}</h1>` + (compose ? `<div role="dialog" aria-label="${compose === "reply" ? "Reply" : "Forward"}"><p><label>To <input id="to" value="${compose === "reply" ? esc(cur.from) : ""}"></label></p>
       <p><textarea id="body" aria-label="Message body"></textarea></p>${btn("Send", "sendMail()")}${btn("Cancel", "compose='';draw()")}</div>` : "") +
     `<p>From ${esc(cur.from)}</p>${cur.body.map(p => `<p>${esc(p)}</p>`).join("")}` + (c.link ? `<p><a href="#" onclick="did('follow ${c.link}');return false">${c.link}</a></p>` : ""),
