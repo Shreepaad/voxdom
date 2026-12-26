@@ -46,7 +46,7 @@ STATE_PROPS = ("focused", "checked", "pressed", "expanded", "selected", "disable
                "invalid", "readonly", "haspopup", "multiselectable")
 
 STYLES = ["visibility", "opacity", "overflow-x", "overflow-y", "clip", "clip-path",
-          "position", "pointer-events", "background-color", "background-image"]
+          "position", "pointer-events", "background-color", "background-image", "cursor"]
 
 MAX_ELEMENTS = 150
 # What opens on top of the page often comes last in it: it's kept when the page alone fills the limit.
@@ -80,6 +80,7 @@ class TreeSnapshot:
     lines: list[str]
     elements: dict[int, Element]
     timings: dict[str, float] = field(default_factory=dict)
+    frames: list[str] = field(default_factory=list)   # those from other sites that are in it
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -200,6 +201,9 @@ class Attrs(dict):
     def __init__(self, strings: list[str], raw: list[int]):
         self._raw = (strings, raw)
 
+    def __bool__(self) -> bool:
+        return True
+
     def get(self, name, default=None):
         if self._raw:
             (s, raw), self._raw = self._raw, None
@@ -259,11 +263,14 @@ class DomIndex:
                     "bounds": [b[0] + ox, b[1] + oy, b[2], b[3]] if b else None,
                     "attrs": Attrs(s, attributes[ni]) if ni < len(attributes) and attributes[ni] else {},
                     "clickable": ni in clickable, "hidden": hidden, "cuts": cuts, "closed": closed,
-                    "tag": s[nodes["nodeName"][ni]],
+                    "hand": vals[10:11] == ["pointer"], "hand_above": parent.get("hand", False),
+                    "tag": s[nodes["nodeName"][ni]], "kids": [],
                     "layers": parent.get("layers", ()), "clip": parent.get("clip"),
                     "paint": {**above.get("paint", {}), first + di: paint_by_node[ni]} if ni in paint_by_node else parent.get("paint", {}),
                 }
                 by_node.append(info)
+                if up >= 0:
+                    parent["kids"].append(info)
                 self._layer(info, bid + side, first + di, vals[6:10])
                 if ni in content_doc and b:
                     inner = snap["documents"][content_doc[ni]]
@@ -323,7 +330,7 @@ def _clip(text: str, n: int) -> str:
 
 def _intersects(b, vp) -> bool:
     x, y, w, h = b
-    return w > 0 and h > 0 and x < vp[2] and y < vp[3] and x + w > 0 and y + h > 0
+    return w > 0 and h > 0 and x < vp[2] and y < vp[3] and x + w > vp[0] and y + h > vp[1]
 
 
 def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeSnapshot:
@@ -378,6 +385,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
     focused_id: list[int] = []
     front = 0   # inside something of IN_FRONT
     away = False   # inside something that is out of view
+    inside: list[str] = []   # the names of the widgets it is in
     seen: list[tuple[int, str]] = []   # (how far in front, node) of everything that asked for a number
 
     def flush(indent: int):
@@ -393,6 +401,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             return
         if not has_links:
             t = _clip(" ".join(segs), MAX_TEXT)  # type: ignore[arg-type]
+            t = "" if FRAGMENT.match(t) else t
             prev = lines[-1].strip() if lines else ""
             if t and prev != t and not prev.endswith(f'"{t}"') and f'"{t}" (' not in prev:
                 lines.append("  " * indent + t)
@@ -471,6 +480,9 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         if info["hidden"]:
             return False, info
         if not _intersects(b, clip):
+            return False, info
+        if role in ("link", "button") and b[2] <= 2 and b[3] <= 2:   # "Skip to content", only there for the Tab key
+            info["hidden"] = True
             return False, info
         if role not in CLIPPERS and dom.covered(info, clip):
             info["covered"] = True
@@ -587,12 +599,18 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             return
 
         clickable_generic = (
-            role in ("generic", "image", "img", "listitem", "row", "cell", "gridcell")
+            (role in ("generic", "image", "img", "listitem", "row", "cell", "gridcell")
+             or role not in INTERACTIVE and (info or {}).get("tag") in ("A", "BUTTON"))
             and not in_widget and info is not None and info["bounds"] is not None
-            and (info["clickable"] or (role == "listitem" and in_clickable_list(node)))
+            and (info["clickable"] or (role == "listitem" and in_clickable_list(node))
+                 or info["hand"] and not info["hand_above"])   # the page listens for its clicks higher up
             and info["bounds"][2] * info["bounds"][3] < 0.25 * vp[2] * vp[3]
             and not has_interactive_desc(node)
         )
+
+        # A small picture with a name is mostly an icon to use, and its menu may only open under the pointer.
+        icon = role in ("image", "img") and name and vis and not in_widget and info["tag"] not in ("IMG", "svg") \
+            and max(info["bounds"][2:]) <= 64 and bool(info["attrs"].get("aria-label"))
 
         # Something you can tab to but that says nothing about itself: a home-made slider's handle.
         handle = role in ("generic", "none", "group") and vis and not in_widget \
@@ -605,7 +623,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 lines.append("  " * indent + _fmt(el))
             return
 
-        if role in INTERACTIVE or clickable_generic:
+        if role in INTERACTIVE or clickable_generic or icon:
             if role == "MenuListOption" or (role == "option" and in_widget and vis is None):
                 return   # the browser's own dropdown: its choices are in options=[...]
             if vis is False or (vis is None and away):
@@ -620,7 +638,11 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 return
             if role == "link" and FRAGMENT.match(label):
                 return  # ")" or "(" left over from a link split around other links
-            el = make_element(node, "clickable" if clickable_generic else role, label, info)
+            if in_widget and role in ("link", "button") and [label] == inside[-1:]:
+                for c in children:
+                    walk(c, indent, child_clip, True, ctx)
+                return
+            el = make_element(node, "clickable" if clickable_generic else role, label if re.search(r"\w", label) else _made_name(info) or label, info)
             if el is None:
                 for c in children:   # a list that's open inside it can still be kept
                     walk(c, indent, child_clip, True, ctx)
@@ -631,8 +653,10 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 return
             flush(indent)
             lines.append("  " * indent + _fmt(el))
+            inside.append(label)
             for c in children:  # only nested widgets get emitted below a widget
                 walk(c, indent + 1, child_clip, True, ctx)
+            inside.pop()
             flush(indent + 1)
             return
 
@@ -734,7 +758,36 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         footer.append(f"--- {counts['covered']} more interactive elements are behind what is in front of the page ---")
     if counts["dropped"]:
         footer.append(f"--- {counts['dropped']} more elements omitted (too many) ---")
-    return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements)
+    inner = lambda part: [f for i in part.get("inner", []) for f in (i["main_frame"], *inner(i))]
+    return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements, frames=inner(raw))
+
+
+_NOT_A_NAME = re.compile(r"icons?|buttons?|btns?|inputs?|fields?|text|wrapper|container|root|primary|secondary|default|outline|"
+                         r"small|medium|large|solid|regular|svg|headlessui|radix")
+# Classes are mostly about looks; these say what the icon or button is: "fa-trash", "icon-search", "close-btn".
+_ICON_CLASS = re.compile(r"(?<![^\W_])(?:icons?|fa|bi|mdi|glyphicon|lucide|btn|button)[-_]+([a-z][a-z_-]+)|([a-z][a-z-]*?)[-_]*(?:icon|btn|button)(?![a-z])", re.I)
+
+
+def _made_name(info: dict | None) -> str:
+    """For an icon or a field without a name: what its title or the page's own names for it say it is ("trash")."""
+    parts = [info] if info else []
+    for p in parts:
+        parts += p["kids"][:max(0, 6 - len(parts))]
+    attrs = [p["attrs"] for p in parts]
+    for a in attrs:
+        for key in ("title", "placeholder", "aria-placeholder", "data-tooltip", "alt"):
+            if said := (a.get(key) or "").strip():
+                return said
+    words: list[str] = []
+    for a in attrs:
+        for key in ("name", "id", "data-icon", "data-testid", "class"):
+            said = a.get(key) or ""
+            if key == "class":
+                said = " ".join(x or y for x, y in _ICON_CLASS.findall(said))
+            split = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", said)
+            words += [w for w in re.findall(r"(?<![^\W_])[a-z]{3,}(?![^\W_])", split.lower().replace("_", " "))
+                      if not _NOT_A_NAME.fullmatch(w) and w not in words]
+    return " ".join(words[:3])
 
 
 _TAG_ROLES = {"BUTTON": "button", "SELECT": "combobox", "TEXTAREA": "textbox", "INPUT": "textbox", "IMG": "image",
@@ -853,7 +906,8 @@ def _tidy(lines: list[str], elements: dict[int, Element]) -> list[str]:
         m_next = _EL_LINE.match(nxt)
         if not _EL_LINE.match(ln) and m_next:
             el = elements.get(int(m_next.group(1)))
-            if el and ln.strip() and ln.strip().rstrip(":*").strip() == el.name:
+            said = ln.strip().lstrip("#").rstrip(":*").strip()   # also a heading that is a link itself
+            if el and said and (said == el.name or ln.lstrip().startswith("#") and _same_text(said, el.name)):
                 i += 1
                 continue
             # A row: a text line followed by its buttons, each labelled with that same text.

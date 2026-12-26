@@ -215,6 +215,8 @@ class Scrolled:
     def on(self, event, handler): pass
     off = on
 
+    async def corner(self): return 0.0, 0.0
+
     async def send(self, method, params=None):
         if method == "Input.dispatchMouseEvent":
             self.wheel.append(params["deltaY"])
