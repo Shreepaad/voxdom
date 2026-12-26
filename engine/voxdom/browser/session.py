@@ -188,7 +188,10 @@ class BrowserSession:
         if self.tree and self.tree.frames:   # a tab the extension let go of has new sessions for them
             await page.watch_frames()
             for f in self.tree.frames:   # and those inside them, outermost first
-                await page.within(f).watch_frames()
+                try:   # one that is stuck must not keep the action from happening
+                    await asyncio.wait_for(page.within(f).watch_frames(), 0.3)
+                except TimeoutError:
+                    pass
         if eid is not None and tool in self.ON_ELEMENT:
             page = page.within(self.element(eid).frame_id)
         if tool in ("click", "double_click") and eid is None and text.strip():

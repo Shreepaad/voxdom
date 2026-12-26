@@ -1,6 +1,7 @@
 """What a review found after several branches were merged together."""
 import asyncio
 import time
+from types import SimpleNamespace
 
 from test_agent_loop import FakeEnv, Worker, el, screen, yes
 from test_loading import Asked as Loads, Slow
@@ -86,6 +87,34 @@ def test_a_frame_that_did_not_answer_is_waited_for_briefly_and_comes_back(monkey
     took = asyncio.run(reads())
     assert took[0] > 1.4 and took[1] < 1, took
     assert inner == [0, 0, 1]
+
+
+def test_a_stuck_frame_does_not_keep_the_action_from_happening(monkeypatch):
+    class Stuck:
+        async def watch_frames(self):
+            await asyncio.sleep(10)
+
+    class Main:
+        async def watch_frames(self):
+            pass
+
+        def within(self, frame_id):
+            return Stuck() if frame_id else self
+
+    went = []
+
+    async def back(page):
+        went.append(page)
+
+    monkeypatch.setattr("voxdom.browser.actions.go_back", back)
+    session = BrowserSession.__new__(BrowserSession)
+    session.page, session.tree = Main(), SimpleNamespace(frames=["ad"], elements=[])
+
+    async def run():
+        await asyncio.wait_for(session._execute({"tool": "back"}), 3)
+
+    asyncio.run(run())
+    assert went
 
 
 def test_an_extension_from_before_these_fixes_is_said_to_be_old():
