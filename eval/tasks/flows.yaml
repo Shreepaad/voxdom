@@ -51,7 +51,7 @@
          "in settings I want dark mode on, sounds off and French as the language, then save"]
   did_match: ["^(Dark mode on|Sounds off|language French)$", "^(Dark mode on|Sounds off|language French)$",
               "^(Dark mode on|Sounds off|language French)$", "^save settings$"]
-  check: "set['Dark mode'] && !set.Sounds && lang === 'French'"
+  check: "set['Dark mode'] && !set.Sounds && tongue === 'French'"
 - id: flow-shop-and-tell
   category: flow
   url: /hub.html

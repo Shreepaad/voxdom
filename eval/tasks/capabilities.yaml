@@ -64,4 +64,4 @@
   category: fields
   url: /chat.html
   request: search my chats for transcription model
-  check: "only('searched transcription model') && !voxState.sent.length"
+  check: "voxState.searched === 'transcription model' && !voxState.sent.length"
