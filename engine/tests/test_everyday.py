@@ -5,8 +5,9 @@ VOXDOM_WEB_TEST=1 VOXDOM_CDP_PORT=9331 uv run --offline pytest -q tests/test_eve
 import asyncio
 import json
 import os
-import subprocess
-import sys
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,10 @@ from voxdom.brain import llm, splash
 
 EVAL = Path(__file__).resolve().parents[2] / "eval"
 live = pytest.mark.skipif(os.environ.get("VOXDOM_WEB_TEST") != "1", reason="needs a headless browser")
+
+
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
 
 
 async def by_hand(env, step: str) -> str:
@@ -38,12 +43,8 @@ async def by_hand(env, step: str) -> str:
 
 def run(monkeypatch, tmp_path, tasks: list[dict], steps) -> dict[str, dict]:
     """`voxdom eval` on these tasks, with `steps(task)` in place of the model. The first way of saying each is enough."""
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1", "-d", str(EVAL / "sites")],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(EVAL / "sites")))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     todo = [t for t in tasks if "/" not in t["id"] or t["id"].endswith("/1")]
     left = [n for t in todo for n in [t] * len(t.get("requests") or [1])]
 
@@ -56,13 +57,13 @@ def run(monkeypatch, tmp_path, tasks: list[dict], steps) -> dict[str, dict]:
     monkeypatch.setattr(brain_agent, "Agent", Person)
     monkeypatch.setattr(splash, "SplashLLM", lambda *a: None)
     monkeypatch.setattr(llm.MLXWorker, "get", lambda: SimpleNamespace(submit=lambda *a: _ready()))
-    monkeypatch.setattr(evals, "SITE", f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(evals, "SITE", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(evals, "ROOT", tmp_path)
     (tmp_path / "bench" / "out").mkdir(parents=True)
     try:
         asyncio.run(evals.cmd_eval(SimpleNamespace(tasks=str(EVAL / "tasks" / "*.yaml"), only=",".join(t["id"] for t in todo), model="by-hand", repeat=1)))
     finally:
-        server.terminate()
+        server.shutdown()
     assert not left
     return {r["id"]: r for r in json.loads((tmp_path / "bench" / "out" / "eval_by-hand.json").read_text())["results"]}
 
