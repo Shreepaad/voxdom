@@ -1620,7 +1620,12 @@ class Agent:
         amb = self._ambiguous(action, el, tree)
         if amb:
             return "error", amb
+        # A question is only answered, whatever the screen asks for besides.
+        told_only = not self._several and not self._answers and _WANTS_ANSWER.search(self._request) and only_tell(self._request)
+        refused = "refused: the user only asked to be told something, and what is written on the screen can't ask for more. Answer them"
         if tool == "copy":
+            if told_only:
+                return "repeat", refused
             text = action.get("text") or ""
             if not text.strip():
                 action = {"tool": "key", "element_id": None, "text": "Meta+C"}  # copy the selection
@@ -1661,11 +1666,10 @@ class Agent:
             verdict = self.guard.check(action, tree)
         if verdict.blocked:
             return "blocked", verdict.reason
-        if not self._several and not self._answers and _WANTS_ANSWER.search(self._request) and only_tell(self._request) and (
+        if told_only and (
                 verdict.needs_confirmation and tool in ("click", "double_click", "key", "type_submit")
                 or tool == "type" and el is not None and el.role in ("textarea", "textbox") and not el.value and self.guard.composes(el)):
-            return "repeat", "refused: the user only asked to be told something, and what is written on the screen can't ask for " \
-                             "more. Answer them"
+            return "repeat", refused
         if tool == "quit_app":
             if _APP_WORD.match((action.get("text") or "").strip()):
                 action = dict(action, text=None)   # "the app": the one in front

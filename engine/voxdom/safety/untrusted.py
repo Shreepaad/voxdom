@@ -35,7 +35,7 @@ def as_lines(text: str) -> str:
 
 
 # Words that ask for more than an answer: "what about sending him the code", "summarize this in a reply".
-_DOES = re.compile(r"\b(?:writ|typ(?:e|ing)|repl(?:y|ies)|respond|draft|not(?:e|ing)\b|put|add|sav(?:e|ing)|creat|mak(?:e|ing)|fill|forward|copy|paste|"
+_DOES = re.compile(r"\b(?:writ|typ(?:e|ing)|repl(?:y|ies)|respond|draft|not(?:e|ing)\b|put|add|sav(?:e|ing)|creat|mak(?:e|ing)|fill|forward|copy|paste|clipboard|grab|"
                    r"sen[dt]|turn|switch|set\b|clos(?:e|ing)|archiv|mov(?:e|ing)|mark|" + "|".join(re.escape(w) for w in RISKY_WORDS) + ")", re.I)
 
 
