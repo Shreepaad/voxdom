@@ -1641,6 +1641,12 @@ class Agent:
             if sent and not another and not _AGAIN.search(self._request):
                 return "repeat", f'not sent again: step {sent} already sent this exact text (it went out, it ' \
                                  'should be in the conversation now). If that was the request, use done'
+        if tool == "key" and (action.get("text") or "").strip().lower() in ("enter", "return", "space") and not _MANY.search(self._request):
+            # Enter on a button presses it. After a click it has the focus, so this would be the same click once more.
+            f = next((e for e in getattr(tree, "elements", {}).values() if e.role == "button" and "focused" in e.states and not _steps(e)), None)
+            if f is not None and (n := self._worked.get(("click", _describe(tree, f.id), None))):
+                return "repeat", f'not repeated: Enter would press "{f.name[:40]}" again, and step {n} already did that. If that ' \
+                                 "completes the request, use done; otherwise the next part is a different control"
         key = _action_key({"action": action, "target": _describe(tree, action.get("element_id"))})
         if _screen_key(tree.text()) in self._no_effect.get(key, ()) and not self._mac_key_again(action):
             if key in self._worked:

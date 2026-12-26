@@ -157,6 +157,20 @@ def test_a_clock_is_not_a_sign_but_a_count_is():
         assert ("It may have" in llm.prompts[1]) != sure
 
 
+def test_enter_on_the_button_just_clicked_is_the_same_click_again():
+    def focused(name):
+        b = el(1, "button", name)
+        b.states = ["focused"]
+        return screen("Page: x", f'[1] button "{name}" (focused)', els=[b])
+    plain = screen("Page: x", '[1] button "Message"', els=[el(1, "button", "Message")])
+    env = FakeEnv(plain, lambda e, a: setattr(e, "tree", focused("Message")))
+    res, _, _ = go("message Omar", ["click 1\n", "why: x\nkey Enter\n"], env)
+    assert len(env.done) == 1 and "press \"Message\" again" in res.steps[1]["detail"]
+    env = FakeEnv(plain, lambda e, a: setattr(e, "tree", focused("OK")))   # another button has the focus now
+    go("message Omar", ["click 1\n", "why: x\nkey Enter\n"], env)
+    assert len(env.done) == 2
+
+
 def test_what_does_no_harm_twice_is_not_waited_for():
     env = FakeEnv(screen("Page: x", '[1] button "Refresh"', els=[el(1, "button", "Refresh")]))
     res, llm, _ = go("refresh", ["click 1\n"], env, twice=0.1)
