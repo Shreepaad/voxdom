@@ -28,7 +28,7 @@ The engine answers `{"type":"hello_ok","model":"...","speech":true}` once the mo
 | message | meaning |
 |---|---|
 | `ptt_down {context}` | push-to-talk pressed. `context = {app, bundle, pid, chrome_debug: bool}` |
-| `ptt_up {text, stt_ms, reused_live, audio_s, mic_start_ms}` | key released: run what was said (the daemon transcribes) |
+| `ptt_up {text, stt_ms, reused_live, audio_s, mic_start_ms, heard?}` | key released: run what was said (the daemon transcribes). `heard = {text, changes: [[as heard, name], ...]}`, only if names were put right: the text before that and what was changed, in order. The engine asks before a message goes to such a name. Never logged |
 | `dictation {text}` | said with Shift + the talk key: write it at the cursor. Answered with the event `dictated {ok, text, detail}` |
 | `text_command {text, context}` | a typed command: run it like a spoken one |
 | `inspector {on}` | the Inspector window is open: send the `inspect_*` events |

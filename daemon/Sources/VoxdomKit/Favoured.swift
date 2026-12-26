@@ -1,6 +1,21 @@
 import AppKit
 import FluidAudio
 
+/// What was said, and if names in it were put right, how it was heard first: that may have been someone else's name.
+public struct Heard: Sendable, Equatable {
+    public struct Change: Sendable, Equatable { let heard, name: String }
+    public var text: String
+    var first = "", changes: [Change] = []
+
+    public init(_ text: String) { self.text = text }
+    init(_ text: String, first: String, changes: [Change]) { (self.text, self.first, self.changes) = (text, first, changes) }
+
+    /// `heard` in the message to the engine; nil if nothing was changed.
+    public var message: [String: Any]? {
+        changes.isEmpty ? nil : ["text": first, "changes": changes.map { [$0.heard, $0.name] }]
+    }
+}
+
 /// Names to expect in what is said: apps, sites and those on screen, sent by the engine at key-down.
 /// Kept in memory only, never logged. The recognizer writes "Priyanta" or "Code Forces"; a second, small model
 /// (Parakeet CTC 110M) then checks in the audio whether a name from the list fits better (bench/stt/RESULTS.md).
@@ -19,10 +34,11 @@ public struct Favoured: Sendable {
     }
 
     /// What was heard, with the names in it put right.
-    public func corrected(_ heard: ASRResult, audio: [Float]) async -> String {
+    public func corrected(_ heard: ASRResult, audio: [Float]) async -> Heard {
         let timings = heard.tokenTimings ?? []
         guard session.hasCTCRescoringCandidates(text: heard.text, tokenTimings: timings),
-              let r = await session.rescore(text: heard.text, tokenTimings: timings, audioSamples: audio) else { return heard.text }
+              let r = await session.rescore(text: heard.text, tokenTimings: timings, audioSamples: audio)
+        else { return Heard(heard.text) }
         return await Self.apply(r.replacements.filter(\.shouldReplace).compactMap { c in
             c.wordRange.map { ($0, c.originalWord, c.replacementWord ?? c.originalWord) }
         }, to: heard.text)
@@ -44,10 +60,10 @@ public struct Favoured: Sendable {
 
     /// `text` with only those changes made that replace something misspelled, or the same letters written apart.
     static func apply(_ changes: [(words: Range<Int>, heard: String, name: String)], to text: String,
-                      misspelled: ([String]) async -> Set<String> = misspelled) async -> String {
+                      misspelled: ([String]) async -> Set<String> = misspelled) async -> Heard {
         var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
         let letters = { (s: String) in s.lowercased().filter { $0.isLetter || $0.isNumber } }
-        var changed = false
+        var made: [Heard.Change] = []
         for c in changes.sorted(by: { $0.words.lowerBound > $1.words.lowerBound }) {
             guard !c.words.isEmpty, c.words.upperBound <= words.count,
                   words[c.words].joined(separator: " ") == c.heard else { continue }   // counted differently
@@ -58,9 +74,9 @@ public struct Favoured: Sendable {
             }
             let end = String(c.heard.reversed().prefix { ".,?!;:".contains($0) }.reversed())
             words.replaceSubrange(c.words, with: [c.name + end])
-            changed = true
+            made.insert(.init(heard: String(c.heard.dropLast(end.count)), name: c.name), at: 0)
         }
-        return changed ? words.joined(separator: " ") : text
+        return made.isEmpty ? Heard(text) : Heard(words.joined(separator: " "), first: text, changes: made)
     }
 
     /// Those that macOS's spelling checker doesn't know. It knows common names ("Hannah", "London").

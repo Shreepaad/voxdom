@@ -16,7 +16,7 @@ final class FavouredTests: XCTestCase {
 
     func testAWordSpelledRightIsKept() async {
         func after(_ text: String, _ c: (Range<Int>, String, String)...) async -> String {
-            await Favoured.apply(c.map { (words: $0.0, heard: $0.1, name: $0.2) }, to: text)
+            await Favoured.apply(c.map { (words: $0.0, heard: $0.1, name: $0.2) }, to: text).text
         }
         var t = await after("Scroll to the bottom of the page.", (6..<7, "page.", "Paige"))
         XCTAssertEqual(t, "Scroll to the bottom of the page.")
@@ -36,10 +36,25 @@ final class FavouredTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(AppLogger.minimumLevel, .error)
     }
 
-    func testAPartialHeardWithoutTheNamesIsDropped() {
-        let r = Recording()
-        r.setPartial(count: 5, text: "Message Priyanta")
-        r.forgetPartial()
+    func testTheEngineIsToldWhatWasHeardFirst() async {
+        let both = await Favoured.apply([(words: 1..<2, heard: "Priyanta,", name: "Priyantha"), (words: 3..<5, heard: "Code Forces.", name: "Codeforces")],
+                                        to: "Message Priyanta, open Code Forces.")
+        XCTAssertEqual(both.text, "Message Priyantha, open Codeforces.")
+        XCTAssertEqual(both.message?["text"] as? String, "Message Priyanta, open Code Forces.")
+        XCTAssertEqual(both.message?["changes"] as? [[String]], [["Priyanta", "Priyantha"], ["Code Forces", "Codeforces"]])
+        XCTAssertNil(Heard("Message Omar").message)
+        let same = await Favoured.apply([(words: 1..<2, heard: "Hannah", name: "Anna")], to: "Call Hannah")
+        XCTAssertNil(same.message)
+    }
+
+    func testTheNamesMessageDropsWhatWasHeardWithoutThem() async {
+        let r = Recording(), t = Transcriber()
+        r.setPartial(count: 5, Heard("Message Priyanta"))
+        for m in [["type": "names"], ["names": [String]()], ["names": 3]] as [[String: Any]] {
+            await t.favour(message: m, for: r)
+            XCTAssertEqual(r.latestPartial()?.heard.text, "Message Priyanta")
+        }
+        await t.favour(message: ["type": "names", "names": ["Priyantha Perera"]], for: r)
         XCTAssertNil(r.latestPartial())
     }
 
@@ -56,7 +71,8 @@ final class FavouredTests: XCTestCase {
         let before = await t.transcribe(samples)
         try await t.loadNames()
         await t.favour(["Priyantha Perera"])
-        let with = await t.transcribe(samples)
+        let heard = await t.hear(samples), with = heard.text
+        XCTAssertEqual(heard.first, before)
         await t.favour([])
         let after = await t.transcribe(samples)
         XCTAssertFalse(before.contains("Priyantha"))

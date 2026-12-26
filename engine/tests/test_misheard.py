@@ -9,7 +9,7 @@ from voxdom.brain import prompt
 from voxdom.brain.agent import Agent
 from voxdom.brain.memory import Memory
 from voxdom.brain.sites import SEARCH
-from voxdom.brain.soundalike import expected, misheard
+from voxdom.brain.soundalike import expected, misheard, put_right, surely_right
 
 APPS = ["App Store", "Brave Browser", "Calendar", "Discord", "Docker", "Finder", "Google Chrome", "Google Drive", "Kalshi", "Mail",
         "Notes", "Notion", "Obsidian", "Photos", "Slack", "Spotify", "System Settings", "Telegram", "Terminal", "Xcode"]
@@ -185,3 +185,98 @@ def test_the_recognizer_is_told_the_names_on_screen_apps_and_sites():
     names = expected(["Priyantha Devar, see you at 5, 3:41 PM", "search messages", "Pages on lichess.org", "Slack"], ["Slack", "Notion"], ["arxiv"])
     assert names == ["Slack", "Notion", "arxiv", "Priyantha Devar", "PM", "Pages", "lichess.org"]
     assert len(expected([f"Person Number{i}" for i in range(2000)])) == 500
+
+
+# --- names the recognizer itself put right (Favoured in the app)
+
+@pytest.mark.parametrize("heard, changes, request_, doubtful", [
+    ("open Code Forces", [("Code Forces", "Codeforces")], "open Codeforces", []),                    # the same letters
+    ("open Obsidien", [("Obsidien", "Obsidian")], "open Obsidian", []),                              # an app
+    ("go to Vicus.org", [("Vicus.org", "lichess.org")], "go to lichess.org", []),                    # a site
+    ("message Alena hi", [("Alena", "Elena")], "message Alena hi", [("Alena", "Elena")]),            # maybe someone else
+    ("in Obsidien ask Alena", [("Obsidien", "Obsidian"), ("Alena", "Elena")], "in Obsidian ask Alena", [("Alena", "Elena")]),
+])
+def test_only_a_name_that_may_be_someone_else_is_in_doubt(heard, changes, request_, doubtful):
+    assert surely_right(heard, changes, APPS, list(SEARCH)) == (request_, doubtful)
+
+
+def test_changes_are_made_where_they_were_heard():
+    assert put_right("tell Ana that Ana is late", [("Ana", "Anna")]) == "tell Anna that Ana is late"
+
+
+PEOPLE_HERE = screen("App: Messages", '[1] button "Elena Marsh"', '[2] button "Omar Reyes"',
+                     els=[el(1, "button", "Elena Marsh"), el(2, "button", "Omar Reyes")])
+
+
+class Talk:
+    """Several requests in a row to one agent, as in the app."""
+
+    def __init__(self, env):
+        self.env, self.memory, self.asked = env, Memory(), []
+        self.agent = Agent(None, worker=Worker())
+
+    def say(self, request, outputs=(), doubtful=()):
+        async def confirm(reason):
+            self.asked.append(reason)
+            return True
+        self.agent.llm = llm = Asked(list(outputs))
+        res = asyncio.run(self.agent.run(request, self.env, memory=self.memory.text(), confirm=confirm, doubtful=doubtful))
+        self.memory.remember(request, res.status, res.did, res.speech)
+        return res, llm
+
+
+@pytest.mark.parametrize("request_", ["message Trelina hello", "open Messages and send hello to Trelina", "call Trelina", "tell Trelina I'm late"])
+def test_a_message_to_a_corrected_name_waits_for_the_yes(request_):
+    t = Talk(FakeEnv(PEOPLE_HERE))
+    res, llm = t.say(request_, doubtful=[("Trelina", "Elena")])   # sounds too different for misheard()
+    assert (res.status, res.speech) == ("ask_user", "Did you mean Elena?") and not t.env.done and not llm.prompts
+    _, llm = t.say("yes", ["click 1\n", "why: x\ndone\n"])
+    assert f"Request: {request_.replace('Trelina', 'Elena')}" in llm.prompts[0] and t.env.done[0]["element_id"] == 1
+
+
+def test_a_wrong_correction_is_answered_with_the_right_name():
+    t = Talk(FakeEnv(PEOPLE_HERE))
+    t.say("message Trelina hello", doubtful=[("Trelina", "Elena")])
+    _, llm = t.say("no, Omar", ["click 2\n", "why: x\ndone\n"])
+    assert "Request: no, Omar" in llm.prompts[0] and t.env.done[0]["element_id"] == 2
+    t = Talk(FakeEnv(PEOPLE_HERE))
+    t.say("message Trelina hello", doubtful=[("Trelina", "Elena")])
+    assert t.say("no")[0].status == "answer"
+    _, llm = t.say("message Trelina hello", ["ask_user: Who?\n", "why: x\nask_user: Who?\n"], doubtful=[("Trelina", "Elena")])
+    assert "Request: message Trelina hello" in llm.prompts[0] and "Elena" not in llm.prompts[0].split("Request:")[1]
+
+
+def test_two_names_are_one_question():
+    t = Talk(FakeEnv(PEOPLE_HERE))
+    res, _ = t.say("message Trelina and Omer hi", doubtful=[("Trelina", "Elena"), ("Omer", "Omar")])
+    assert res.speech == "Did you mean Elena and Omar?"
+    _, llm = t.say("yes", ["click 1\n", "why: x\ndone\n"])
+    assert "Request: message Elena and Omar hi" in llm.prompts[0]
+
+
+@pytest.mark.parametrize("request_, doubtful, asked", [
+    ("switch to the Codifors tab", [("Codifors", "Codeforces")], "switch to the Codeforces tab"),
+    ("find the last message from Trelina", [("Trelina", "Elena")], "find the last message from Elena"),
+    ("open my chat with Trelina", [("Trelina", "Elena")], "open my chat with Elena"),
+])
+def test_anything_but_a_message_goes_on_and_the_model_knows_what_was_heard(request_, doubtful, asked):
+    t = Talk(FakeEnv(PEOPLE_HERE))
+    _, llm = t.say(request_, ["click 1\n", "why: x\ndone\n"], doubtful)
+    assert f"Request: {asked}" in llm.prompts[0] and not t.asked
+    assert f'heard "{doubtful[0][0]}", which sounds like "{doubtful[0][1]}"' in llm.prompts[0]
+
+
+def chat_with(who, field):
+    return screen(f'App: Pigeon | Window: "{who}"', f'[1] textbox "{field}"', els=[el(1, "textbox", field)])
+
+
+@pytest.mark.parametrize("field, before", [("Say something", []),     # the safety check doesn't see that this sends
+                                           ("Message", ['press Enter in "Message" (may send)'])])
+def test_a_message_it_didnt_see_coming_names_who_it_goes_to(field, before):
+    said, does = "open a chat with Trelina and say hi", ['type_submit 1 "hi"\n', "why: x\ndone\n"]
+    t = Talk(FakeEnv(chat_with("Elena Marsh", field)))
+    t.say(said, does, [("Trelina", "Elena")])
+    assert t.asked == ['send this to Elena (I heard "Trelina")'] and len(t.env.done) == 1
+    t = Talk(FakeEnv(chat_with("Elena Marsh", field)))
+    t.say(said.replace("Trelina", "Elena"), does)    # heard right: as before
+    assert t.asked == before and len(t.env.done) == 1

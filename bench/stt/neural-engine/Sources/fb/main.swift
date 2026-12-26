@@ -63,7 +63,7 @@ if let j = args.firstIndex(of: "--jobs") {
         t = Date()
         let r = try await hear(audio)
         var text = r.text
-        if let favoured { text = await favoured.corrected(r, audio: audio) }
+        if let favoured { text = await favoured.corrected(r, audio: audio).text }
         if let session, let better = await session.rescore(text: text, tokenTimings: r.tokenTimings ?? [], audioSamples: audio) {
             text = better.text
         }

@@ -58,23 +58,34 @@ public actor Transcriber {
         if this == lists { favoured = f }   // the key may have gone down again meanwhile
     }
 
-    /// 16 kHz mono samples in [-1, 1]. Returns "" unless someone actually spoke.
-    public func transcribe(_ samples: [Float]) async -> String {
-        guard samples.count >= 1600, SpeechGate.hasSpeech(samples) else { return "" }
-        let text = await run(samples, favoured)
-        return SpeechGate.isFiller(text) ? "" : text
+    /// The engine's `names` message: what was on screen when the key went down, for what is being recorded.
+    public func favour(message: [String: Any], for recording: Recording) async {
+        guard let names = message["names"] as? [String], !names.isEmpty else { return }
+        await favour(names)
+        recording.forgetPartial()   // heard without them
     }
 
-    private func run(_ samples: [Float], _ favoured: Favoured? = nil) async -> String {
-        guard let asr else { return "" }
+    /// 16 kHz mono samples in [-1, 1]. Returns "" unless someone actually spoke.
+    public func transcribe(_ samples: [Float]) async -> String { await hear(samples).text }
+
+    /// The same, with how it was heard before names were put right.
+    public func hear(_ samples: [Float]) async -> Heard {
+        guard samples.count >= 1600, SpeechGate.hasSpeech(samples) else { return Heard("") }
+        let heard = await run(samples, favoured)
+        return SpeechGate.isFiller(heard.text) ? Heard("") : heard
+    }
+
+    private func run(_ samples: [Float], _ favoured: Favoured? = nil) async -> Heard {
+        guard let asr else { return Heard("") }
         var audio = samples
         let need = ASRConstants.minimumRequiredSamples(forSampleRate: 16000)
         if audio.count < need { audio += [Float](repeating: 0, count: need - audio.count) }
         var state = TdtDecoderState.make(decoderLayers: layers)
         // .english keeps the multilingual model to Latin letters (it once wrote English as Cyrillic).
-        guard let r = try? await asr.transcribe(audio, decoderState: &state, language: .english) else { return "" }
-        let text = await favoured?.corrected(r, audio: audio) ?? r.text
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let r = try? await asr.transcribe(audio, decoderState: &state, language: .english) else { return Heard("") }
+        var heard = await favoured?.corrected(r, audio: audio) ?? Heard(r.text)
+        heard.text = heard.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return heard
     }
 }
 
@@ -82,7 +93,7 @@ public actor Transcriber {
 public final class Recording: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
-    private var partial: (count: Int, text: String)?
+    private var partial: (count: Int, heard: Heard)?
 
     public init() {}
 
@@ -101,8 +112,8 @@ public final class Recording: @unchecked Sendable {
 
     public func snapshot() -> [Float] { lock.withLock { samples } }
     public func forgetPartial() { lock.withLock { partial = nil } }
-    public func setPartial(count: Int, text: String) { lock.withLock { partial = (count, text) } }
-    public func latestPartial() -> (count: Int, text: String)? { lock.withLock { partial } }
+    public func setPartial(count: Int, _ heard: Heard) { lock.withLock { partial = (count, heard) } }
+    public func latestPartial() -> (count: Int, heard: Heard)? { lock.withLock { partial } }
 }
 
 /// Cheap checks around the model, the same ones the engine used (voxdom/speech/stt.py).

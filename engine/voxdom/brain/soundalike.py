@@ -152,7 +152,7 @@ _KIND = r"(?P<kind> (?:app|application|browser|website|site)| dot com)?"
 _OPEN_IT = re.compile(_START + r"(?:open|launch|start|bring up|pull up|(?:go|switch|take me)(?: back| over)? (?:in)?to|"
                       r"(?P<ends>quit|close|exit))(?: up)?(?P<the> the| my)? (?P<name>[\w'’]+(?: [\w'’]+){0,3}?)" + _KIND + _END, re.I)
 _SEARCH_IT = re.compile(_START + r"search (?P<name>[\w'’]+(?: [\w'’]+){0,2}?) for\b", re.I)
-_WRITE_TO = re.compile(_START + r"(?:(?:message|text|call|e-?mail|dm|ping|tell|ask|reply to|write to|facetime|"
+WRITE_TO = re.compile(_START + r"(?:(?:message|text|call|e-?mail|dm|ping|tell|ask|reply to|write to|facetime|"
                        r"(?:send|write) an? (?:message|text|e-?mail|dm) to)) (?P<name>[\w'’]+(?: [\w'’]+)?)", re.I)
 # Words that point at something instead of naming it.
 _POINTS = re.compile(r"\b(an?|the|it|my|your|his|her|him|their|them|our|us|me|you|to|of|in|on|at|from|with|about|for|this|these|"
@@ -183,6 +183,10 @@ def _first_names() -> frozenset[str]:
         return frozenset()
 
 
+def _letters(text: str) -> str:
+    return re.sub(r"[\W_]", "", text.lower())
+
+
 def _join(text: str) -> str:
     return "".join(_tokens(text)).lower()
 
@@ -211,9 +215,28 @@ def _things(names: list[str]) -> dict[str, list[str]]:
             for n in names if (t := _tokens(n))}
 
 
+def put_right(heard: str, changes: list[tuple[str, str]]) -> str:
+    """What was heard, with names in it replaced: (as heard, the name), in the order they were said."""
+    out, rest = "", heard
+    for was, name in changes:
+        before, found, after = rest.partition(was)
+        if found:
+            out, rest = out + before + name, after
+    return out + rest
+
+
+def surely_right(heard: str, changes: list[tuple[str, str]], apps: list[str], sites: list[str]) -> tuple[str, list]:
+    """The request with the recognizer's changes that need no second look: the same letters ("Code Forces"), an app or a site.
+    And the others: it may have been someone else's name."""
+    known = {x for shorts in _things([*apps, *sites]).values() for x in shorts}
+    fine = lambda was, name: _letters(was) == _letters(name) or _join(name) in known or bool(_SITE.fullmatch(name.lower()))
+    # A doubtful one stays as it was heard, and keeps its place.
+    return put_right(heard, [(w, n if fine(w, n) else w) for w, n in changes]), [(w, n) for w, n in changes if not fine(w, n)]
+
+
 def misheard(request: str, screen: list[str], apps: list[str] = (), sites: list[str] = ()) -> Misheard | None:
     """The app, site or person that was meant where the request names one that isn't there."""
-    person = _WRITE_TO.match(request)
+    person = WRITE_TO.match(request)
     m = person or _SEARCH_IT.match(request) or _OPEN_IT.match(request)
     if not m:
         return None

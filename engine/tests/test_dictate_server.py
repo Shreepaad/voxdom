@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from test_agent_loop import FakeEnv, FakeLLM, Worker, el, screen
+from voxdom.brain import agent as agent_module
 from voxdom.brain.agent import Agent
 from voxdom.brain.notes import Notes
 from voxdom.ipc import server
@@ -218,6 +219,32 @@ def test_the_app_alone_gets_the_names_on_screen(tmp_path, caplog, fails):
     names = got[0]["names"]
     assert got[0]["type"] == "names" and {"Thandiwe Okoro", "Priyantha Devar", "leetcode"} <= set(names)
     assert not any("names" in e for e in sent) and "Thandiwe" not in caplog.text
+
+
+def test_a_name_the_app_put_in_is_asked_about_and_not_saved(tmp_path, caplog, monkeypatch):
+    caplog.set_level("DEBUG")
+    monkeypatch.setattr(agent_module, "LOG_DIR", tmp_path)
+    eng, sent = engine(tmp_path, ["done\nsay: ok"] * 2)
+    env = FakeEnv(screen("App: Messages", '[1] button "Elena Marsh"', els=[el(1, "button", "Elena Marsh")]))
+    async def make_env(context, target="auto"): return env
+    async def selection(): return ""
+    eng._env, env.read_selection, eng.llm.prefill_screen = make_env, selection, lambda *a, **k: None
+    changed = {"text": "message Trelina hi", "changes": [["Trelina", "Elena"]]}
+
+    async def go(**up):
+        await eng._ptt_down({})
+        await eng._ptt_up({"text": "message Elena hi", **up})
+        await eng.task
+        return [e for e in sent if e["type"] == "agent_done"][-1:], eng.memory.last
+
+    _, last = asyncio.run(go(heard=changed))
+    assert (last["request"], last["said"]) == ("message Trelina hi", "Did you mean Elena?") and not eng.llm.prompts
+    logs = "".join(p.read_text() for p in tmp_path.glob("traces-*.jsonl"))
+    assert "Trelina" in logs and "Elena" not in logs + caplog.text      # it's from the screen
+    eng, sent = engine(tmp_path, ["done\nsay: ok"] * 2)                  # an older app, and one that sends nonsense
+    eng._env, eng.llm.prefill_screen = make_env, lambda *a, **k: None
+    for up in ({}, {"heard": None}, {"heard": {"text": "x", "changes": [["a"]]}}):
+        assert asyncio.run(go(**up))[1]["request"] == "message Elena hi"
 
 
 def test_nothing_said_or_shown_reaches_the_logs(tmp_path, caplog):
