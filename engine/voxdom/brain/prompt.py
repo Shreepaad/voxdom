@@ -452,7 +452,7 @@ def which_tabs(request: str, memory: str | None, titles: list[str]) -> list[dict
 
 EARLIER = "Earlier in this conversation (oldest first):"
 CHECKPOINT = "Steps so far"  # the model state is saved just before this line (after the screen)
-LONG_STEPS = 2000   # characters
+LONG_STEPS = 800   # characters
 _STABLE_TOP = ("App: ", "Menus: ", "Shortcuts: ", "Every element also has actions: ", "Page: ", "Tabs: ")
 
 
@@ -471,7 +471,7 @@ def checkpoints(text: str) -> list[int]:
     # screen is read ahead before the request is filled in, so the state has to be saved before both.
     talk = text.rfind("\n" + EARLIER, max(scr, 0), end)
     points = [end] if talk < 0 else [talk + 1, end]
-    # The next step has the same long text it read, if the screen stays (1.7 s to read again).
+    # The next step has the same ones before its own, if the screen stays: a page it read took 4 s again every time.
     today = text.rfind("\nToday: ", end)
     now = text.rfind("\nScreen now: ", end, max(today, end))
     if today - end > LONG_STEPS:

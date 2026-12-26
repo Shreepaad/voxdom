@@ -221,7 +221,7 @@ def test_a_long_text_it_read_is_kept_for_the_next_step(model):
     from voxdom.brain import prompt
     m, seen, _ = model
     step = lambda n: {"action": {"tool": "read"}, "detail": "word " * n, "result": "ok"}
-    for n, points in ((50, 1), (600, 2)):
+    for n, points in ((50, 1), (400, 2)):
         text = prompt.user_message("sum it up", 'Page: "Paper"\n[1] link', [step(n)])
         marks = prompt.checkpoints(text)
         assert len(marks) == points + 1
