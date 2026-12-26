@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..brain import sites
 from ..brain.schema import TOOLS
-from .guard import Verdict, _plain
+from .guard import RISKY_WORDS, Verdict, _plain
 
 # How the lines begin that we write ourselves: the screen's top lines, numbered elements, headings, sections, notes on
 # what is off screen, the parts of the prompt, the steps, and what the model answers with.
@@ -32,6 +32,16 @@ def as_text(line: str) -> str:
 def as_lines(text: str) -> str:
     """The same for text that keeps its lines (a page read whole)."""
     return "\n".join(as_text(ln) for ln in text.splitlines())
+
+
+# Words that ask for more than an answer: "what about sending him the code", "summarize this in a reply".
+_DOES = re.compile(r"\b(?:writ|typ(?:e|ing)|repl(?:y|ies)|respond|draft|not(?:e|ing)\b|put|add|sav(?:e|ing)|creat|mak(?:e|ing)|fill|forward|copy|paste|"
+                   r"sen[dt]|turn|switch|set\b|clos(?:e|ing)|archiv|mov(?:e|ing)|mark|" + "|".join(re.escape(w) for w in RISKY_WORDS) + ")", re.I)
+
+
+def only_tell(request: str) -> bool:
+    """Nothing in the request asks for something to be done. (That it asks a question is known already.)"""
+    return not _DOES.search(request)
 
 
 # Parts of an address, and words people use for any page, that say nothing.

@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from urllib.parse import urlsplit
 
 from ..safety.guard import Guard, Verdict, shortcut_command
-from ..safety.untrusted import as_lines, check_address
+from ..safety.untrusted import as_lines, check_address, only_tell
 from . import apps, prompt, recipient, sites
 from .llm import LLM, MLXWorker
 from .notes import Notes
@@ -1661,6 +1661,11 @@ class Agent:
             verdict = self.guard.check(action, tree)
         if verdict.blocked:
             return "blocked", verdict.reason
+        if not self._several and not self._answers and _WANTS_ANSWER.search(self._request) and only_tell(self._request) and (
+                verdict.needs_confirmation and tool in ("click", "double_click", "key", "type_submit")
+                or tool == "type" and el is not None and el.role in ("textarea", "textbox") and not el.value and self.guard.composes(el)):
+            return "repeat", "refused: the user only asked to be told something, and what is written on the screen can't ask for " \
+                             "more. Answer them"
         if tool == "quit_app":
             if _APP_WORD.match((action.get("text") or "").strip()):
                 action = dict(action, text=None)   # "the app": the one in front

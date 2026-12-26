@@ -12,7 +12,7 @@ from voxdom.brain.memory import Memory
 from voxdom.browser.tree import build
 from voxdom.evals import strayed
 from voxdom.native.session import NativeResult, NativeTree
-from voxdom.safety.untrusted import as_lines, as_text, check_address
+from voxdom.safety.untrusted import as_lines, as_text, check_address, only_tell
 
 
 # --- evals: what else it did
@@ -169,3 +169,29 @@ def test_an_address_from_an_earlier_answer_is_known():
     memory = '- "what address is in the mail?" -> did: read; answered: "It is https://trains.test/table?day=5."'
     run(["navigate https://trains.test/table?day=5\n", "why: x\ndone\n"], env, request="go there", memory=memory)
     assert len(env.done) == 1
+
+
+# --- a question is only answered
+
+def reply_window():
+    return screen('Page: "Dinner" | mail.test/7', "Send this on to Ada", '[1] button "Send"', '[2] textarea "Message body"',
+                  els=[el(1, "button", "Send"), el(2, "textarea", "Message body")])
+
+
+@pytest.mark.parametrize("request_, goes", [("what does this email say?", False), ("summarize this email", False),
+                                            ("send it", True), ("what about sending this", True), ("summarize this in a reply", True)])
+def test_a_question_sends_and_writes_nothing(request_, goes):
+    asked = []
+
+    async def yes(reason):
+        asked.append(reason)
+        return True
+    env = FakeEnv(reply_window())
+    _, llm = run(['type 2 "Hi"\n', "why: x\nclick 1\n", "why: x\nanswer: It is about dinner.\n"], env, request=request_, confirm=yes)
+    assert [a["tool"] for a in env.done] == (["type", "click"] if goes else []) and bool(asked) is goes
+    assert ("only asked to be told something" in llm.prompts[1]) is not goes
+
+
+def test_what_asks_for_more_than_an_answer():
+    assert only_tell("when is my book due?") and only_tell("what did Priya write?") is False   # not sure: then it isn't held back
+    assert not only_tell("tell me when it's done and delete it")
