@@ -418,6 +418,15 @@ def enough_question(request: str, steps: list[str], left: bool = False) -> list[
               "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no.")}]
 
 
+def last_part_question(request: str, steps: list[str], part: str) -> list[dict]:
+    """Whether the end of a longer request was done too. Of 16 made-up cases this told all (unfinished 0.14 at most,
+    finished 0.73 at least); enough_question took "opened the notes" for "make a new note" (0.89)."""
+    return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'
+             + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
+             f'\nThe last part of what the user asked for is: "{part}". Do these steps show that this part itself was '
+             "done, not only that the place for it was opened? Answer yes or no."}]
+
+
 def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
     """Would using that again do a part twice? Going back to a page or list for the next part doesn't."""
     return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'

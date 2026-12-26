@@ -163,7 +163,7 @@ class Careful(FakeLLM):
         return self.kind, self.sure
 
     def yes(self, messages, checkpoint_before=None):
-        if checkpoint_before:       # is the screen finished?
+        if checkpoint_before or "last part of what" in messages[-1]["content"]:   # is the screen, or that part, finished?
             return 1.0
         if not self.prompts:        # asked before the first step
             return self.wrong

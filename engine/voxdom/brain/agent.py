@@ -775,9 +775,23 @@ class Agent:
         p = await asyncio.wrap_future(self.worker.submit(
             self.llm.yes, prompt.enough_question(self._answers or self._request, steps, left)))
         self._enough = 1 - p if left else p
+        if self._enough > ENOUGH and await self._part_left(steps):
+            self._enough = 0.0
+            return False
         # After "no, the other one" it's never as sure: what was said is also about the one before.
         picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
         return self._enough > (NOT_AGAIN if picked else ENOUGH)
+
+    async def _part_left(self, steps: list[str] | None = None) -> str:
+        """The last part of a request with several, if it isn't done: the one that gets left out."""
+        part = _last_part(self._request) if self._several and not self._answers else ""
+        steps = steps or [prompt.format_step(h, h.get("sent") or "") for h in self._history_ref
+                          if h["result"].startswith("ok") and h["action"]["tool"] not in _LOOKS]
+        if not part or not steps or not hasattr(self.llm, "choose"):
+            return ""
+        p = await asyncio.wrap_future(self.worker.submit(
+            self.llm.yes, prompt.last_part_question(self._request, steps, part)))
+        return part if p < PART_LEFT else ""
 
     def _may_be_done(self, history) -> bool:
         """Whether "I'm stuck" may turn out to be "it's done": not for a question (it needs its answer),
@@ -1167,7 +1181,10 @@ class Agent:
             stats2.marks["rewritten" if again else "reasoning_cut"] = True
             return cut[len(prefix):] + "\n" + out2, stats2, final, act_task, speech
         if ending:
-            if not await self._finished(msgs):
+            if "part" not in self._held_before and not _WANTS_ANSWER.search(self._request) and (part := await self._part_left()):
+                self._held_before.add("part")
+                self._held, speak = f'this part of the request isn\'t done yet: "{part}"', False
+            elif not await self._finished(msgs):
                 self._held, speak = "the screen doesn't show that everything in the request has happened", False
             elif speak or self._not_all():
                 speech_parts, speak = [self._not_all() or "".join(speech_parts)], True
@@ -1803,6 +1820,7 @@ SURELY_NOT = 0.1
 _MAY_PASS = re.compile(r"\btimed?[- ]?out|\bbusy\b|\bin front of it\b|\bfailed\b|\bcould(?:n't| not)\b|^stopped|\bnot visible\b|\bno position\b", re.I)
 MAX_IDLE = 6        # steps in a row that led to nothing new, before it must say what it couldn't do
 ENOUGH = 0.75       # sure that what it did is all that was asked: stop
+PART_LEFT = 0.4     # less sure than this that the last part of a request is done: it isn't
 NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
 MAX_TRIES = 3       # that did nothing, before it must say it can't
 SURELY_DONE = 0.7   # before "I'm stuck" is replaced by "That's done"
@@ -2002,6 +2020,18 @@ _STOP = {"the", "a", "an", "to", "and", "or", "of", "in", "on", "for", "with", "
 
 # The request may have more than one part.
 _SEVERAL = re.compile(r"\b(and|then|after|also|or|if|compare)\b|[,;]|[.!?]\s+\w", re.I)
+_JOINS = re.compile(r",?\s+(?:and then|and after that|after that|then|and)\s+|[,;]\s+|[.!?]\s+", re.I)
+_LEAD_IN = re.compile(r"^\W*(?:(?:no|nope|yes|yeah|ok|okay|hey|hi|so|well|now|um|uh|please|sorry|wait|actually)\b\W*)+", re.I)
+_POLITE = re.compile(r"\W*\b(?:please|thanks|thank you|for me)\W*$", re.I)
+
+
+def _last_part(request: str) -> str:
+    """What comes last in a request with several parts. "" if it's only for some case ("or Slate if it's sold out")."""
+    parts = _JOINS.split(_LEAD_IN.sub("", _POLITE.sub("", request.strip(" .!?"))))
+    last = parts[-1].strip()
+    return last if len(parts) > 1 and _words(last) and not re.search(r"\b(?:or|if|unless|but|before|after|when)\b", last, re.I) else ""
+
+
 # Asks for words to be written to someone or somewhere ("text" and the like only before a name).
 _WRITES = re.compile(r"\b(?:[Tt]ell|[Aa]sk|[Ww]rite|[Tt]ype)\b|\b(?:[Mm]essage|[Tt]ext|[Ee]mail) (?=[A-Z])")
 _AGAIN = re.compile(r"\b(again|twice|times|repeat|resend|another)\b", re.I)

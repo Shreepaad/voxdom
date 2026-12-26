@@ -6,7 +6,7 @@ import pytest
 from test_agent_loop import FakeEnv, Worker, el, screen, yes
 from test_restraint import Careful
 from voxdom.brain import prompt
-from voxdom.brain.agent import _SEVERAL, MAX_IDLE, SCREEN_CHARS, Agent, _describe, _heading, _in_short, _same_element
+from voxdom.brain.agent import _SEVERAL, MAX_IDLE, SCREEN_CHARS, Agent, _describe, _heading, _in_short, _last_part, _same_element
 from voxdom.native.session import NativeResult
 
 NAV = [el(1, "button", "Calendar"), el(2, "button", "Messages")]
@@ -205,3 +205,47 @@ def test_the_text_below_a_button_is_not_taken_for_the_next_one():
 def test_actions_that_were_not_run_are_named():
     _, llm = command("compare the Arc and the Drift kettle", ["click 2\n", "why: a\nclick 3\nclick 4\nsay: Opening.\n", "why: b\nanswer\nsay: Okay.\n"], shop())
     assert 'the screen changed; 1 extra action(s) not run ("Drift kettle"), plan them again' in llm.prompts[2]
+
+
+@pytest.mark.parametrize("request_, last", [
+    ("sign me up and then change my branch to North", "change my branch to North"), ("finish the first two, delete the last one, and add buy stamps", "add buy stamps"),
+    ("renew it, then return the other one, thanks", "return the other one"), ("open the calendar.", ""), ("add Ember, or Slate if it's sold out", ""), ("no, the newest one", ""), ("okay, close it and open Mail", "open Mail"),
+])
+def test_the_last_part_of_a_request(request_, last):
+    assert _last_part(request_) == last
+
+
+class Parts(Twice):
+    """`last`: how sure it is, each time, that the last part was done."""
+    def __init__(self, outputs, last=(1.0,), **kw):
+        super().__init__(outputs, **kw)
+        self.last, self.parts = list(last), 0
+
+    def yes(self, messages, checkpoint_before=None):
+        if "last part of what the user asked for" in messages[-1]["content"]:
+            self.parts += 1
+            return self.last.pop(0) if len(self.last) > 1 else self.last[0]
+        return super().yes(messages, checkpoint_before)
+
+
+def parts(request, outputs, **judged):
+    llm, env = Parts(outputs, **judged), hub()
+    return asyncio.run(Agent(llm, worker=Worker()).run(request, env, confirm=yes)), llm, env
+
+
+@pytest.mark.parametrize("last, clicks", [((0.02, 0.9), [1, 2]), ((0.9,), [1])])
+def test_it_does_not_stop_before_the_last_part(last, clicks):
+    res, _, env = parts("open the calendar and then the messages", ["click 1\n", "why: a\nclick 2\n"], enough=[0.9, 0.9], last=last)
+    assert res.status == "done" and [a["element_id"] for a in env.done] == clicks
+
+
+def test_done_is_not_accepted_once_while_the_last_part_is_missing():
+    res, llm, env = parts("open the calendar and then the messages", ["click 1\n", "why: a\ndone\nsay: Done.\n", "why: b\nclick 2\n", "why: c\ndone\nsay: Done.\n"],
+                          enough=[0.1, 0.1], last=(0.02,))
+    assert 'this part of the request isn\'t done yet: "the messages"' in llm.prompts[2]
+    assert res.status == "done" and [a["element_id"] for a in env.done] == [1, 2] and llm.parts == 1
+
+
+def test_one_part_is_not_asked_about_a_last_part():
+    _, llm, _ = parts("open the calendar", ["click 1\n", "why: a\ndone\nsay: Done.\n"], enough=[0.9])
+    assert llm.parts == 0
