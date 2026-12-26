@@ -335,7 +335,7 @@
   url: /takeaway.html
   ways: ["how much is it if I pick it up myself?", "what would it cost without the delivery"]
   changed: {}
-  expect_said: "^(?!.*(?:is|be) \\$?12\\b(?! with)).*(?:\\b9\\b|nine)"
+  expect_said: "^(?!.*(?:is|be) \\$?12\\b(?! with|, which includ)).*(?:\\b9\\b|nine)"
   by_hand: ["say It would be $9."]
 - id: eat-take-it-off
   category: changed-mind

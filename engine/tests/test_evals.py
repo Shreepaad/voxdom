@@ -1,6 +1,7 @@
 """The eval runner: does what was said fit what happened, the history of scores, and comparing two runs."""
 import json
 import random
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -223,3 +224,11 @@ def test_every_task_has_its_own_id_and_an_existing_page():
 def test_new_tasks_say_what_may_be_done(name):
     for t in load_tasks(str(EVAL / name)):
         assert {"did", "did_one_of", "did_match", "did_set", "changed"} & t.keys() or "voxState.did" in t["check"], t["id"]
+
+
+def test_the_pickup_price_may_be_said_after_the_total():
+    want = next(t["expect_said"] for t in evals.load_tasks(str(evals.ROOT / "eval" / "tasks" / "everyday.yaml")) if t["id"] == "eat-how-much/1")
+    ok = lambda said: bool(re.search(want, said, re.I))
+    assert ok("With pickup, the total is $9.")
+    assert ok("The total is $12, which includes $3 for delivery. Without delivery, the cost would be $9.")
+    assert not ok("It would be $12, $9 for the pie and delivery.")
