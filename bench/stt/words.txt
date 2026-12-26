@@ -1,0 +1,220 @@
+Inbox
+Drafts
+Sent
+Archive
+Compose
+Reply
+Forward
+Settings
+Downloads
+Documents
+Desktop
+Applications
+New Tab
+Bookmarks
+History
+Share
+Search
+Home
+Profile
+Sign out
+Notifications
+Messages
+Calls
+Contacts
+Library
+Playlists
+Subscriptions
+Trending
+Explore
+Checkout
+Orders
+Wishlist
+Pull requests
+Issues
+Actions
+Projects
+Wiki
+Insights
+Releases
+Commits
+Branches
+Dashboard
+Reports
+Billing
+Members
+Teams
+Calendar
+Reminders
+Notes
+Photos
+Omar Reyes
+Priya Shah
+Grace Hopper
+Tomasz Zielinski
+Ayesha Rahman
+Lucia Ferrante
+Dmitri Volkov
+Hyejin Park
+Mateo Quintana
+Freya Lindqvist
+Kwame Boateng
+Leilani Kahale
+Rafael Monteiro
+Aoife Brennan
+Viktor Novak
+Yuki Tanaka
+Zainab Hussein
+Emeka Okafor
+Ingrid Solberg
+Camille Rousseau
+Arjun Mehta
+Noor Haddad
+Pavel Dvorak
+Sakura Ito
+Tariq Aziz
+Ulrike Vogel
+Wanjiru Kamau
+Ximena Torres
+Yannick Dubois
+Zoltan Kovacs
+Beatriz Alves
+Chidi Eze
+Dagny Holm
+Eszter Nagy
+Farouk Saleh
+Giulia Conti
+Henrik Dahl
+Imani Walker
+Jelena Petrovic
+Keanu Palakiko
+Finder
+Safari
+Google Chrome
+Firefox
+Mail
+Music
+Podcasts
+Preview
+TextEdit
+Terminal
+Xcode
+Visual Studio Code
+Sublime Text
+PyCharm
+Docker
+Postman
+TablePlus
+Discord
+Telegram
+WhatsApp
+Zoom
+Loom
+Miro
+Canva
+Affinity Designer
+Lightroom
+DaVinci Resolve
+Final Cut Pro
+Logic Pro
+GarageBand
+Ableton Live
+VLC
+IINA
+Handbrake
+Transmission
+Steam
+Minecraft
+Anki
+Calibre
+Scrivener
+Ulysses
+Bear
+Things
+Fantastical
+Alfred
+Rectangle
+Bartender
+Tailscale
+Bitwarden
+Keynote
+github.com
+youtube.com
+netflix.com
+nytimes.com
+theverge.com
+stackoverflow.com
+medium.com
+substack.com
+dribbble.com
+behance.net
+producthunt.com
+craigslist.org
+ebay.com
+walmart.com
+ikea.com
+airbnb.com
+booking.com
+strava.com
+allrecipes.com
+imdb.com
+twitch.tv
+soundcloud.com
+bandcamp.com
+coursera.org
+khanacademy.org
+wolframalpha.com
+huggingface.co
+kaggle.com
+overleaf.com
+archive.org
+weather.com
+zillow.com
+linkedin.com
+pinterest.com
+tumblr.com
+quora.com
+bsky.app
+mastodon.social
+protonmail.com
+openstreetmap.org
+Quarterly Planning
+Design Review
+Weekly Sync
+Budget 2027
+Trip to Lisbon
+Lecture Notes
+Reading List
+Apartment Hunt
+Garden Ideas
+Tax Return
+Wedding Playlist
+Meal Prep
+Physics Homework
+Marathon Training
+Book Club
+Unread
+Starred
+Snoozed
+Spam
+Muted
+Pinned
+Online
+Offline
+Follow
+Unfollow
+Subscribe
+Upload
+Download
+Export
+Import
+Duplicate
+Rename
+Preferences
+Privacy
+Security
+Appearance
+Keyboard
+Displays
+Battery
+Bluetooth
