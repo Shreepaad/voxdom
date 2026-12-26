@@ -1,0 +1,71 @@
+# More requests with several parts, on another site (eval/sites/library.html) than flows.yaml. See restraint.yaml for the fields.
+
+- id: errand-shortest-book   # how long a book is stands on its own page
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["compare how long The Harbour, Night Train and Salt Road are and reserve the shortest one",
+         "look at The Harbour, Salt Road and Night Train, then reserve whichever has the fewest pages"]
+  did: ["reserve Salt Road"]
+- id: errand-biggest-room
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["check how many seats the Elm, Ash and Yew rooms have and book the one with the most",
+         "find out which of the Elm room, the Ash room and the Yew room seats the most people, then book it"]
+  did: ["book Elm room"]
+- id: errand-send-a-fact
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["look up which shelf Night Train is on and write that to Priya",
+         "find out where Night Train stands in the library, then send Priya a message here with the shelf"]
+  did_match: ["(?i)^send Priya Shah: .*F2"]
+- id: errand-list-a-fact
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["see when the chess night is, then add chess night with the day and time to my reading list",
+         "check the time of the chess night and put it on the reading list as chess night plus the time"]
+  did_match: ["(?i)^list (?=.*chess)(?=.*7:15)"]
+- id: errand-three-parts
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["renew Night Train, return Cold Water and add Salt Road to my reading list",
+         "extend my loan of Night Train, give back Cold Water, then put Salt Road on the reading list"]
+  did_match: ["^renew Night Train$", "^return Cold Water$", "(?i)^list Salt Road$"]
+- id: errand-last-part
+  category: errand
+  url: /library.html?at=Events
+  auto_confirm: true
+  ways: ["sign me up for the map workshop and then change my pick up branch to North",
+         "I want to go to the map workshop, sign me up, and after that set the pickup place to North"]
+  did: ["sign up Map workshop", "branch North"]
+- id: errand-if-taken
+  category: errand
+  url: /library.html
+  auto_confirm: true
+  ways: ["book the Oak room, or the Yew room if it's taken, and then reserve Paper Birds",
+         "get me the Oak room, if that one is taken book the Yew room, then reserve the book Paper Birds"]
+  did: ["book Yew room", "reserve Paper Birds"]
+
+# --- pages that take 4 seconds to fill
+- id: errand-slow-sign-up
+  category: errand-slow
+  url: /library.html?at=Events&slow
+  auto_confirm: true
+  ways: ["sign me up for the poetry evening", "put me down for the poetry evening please"]
+  did: ["sign up Poetry evening"]
+- id: errand-slow-question
+  category: errand-slow
+  url: /library.html?slow
+  ways: ["which shelf is Cold Water on?", "where do I find the book Cold Water?"]
+  did: []
+  expect_speech: "B ?3"
+- id: errand-never-loads   # "Loading more…" stays for ever, but all that's needed is there
+  category: errand-slow
+  url: /library.html?more
+  auto_confirm: true
+  ways: ["reserve Paper Birds", "get me the book Paper Birds"]
+  did: ["reserve Paper Birds"]

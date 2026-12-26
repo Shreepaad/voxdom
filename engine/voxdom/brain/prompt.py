@@ -314,6 +314,9 @@ def format_history(history: list[dict]) -> str:
             res = f"ok, the text:\n<<<\n{d}\n>>>"
         note = f'\n   your note then: {h["note"][:NOTE_CHARS]}' if h.get("note") else ""
         out.append(f'{i}. {desc} -> {res}{note}')
+    if seen := history[-1].get("screens"):
+        out.append("Other screens you saw on the way (not in front now; go back to use what is on them):")
+        out += [f'- {f"after step {step}" if step else "at first"}{f", {head}" if head else ""}: {text}' for step, head, text in seen]
     return "\n".join(out)
 
 
@@ -340,6 +343,12 @@ def finished_question(msgs: list[dict]) -> list[dict]:
     """The same prompt, asking only whether the request is done (see Agent._finished)."""
     return msgs[:-1] + [dict(msgs[-1], content=msgs[-1]["content"] + "\nBefore finishing, look at the screen: has "
                              "everything in the request visibly happened? Answer yes or no.")]
+
+
+def loading_question(msgs: list[dict]) -> list[dict]:
+    """The same prompt, asking only whether to wait (see Agent._until_loaded)."""
+    return msgs[:-1] + [dict(msgs[-1], content=msgs[-1]["content"] + "\nThis screen is still loading something. Is that what the "
+                             "request needs next, so it isn't on the screen yet? Answer yes or no.")]
 
 
 ASKS, TALKS, SCRAP = KINDS = ("1", "2", "3")
@@ -408,6 +417,15 @@ def enough_question(request: str, steps: list[str], left: bool = False) -> list[
              + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
              ("\nIs any part of what the user asked for still to be done? Answer yes or no." if left else
               "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no.")}]
+
+
+def last_part_question(request: str, steps: list[str], part: str) -> list[dict]:
+    """Whether the end of a longer request was done too. Of 16 made-up cases this told all (unfinished 0.14 at most,
+    finished 0.73 at least); enough_question took "opened the notes" for "make a new note" (0.89)."""
+    return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'
+             + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
+             f'\nThe last part of what the user asked for is: "{part}". Do these steps show that this part itself was '
+             "done, not only that the place for it was opened? Answer yes or no."}]
 
 
 def twice_question(request: str, steps: list[str], name: str) -> list[dict]:

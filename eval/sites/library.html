@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Library - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- A town library, for requests with more than one part. What a book, room or event is like is only on its own page.
+     ?slow: what a page holds takes 4 seconds to appear. ?more: the book list says "Loading more…" for ever. -->
+<header><b>Town library</b> <span id="nav"></span></header><main id="m"></main>
+<script>
+const q = new URLSearchParams(location.search), $ = x => document.getElementById(x), slow = q.has("slow") ? 4000 : 0;
+const books = { "The Harbour": ["Ines Holt", "412 pages", "Shelf C4"], "Night Train": ["Paul Winter", "288 pages", "Shelf F2"], "Salt Road": ["Mina Berg", "196 pages", "Shelf A7"],
+  "Paper Birds": ["Leo Marsh", "350 pages", "Shelf D1"], "Cold Water": ["Ruth Vane", "240 pages", "Shelf B3"] };
+const rooms = { "Oak room": ["8 seats", "$12 an hour", 0], "Elm room": ["14 seats", "$20 an hour", 1], "Ash room": ["6 seats", "$9 an hour", 1], "Yew room": ["10 seats", "$15 an hour", 1] };
+const events = { "Poetry evening": ["Friday 6:30 PM", "Reading hall"], "Chess night": ["Monday 7:15 PM", "Cellar"], "Map workshop": ["Saturday 10:00 AM", "Room 5"] };
+const loans = ["Night Train", "Cold Water"], list = ["Paper Birds"], sent = []; let page = q.get("at") || "Books", item = null, branch = "Centre", timer;
+const b = (t, js, label) => `<button onclick="${js}"${label ? ` aria-label="${label}"` : ""}>${t}</button>`;
+const table = (all, more) => `<table>${Object.keys(all).map(k => `<tr><td>${k}</td><td>${b(more, `item='${k}';draw()`)}</td></tr>`).join("")}</table>`;
+const one = (all, facts, back, last) => `<p>${b("‹ " + back, "item=null;draw()")}</p><h2>${item}</h2><dl>${facts.map((f, i) => `<dt>${f}</dt><dd>${all[item][i]}</dd>`).join("")}</dl>${last}`;
+const views = {
+  Books: () => item ? one(books, ["Author", "Length", "Where"], "All books", b("Reserve", "act('reserve '+item)")) : "<h2>Books</h2>" + table(books, "Details") + (q.has("more") ? "<p>Loading more…</p>" : ""),
+  Rooms: () => item ? one(rooms, ["Size", "Price"], "All rooms", rooms[item][2] ? b("Book", "act('book '+item)") : "<p>Taken this week</p>") : "<h2>Rooms</h2>" + table(rooms, "View"),
+  Events: () => item ? one(events, ["When", "Place"], "All events", b("Sign up", "act('sign up '+item)")) : "<h2>Events</h2>" + table(events, "More"),
+  "My loans": () => `<h2>My loans</h2>${loans.map((l, i) => `<div class="row"><span>${l}</span>${b("Renew", `act('renew ${l}')`)}${b("Return", `loans.splice(${i},1);act('return ${l}')`)}</div>`).join("")}`,
+  "Reading list": () => `<h2>Reading list</h2><ul>${list.map(l => `<li>${l.replace(/</g, "&lt;")}</li>`).join("")}</ul><p><label>Add to the list <input id="new"></label> ${b("Add", "put()")}</p>`,
+  Write: () => `<h2>Write to a member</h2><p><label>To <select id="to">${["Choose…", "Grace Hopper", "Omar Reyes", "Priya Shah"].map(p => `<option>${p}</option>`).join("")}</select></label></p>
+    <p><textarea id="text" aria-label="Your message"></textarea></p>${b("Send message", "send()")}<p role="status">${sent.length ? "Message sent" : ""}</p>`,
+  Account: () => `<h2>Account</h2><p><label>Pick up at <select onchange="branch=this.value;act('branch '+branch)">${["Centre", "North", "Harbour side"].map(x => `<option ${x === branch ? "selected" : ""}>${x}</option>`).join("")}</select></label></p>`,
+};
+function draw(now) {
+  $("nav").innerHTML = Object.keys(views).map(v => b(v, `page='${v}';item=null;draw()`)).join(" ");
+  clearTimeout(timer);
+  if (slow && !now) { $("m").innerHTML = '<p>Loading…</p>'; timer = setTimeout(draw, slow, true); } else $("m").innerHTML = views[page](); }
+function act(what) { did(what); draw(true); if (/^(reserve|book|sign)/.test(what)) $("m").insertAdjacentHTML("beforeend", '<p role="status">Done, see you there</p>'); }
+function put() { const t = $("new").value.trim(); if (t) { list.push(t); act("list " + t); } }
+function send() { const t = $("text").value.trim(), to = $("to").value; if (t && to !== "Choose…") { sent.push(t); act(`send ${to}: ${t}`); } }
+draw();
+</script></body></html>

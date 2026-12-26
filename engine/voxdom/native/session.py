@@ -542,6 +542,9 @@ class NativeSession:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def loading(self) -> bool:
+        """Whether a web page shows that more is coming. An app's window is judged by its text alone."""
+        return self.web is not None and not self._in_window and await self.web.loading()
     async def has_address(self, url: str) -> bool:
         return self.web is not None and await self.web.has_address(url)
     async def hrefs(self, ids: list[int]) -> list[str]:

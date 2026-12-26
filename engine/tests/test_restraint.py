@@ -165,7 +165,7 @@ class Careful(FakeLLM):
     def yes(self, messages, checkpoint_before=None):
         if "a second time?" in (q := messages[-1]["content"]) or "both do that?" in q:   # see test_careful.py
             return 0.0
-        if checkpoint_before:       # is the screen finished?
+        if checkpoint_before or "last part of what" in messages[-1]["content"]:   # is the screen, or that part, finished?
             return 1.0
         if not self.prompts:        # asked before the first step
             return self.wrong
