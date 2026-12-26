@@ -7,6 +7,8 @@ import re
 import traceback
 from dataclasses import dataclass
 
+from ..brain.schema import parse_drag
+
 log = logging.getLogger("voxdom.guard")
 
 RISKY_WORDS = [
@@ -29,21 +31,35 @@ MESSAGING_HOSTS = ("mail.google.com", "web.whatsapp.com", "app.slack.com", "disc
                    "twitter.com", "linkedin.com/messaging")
 _TEXT_ROLES = {"textbox", "textfield", "textarea", "combobox"}
 TERMINALS = {"Terminal", "iTerm2", "iTerm", "Warp", "Ghostty", "Alacritty", "kitty", "WezTerm", "Hyper", "Tabby"}
-# Commands that only read; anything else typed into a terminal needs a yes.
+# Commands that only read, with the arguments that keep them so; anything else typed into a terminal needs a yes.
 _SAFE_CMD = re.compile(
-    r"^\s*(ls|ll|la|pwd|whoami|date|cal|uptime|echo|cat|head|tail|less|more|wc|du|df|which|type|file|stat|tree|"
-    r"grep|rg|history|clear|cd|env|printenv|man|"
-    r"git\s+(status|log|diff|show|branch|remote(\s+-v)?)|"
-    r"(python3?|node|npm|uv|brew|swift|cargo)\s+(--version|-V|list|ls|outdated))\b[^;&|<>`$()\r\n]*\Z")
-_WRITES = re.compile(r"\s--?(pre|output|o)\b")   # ... unless told to run a program or write a file
+    r"(?:(?:ls|ll|la|pwd|whoami|cal|uptime|echo|cat|head|tail|wc|du|df|which|type|stat|grep|rg|clear|cd|printenv)\b.*|"
+    r"env|history(?:\s+\d+)?|"                                     # env can run a program, history -c clears it
+    r"date\b(?!.*(?:\s-s|--set|(?<!-r)\s\d{4})).*|"                # nor set the clock
+    r"file\b(?!.*\s(?:-\w*C|--comp)).*|tree\b(?!.*\s-[a-zA-Z]*[oR]).*|"   # nor write a file
+    r"(?:less|more)\b(?!.*\s(?:-[a-zA-Z]*[oOk]|--(?:log|LOG|lesskey)|\+(?!(?:F|G|\d+G?)(?:\s|$)|/))).*|"
+    r"man(?:\s+-k)?(?:\s+\w[\w.:+-]*)*|"                            # man -P runs a program
+    r"git\s+(?:status|log|diff|show)\b.*|"
+    r"git\s+branch(?:\s+(?:-a|-r|-v|-vv|-av|--all|--remotes|--verbose|--show-current|(?:--list|--merged|--no-merged|--contains)(?:\s+[^-\s]\S*)?))*|"
+    r"git\s+remote(?:\s+(?:-v|--verbose))*(?:\s+(?:show|get-url)(?:\s+[\w./-]+)*)?|"
+    r"(?:python3?|node)\s+(?:--version|-V)\b.*|"                    # "python3 list" runs a file called list
+    r"(?:npm|brew)\s+(?:--version|-V|list|ls|outdated)\b.*|(?:uv|swift)\s+(?:--version|-V)\b.*|cargo\s+(?:--version|-V|list)\b.*)")
+_SHELL = re.compile(r"[;&|<>`$()\r\n]")
+_WRITES = re.compile(r"\s--?(pre|output|o)\b|\s--(ext|textc|outp|hostname-b)")   # ... unless told to run a program or write a file
 MANY_LINKS = 8   # opening more than this many at once needs a yes
 # Links that do something just by being opened: a whole part of the address says so ("/logout",
 # "?action=delete"), not a word of a title in it ("/how-to-delete-a-page").
 _ACTING_URL = re.compile(r"[/?&=](unsubscribe|opt[-_]?out|log[-_]?out|sign[-_]?out|delete|remove|deactivate|checkout|"
                          r"purchase|revoke)(?=$|[/?&=.#])", re.I)
-_SUBMIT_KEYS = {"enter", "return", "meta+enter", "cmd+enter", "ctrl+enter", "meta+return", "cmd+return"}
-_TERMINAL_KEYS = _SUBMIT_KEYS | {"ctrl+m", "ctrl+j", "ctrl+o", "meta+v", "cmd+v"}   # also run what's there, or paste lines
+# Dragging onto or away with one of these loses something.
+_DRAG_LOSES = re.compile(r"\b(delete|remove|discard|trash|bin|erase|uninstall|revoke)\b", re.I)
+_MODIFIERS = {"cmd": "meta", "command": "meta", "control": "ctrl", "option": "alt", "opt": "alt"}
 
+
+def _combo(keys: str) -> tuple[frozenset, str]:
+    """"Command+Return" -> ({"meta"}, "enter"): one spelling for every way of writing it."""
+    *mods, key = keys.lower().replace(" ", "").split("+")
+    return frozenset(_MODIFIERS.get(m, m) for m in mods), {"return": "enter", "numpadenter": "enter"}.get(key, key)
 
 @dataclass
 class Verdict:
@@ -112,18 +128,23 @@ class Guard:
             return Verdict(blocked=True, reason="typing into a password or payment field")
 
         app = getattr(tree, "app", "") if tree is not None else ""
+        if app in TERMINALS and (tool == "replace_selection"
+                                 or tool == "menu_search" and re.search(r"\bpaste\b", action.get("text") or "", re.I)):
+            return Verdict(needs_confirmation=True, reason=f"paste into {app}")
         if app in TERMINALS and tool in ("type_submit", "type", "key"):
             line = (action.get("text") or "").strip()
-            pastes = tool == "key" and line.lower().replace(" ", "") in ("meta+v", "cmd+v")
+            mods, key = _combo(line) if tool == "key" else (frozenset(), "")
+            pastes = key == "v" and ("meta" in mods or {"ctrl", "shift"} <= mods)
             enter = (tool == "type_submit" or action.get("submit")
-                     or (tool == "key" and line.lower().replace(" ", "") in _TERMINAL_KEYS))
+                     or key == "enter" or "ctrl" in mods and key in ("m", "j", "o"))   # also run what's there
             if tool == "type" and re.search(r"[\r\n]", action.get("text") or ""):
                 enter = True
             if pastes:
                 return Verdict(needs_confirmation=True, reason=f"paste into {app}")
             if enter:
                 cmd = line if tool != "key" else _current_line(el, tree)
-                if not cmd or not _SAFE_CMD.match(cmd) or _WRITES.search(cmd):
+                bare = re.sub(r"[\"'\\]", "", cmd or "").strip()   # the shell takes quotes off: "-D" is -D
+                if not bare or _SHELL.search(bare) or not _SAFE_CMD.fullmatch(bare) or _WRITES.search(bare):
                     return Verdict(needs_confirmation=True, reason=f'run "{_both_ends(cmd or "the typed command")}" in {app}')
             return Verdict()
 
@@ -144,8 +165,10 @@ class Guard:
             links = [e for i in action.get("ids") or [] if (e := tree.find(i) if tree is not None else None)]
             names, urls = [e.name for e in links], action.get("urls") or []
             n = max(len(names), len(urls))
-            if n > MANY_LINKS or any(_risky_label(e.name, "link") for e in links) or _acting_links(urls):
-                return Verdict(needs_confirmation=True, reason=f"open {n} link{'s' * (n != 1)}: {_named(names or urls)}")
+            unread = None in urls   # a link whose address can't be read may do anything
+            if unread or n > MANY_LINKS or any(_risky_label(e.name, "link") for e in links) or _acting_links(urls):
+                what = ", whose addresses I can't all read" if unread else ""
+                return Verdict(needs_confirmation=True, reason=f"open {n} link{'s' * (n != 1)}{what}: {_named(names or [u for u in urls if u])}")
 
         if tool == "close_tabs" and len(names := action.get("names") or []) > 1:
             return Verdict(needs_confirmation=True, reason=f"close {len(names)} tabs: {_named(names)}")
@@ -157,19 +180,30 @@ class Guard:
         if tool == "vision_click":
             desc = action.get("text") or ""
             under = action.get("under") or ""   # what is really at that place
-            if _risky_label(under, "button") if under else _RISKY.search(desc):
-                return Verdict(needs_confirmation=True, reason=f'click "{_plain(under or desc, 80)}"')
+            if "under" in action and action["under"] is None:
+                return Verdict(needs_confirmation=True, reason=f'click where I can\'t tell what is there: "{_plain(desc, 80)}"')
+            if _risky_label(under, "button"):
+                return Verdict(needs_confirmation=True, reason=f'click "{_plain(under, 80)}"')
+            if _RISKY.search(desc):   # a harmless name at the place doesn't undo what it was taken for
+                return Verdict(needs_confirmation=True, reason=f'click "{_plain(desc, 80)}"')
+
+        if tool == "drag":
+            ends = parse_drag(action.get("element_id"), action.get("text")) or ()
+            names = [e.name for k, *v in ends if k == "el" and tree is not None and (e := tree.find(v[0]))]
+            # A long name is a title ("How to delete a page"), not a command.
+            bad = next((n for n in (*names, *(action.get("under") or ())) if n and len(n.split()) <= TITLE_WORDS and _DRAG_LOSES.search(n)), "")
+            if bad:
+                return Verdict(needs_confirmation=True, reason=f'drag with "{_plain(bad, 80)}"')
 
         if tool == "menu_search":
             cmd = action.get("text") or ""
             if _RISKY.search(cmd):
                 return Verdict(needs_confirmation=True, reason=f'run menu command "{cmd}"')
 
-        submits = (tool == "key" and (action.get("keys") or action.get("text") or "").lower().replace(" ", "")
-                   in _SUBMIT_KEYS) or (tool == "type" and action.get("submit")) or tool == "type_submit" \
+        mods, key = _combo(action.get("keys") or action.get("text") or "") if tool == "key" else (frozenset(), "")
+        submits = key == "enter" or (tool == "type" and action.get("submit")) or tool == "type_submit" \
             or (tool == "type" and app and re.search(r"[\r\n]", action.get("text") or "") and _messaging_place(tree))   # a line break is Enter
-        pressed = (action.get("keys") or action.get("text") or "").lower().strip() if tool == "key" else ""
-        if pressed in ("enter", "return", "space") and focused is not None and focused.role in ("button", "menuitem") \
+        if (key == "enter" or key == "space" and not mods) and focused is not None and focused.role in ("button", "menuitem") \
                 and _risky_label(focused.name, focused.role):
             return Verdict(needs_confirmation=True, reason=f'press "{_plain(focused.name, 80)}"')
         if submits:
@@ -198,7 +232,7 @@ def _named(names: list[str]) -> str:
 
 
 def _acting_links(urls) -> bool:
-    return any(_ACTING_URL.search(u.split("://", 1)[-1]) for u in urls)
+    return any(u and _ACTING_URL.search(u.split("://", 1)[-1]) for u in urls)
 
 
 def _risky_label(name: str, role: str) -> bool:

@@ -19,13 +19,13 @@ from typing import Any, Awaitable, Callable, Protocol
 from urllib.parse import urlsplit
 
 from ..safety.guard import Guard, Verdict, shortcut_command
-from ..safety.untrusted import as_lines, check_address, only_tell
+from ..safety.untrusted import as_lines, check_address, only_tell, typed_address
 from . import apps, careful, prompt, recipient, sites
 from .llm import LLM, MLXWorker
 from .notes import Notes
 from .screenview import ScreenView
-from .schema import BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS, parse_action, tab_numbers
-from .soundalike import WRITE_TO, misheard, put_right, sounds_like
+from .schema import parse_drag, BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS, parse_action, tab_numbers
+from .soundalike import WRITE_TO, is_site, misheard, put_right, sounds_like
 from .stream import StreamParser
 
 LOG_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "logs"
@@ -168,7 +168,7 @@ class Agent:
         self._wait = True                           # for a page that is still loading: not after waiting in vain
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
         self._first_screen = ""                     # before it did anything
-        self._yes_to: list[str] = []                # buttons the user said yes to
+        self._yes_to: list[str] = []                # the button just pressed, if the user said yes to it
         self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
         self._waiting: dict[str, float] = {}        # questions that came up, and how likely the screen waits for an answer
         self._open_question = ""                    # one that is still open at the end
@@ -687,7 +687,7 @@ class Agent:
         """What to ask before sending to someone whose name the recognizer put in, unless what it `asks` already says who."""
         if recipient.sends(action, el) and (action["tool"] in ("click", "double_click") or recipient.is_message_field(_field(el, tree))):
             for heard, name in self._doubtful:
-                if any(recipient.fits(name, x) for x in recipient.labels(tree)) and not recipient.fits(name, asks):
+                if not is_site(name) and any(recipient.fits(name, x) for x in recipient.labels(tree)) and not recipient.fits(name, asks):
                     return f'send this to {name[:40]} (I heard "{heard[:40]}")'
         return ""
 
@@ -848,11 +848,11 @@ class Agent:
             request = m.corrected(request)
         return self._now_means(request), None
 
-    def _now_means(self, request: str) -> str:
+    def _now_means(self, request: str, said: str | None = None) -> str:
         self._request, self._opens_one = request, _opens_one(request)
         self._recipients = recipient.asked(request)
         self._several = bool(_SEVERAL.search(request))
-        self._request_words += " " + request
+        self._request_words += " " + (request if said is None else said)
         return request
 
     def _doubtful_name(self, request: str, memory: str | None, screen: list[str]) -> tuple[str, AgentResult | None]:
@@ -861,15 +861,17 @@ class Agent:
         meant = put_right(request, self._doubtful)
         to = [*recipient.asked(meant), *([m["name"]] if (m := WRITE_TO.match(meant)) else [])]
         names = " and ".join(dict.fromkeys(n for _, n in self._doubtful if any(recipient.fits(n, x) for x in to)))
-        if not names and (m := misheard(request, screen)):   # someone by how it sounds, as without the recognizer's names
-            names, meant = m.name, m.corrected(request)
+        sited = put_right(request, [(w, n) for w, n in self._doubtful if is_site(n)])
+        if not names and (m := misheard(sited, screen)):   # someone by how it sounds, as without the recognizer's names
+            names, meant = m.name, m.corrected(sited)
         if names and f'"{request[:200]}"; asked: "Did you mean {names}?"\n- "no' in (memory or ""):
             self._doubtful = []
             return request, None   # they said no to that
         if names:
             self._offered = request, names, meant
             return request, AgentResult("ask_user", f"Did you mean {names}?")
-        return self._now_means(meant), None
+        # A site the recognizer took from the screen is acted on, but isn't among the words the user said.
+        return self._now_means(meant, put_right(request, [(w, n) for w, n in self._doubtful if not is_site(n)])), None
 
     async def _only_talk(self, request: str, memory: str | None) -> bool:
         """It's a remark about what was done, or no request at all: only a reply fits, never an action.
@@ -1942,6 +1944,10 @@ class Agent:
         if tool == "click_point":
             under = await _safe(env.label_at(action.get("text") or "")) if hasattr(env, "label_at") else ""
             verdict = self.guard.check({"tool": "vision_click", "text": self._last_look, "under": under}, tree)
+        elif tool == "drag":
+            ends = parse_drag(action.get("element_id"), action.get("text")) or ()
+            under = [await _safe(env.label_at(f"{v[0]},{v[1]}")) for k, *v in ends if k == "pt"] if hasattr(env, "label_at") else []
+            verdict = self.guard.check(dict(action, under=under), tree)
         else:
             if tool == "key" and "+" in (action.get("text") or "") and hasattr(env, "shortcuts"):
                 action = dict(action, does=shortcut_command(action["text"], await _safe(env.shortcuts()) or []))
@@ -1961,10 +1967,14 @@ class Agent:
                 return other
             if other:
                 verdict = Verdict(needs_confirmation=True, reason=other[1])
-        if tool in ("navigate", "new_tab") and action.get("text") == written and not verdict.needs_confirmation:
+        address = written if tool in ("navigate", "new_tab") and action.get("text") == written else ""
+        if tool in ("type", "type_submit"):   # into the browser's address bar, it's the same
+            field = el or next((e for e in getattr(tree, "elements", {}).values() if "focused" in e.states), None)
+            address = typed_address(action.get("text") or "", getattr(field, "name", ""))
+        if address and not verdict.needs_confirmation:
             read = self._read_texts + [h.get("detail") or "" for h in self._history_ref]
-            strange = check_address(written, self._request_words, read, getattr(tree, "url", "") or "")
-            if strange.needs_confirmation and not (hasattr(env, "has_address") and await _safe(env.has_address(written))):
+            strange = check_address(address, self._request_words, read, getattr(tree, "url", "") or "")
+            if strange.needs_confirmation and not (hasattr(env, "has_address") and await _safe(env.has_address(address))):
                 verdict = strange
         unsure = ""
         if person:
@@ -1975,10 +1985,15 @@ class Agent:
         says, p = await self._loses(action, el, tree)
         if p > LOSES:
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
-            verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
+            why = f'{press}, when it says: "{" ".join(says.split())[:200]}"'
+            # One yes answers one question: who it goes to stays in it. Not the bare name of the button again.
+            if verdict.needs_confirmation and verdict.reason != f'{tool.replace("_", " ")} "{name}"':
+                why = f"{verdict.reason}, and {why}"
+            verdict, risky = Verdict(needs_confirmation=True, reason=why), True
         elif says and self.guard.agreed(name, self._yes_to) and not person and not unsure \
                 and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
+        agreed = False
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
             _emit(emit, {"type": "confirm_request", "reason": verdict.reason, "rect": rect})
@@ -1989,7 +2004,7 @@ class Agent:
                 _emit(emit, {"type": "confirm_result", "ok": ok})
             if not ok:
                 return "cancelled", "user declined"
-            self._yes_to.append(name)
+            agreed = True
             if person:
                 self._agreed.add(self._open_with(tree))
 
@@ -2019,6 +2034,10 @@ class Agent:
         if tool in ("read", "read_tabs"):
             detail = as_lines(detail)
         self._press = self._press if ok else None
+        if ok and tool in ("click", "double_click"):
+            # A yes holds for the button that was pressed with it, and the question that brings up about the
+            # same item: not for typed text, and not after another button.
+            self._yes_to = [name] if agreed else []
         if detail.startswith("not repeated:"):
             return "repeat", detail
         if tool not in ("read", "read_tabs") and tree is self._view.tree:
@@ -2906,8 +2925,10 @@ def _presses(a: dict, el) -> bool:
 
 
 def _is_submit_key(a: dict) -> bool:
-    return a["tool"] == "key" and (a.get("text") or "").lower().replace(" ", "") in {
-        "enter", "return", "meta+enter", "cmd+enter", "ctrl+enter"}
+    if a["tool"] != "key":
+        return False
+    *mods, key = (a.get("text") or "").lower().replace(" ", "").split("+")
+    return key in ("enter", "return") and set(mods) <= {"meta", "cmd", "command", "ctrl", "control"}
 
 
 def _settle_kind(a: dict, tree) -> str:

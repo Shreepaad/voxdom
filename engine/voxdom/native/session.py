@@ -553,10 +553,15 @@ class NativeSession:
             return []
         return await self.web.hrefs([i for i in ids if self.screen is None or self.screen.window_id(i) is None])
 
-    async def label_at(self, point: str) -> str:
-        """The name of the smallest thing at this place on the screen, of those that were read."""
+    async def label_at(self, point: str) -> str | None:
+        """The name of the smallest thing at this place on the screen. A page read through the extension is asked
+        itself (None: it can't tell); elsewhere it's of those that were read."""
+        web = getattr(self, "web", None)
+        if web is not None and (on_page := await web.label_at_screen(point)) is not False:
+            return on_page
         x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
         here = [e for e in (self.tree.elements.values() if self.tree else ()) if e.bounds and e.name
+                and (web is None or self.screen is not None and self.screen.window_id(e.id) is not None)
                 and e.bounds[0] <= x <= e.bounds[0] + e.bounds[2] and e.bounds[1] <= y <= e.bounds[1] + e.bounds[3]]
         return min(here, key=lambda e: e.bounds[2] * e.bounds[3]).name if here else ""
 

@@ -60,6 +60,22 @@ def shows(text: str, url: str) -> bool:
     return re.search(r"(?<![\w.-])(?:www\.)?" + re.escape(_bare(url)) + r"/?(?![\w/?=&%#-]|\.\w)", text.lower()) is not None
 
 
+_ADDRESS_FIELD = re.compile(r"\b(?:address|url|smart search)\b", re.I)
+_WEB_ADDRESS = re.compile(r"https?://.+|(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?", re.I)
+
+
+def typed_address(text: str, field: str) -> str:
+    """The web address that typing `text` into the field called `field` goes to, "" if it isn't one."""
+    text = text.strip()
+    return text if _ADDRESS_FIELD.search(field) and _WEB_ADDRESS.fullmatch(text) else ""
+
+
+def _named(said: str, name: str) -> bool:
+    """The user said this site's name: whole words, also when heard as two ("code forces")."""
+    words = re.findall(r"\w+", said.lower())
+    return any("".join(words[i:j]) == name for i in range(len(words)) for j in range(i + 1, i + 4))
+
+
 def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[^\W_]+", re.sub(r"\[\d+\]", "", text.lower())) if (len(w) > 2 or w.isdigit() and len(w) > 1) and w not in _COMMON}
 
@@ -76,11 +92,11 @@ def check_address(url: str, said: str, seen: list[str], here: str = "") -> Verdi
     top = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _TWO_PART else 2
     name = re.sub(r"\W", "", parts[-top] if len(parts) >= top else host)
     if _bare(here).split("/")[0].split(":")[0] == host or "www." + host in _BUILT_IN or host in _BUILT_IN \
-            or name not in _COMMON and len(name) > 2 and name in re.sub(r"\W", "", said.lower()):
+            or name not in _COMMON and len(name) > 2 and _named(said, name):
         return Verdict()
     read = set().union(*map(_words, seen)) - _words(said)
     in_query, in_path = _words(rest.partition("?")[2]) & read, _words(" ".join(parts[:-top]) + " " + rest.partition("?")[0]) & read
     told = any(".".join(parts[-top:]) in t.lower() for t in seen)   # the screen named the site
-    if in_query or len(in_path) > 1 or any(w.isdigit() for w in in_path) or told and (in_path or "?" in rest):
+    if in_query or len(in_path) > 1 or any(w.isdigit() for w in in_path) or told and (in_path or rest.strip("/")):   # any path or query
         return Verdict(needs_confirmation=True, reason=f'open {_plain(host, 60)} with something from the screen in the address: "{_plain(rest, 80)}"')
     return Verdict()

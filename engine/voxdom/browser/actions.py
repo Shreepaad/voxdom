@@ -260,7 +260,7 @@ MEDIA_JS = """(() => {
 })()"""
 
 
-async def link_href(page: Page, el: Element, only_goes: bool = False) -> str:
+async def link_href(page: Page, el: Element, only_goes: bool = False, unread: str | None = "") -> str | None:
     """The address a link element points to ("" if it isn't a link). `only_goes`: nor if it does something else
     than open that in this tab, as one that opens a menu does, or one in a frame."""
     try:
@@ -271,7 +271,7 @@ async def link_href(page: Page, el: Element, only_goes: bool = False) -> str:
                 return a && !(only && (window !== window.top || a.matches("[aria-haspopup]:not([aria-haspopup=false]),[aria-expanded],[role=button]"))) ? a.href : ""; }"""})
         return (r.get("result") or {}).get("value") or ""
     except Exception:  # noqa: BLE001
-        return ""
+        return unread
 
 
 async def focus(page: Page, el: Element) -> None:

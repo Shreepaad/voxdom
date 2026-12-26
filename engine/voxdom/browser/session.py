@@ -113,19 +113,33 @@ class BrowserSession:
 
     # ------------------------------------------------------------- persistence (CLI)
 
-    async def hrefs(self, ids: list[int]) -> list[str]:
-        return [u for i in ids if (u := await A.link_href(self.page, self.element(i)))]
+    async def hrefs(self, ids: list[int]) -> list[str | None]:
+        """Where these links go (None: it can't be read). Those in a frame of another site are read there."""
+        out = []
+        for i in ids:
+            el = self.element(i)
+            out.append(await A.link_href(self.page.within(el.frame_id), el, unread=None))
+        return [u for u in out if u != ""]
 
-    async def label_at(self, point: str) -> str:
-        """What a click at "x,y" would press ("" if nothing there has a name)."""
+    async def label_at(self, point: str) -> str | None:
+        """What a click at "x,y" would press ("" if nothing there has a name, None: a frame, can't be seen)."""
         x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
         return await self.page.evaluate("""((x, y) => {
             let e = document.elementFromPoint(x, y);
             while (e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y) && e.shadowRoot.elementFromPoint(x, y) !== e)
                 e = e.shadowRoot.elementFromPoint(x, y);
+            if (e && /^I?FRAME$/.test(e.tagName)) return null;
             e = e && e.closest('button,a,input,summary,[role=button],[role=link],[role=menuitem],[role=option]');
             return e ? (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim().slice(0, 200) : '';
-        })(%f, %f)""" % (x, y)) or ""
+        })(%f, %f)""" % (x, y))
+
+    async def label_at_screen(self, point: str) -> str | bool | None:
+        """label_at for a point on the screen (screen_rect the other way round). False: it isn't on the page."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        left, top, w, h = await self.page.evaluate(
+            "[window.screenX, window.screenY + window.outerHeight - window.innerHeight, window.innerWidth, window.innerHeight]")
+        x, y = x - left, y - top
+        return await self.label_at(f"{x},{y}") if 0 <= x < w and 0 <= y < h else False
 
     def save_state(self) -> None:
         if self.tree:
