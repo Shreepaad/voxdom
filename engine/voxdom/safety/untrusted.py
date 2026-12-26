@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..brain import sites
 from ..brain.schema import TOOLS
-from .guard import RISKY_WORDS, Verdict, _plain
+from .guard import ADDRESS_FIELD, RISKY_WORDS, Verdict, _plain
 
 # How the lines begin that we write ourselves: the screen's top lines, numbered elements, headings, sections, notes on
 # what is off screen, the parts of the prompt, the steps, and what the model answers with.
@@ -60,7 +60,6 @@ def shows(text: str, url: str) -> bool:
     return re.search(r"(?<![\w.-])(?:www\.)?" + re.escape(_bare(url)) + r"/?(?![\w/?=&%#-]|\.\w)", text.lower()) is not None
 
 
-_ADDRESS_FIELD = re.compile(r"\b(?:address|url|smart search)\b", re.I)
 # A name with a dot, a number address, or anything with / ? or : in it: the browser may well go there.
 _WEB_ADDRESS = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|.*[/?:].*", re.I | re.S)
 
@@ -68,7 +67,7 @@ _WEB_ADDRESS = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|.*[/?
 def typed_address(text: str, field: str) -> str:
     """The web address that typing `text` into the field called `field` goes to, "" if it isn't one."""
     text = text.strip()
-    return text if _ADDRESS_FIELD.search(field) and _WEB_ADDRESS.fullmatch(text) else ""
+    return text if ADDRESS_FIELD.search(field) and _WEB_ADDRESS.fullmatch(text) else ""
 
 
 def _named(said: str, name: str) -> bool:
@@ -101,7 +100,10 @@ def check_address(url: str, said: str, seen: list[str], here: str = "") -> Verdi
     in_query, in_path = _words(rest.partition("?")[2]) & read, _words(" ".join(parts[:-top]) + " " + rest.partition("?")[0]) & read
     told = any(".".join(parts[-top:]) in t.lower() for t in seen)   # the screen named the site
     # Where only the screen named the site, anything more than its name can carry something: a subdomain, a port, a user.
-    more = told and bool(in_path or rest.strip("/") or user or port or parts[:-top])
+    # (mail.google.com and the like are the built-in sites' own.)
+    main = ".".join(parts[-top:])
+    own = any(h == main or h and h.endswith("." + main) for h in _BUILT_IN)
+    more = told and bool(in_path or rest.strip("/") or user or port or parts[:-top] and not own)
     if in_query or len(in_path) > 1 or any(w.isdigit() for w in in_path) or more:
         shown = rest if rest.strip("/") else bare
         return Verdict(needs_confirmation=True, reason=f'open {_plain(host, 60)} with something from the screen in the address: "{_plain(shown, 80)}"')

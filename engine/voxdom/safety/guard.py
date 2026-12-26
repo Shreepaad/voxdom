@@ -46,6 +46,8 @@ _SAFE_CMD = re.compile(
     r"(?:npm|brew)\s+(?:list|ls|outdated)\b.*|cargo\s+list\b.*)")        # "python3 list" runs a file called list
 _SHELL = re.compile(r"[;&|<>`$()\r\n]")
 _WRITES = re.compile(r"\s--?(pre|output|o)\b|\s--(ext|textc|outp|hostname-b)")   # ... unless told to run a program or write a file
+# A browser's address bar, not a field for a street address.
+ADDRESS_FIELD = re.compile(r"\b(?:url|smart search|address bar|enter (?:an )?address|address and search)\b", re.I)
 MANY_LINKS = 8   # opening more than this many at once needs a yes
 # Links that do something just by being opened: a whole part of the address says so ("/logout",
 # "?action=delete"), not a word of a title in it ("/how-to-delete-a-page").
@@ -131,6 +133,9 @@ class Guard:
         focused = next((e for e in getattr(tree, "elements", {}).values() if "focused" in (e.states or [])), None)
         if tool in ("type", "type_submit") and getattr(el or focused, "sensitive", False):
             return Verdict(blocked=True, reason="typing into a password or payment field")
+        if tool in ("type", "type_submit") and re.match(r"\s*(?:javascript|data):", action.get("text") or "", re.I) \
+                and ADDRESS_FIELD.search(getattr(el or focused, "name", "")):   # the same as navigating there
+            return Verdict(blocked=True, reason="non-web URL typed into the address bar")
 
         app = getattr(tree, "app", "") if tree is not None else ""
         if app in TERMINALS and (tool == "replace_selection"

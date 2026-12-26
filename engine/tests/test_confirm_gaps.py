@@ -328,3 +328,20 @@ def test_a_place_in_a_frame_of_the_same_site_is_read():
         await asyncio.sleep(0.3)
         return await s.label_at("50,20"), await s.label_at("50,220")
     assert on_page(html, steps) == ("Zoom in", None)
+
+
+@pytest.mark.parametrize("url", ["mail.google.com", "calendar.google.com"])
+def test_a_built_in_sites_own_subdomain_does_not_ask(url):
+    assert not check_address(url, "open my mail", ["google.com"]).needs_confirmation
+
+
+def test_a_street_address_field_is_not_the_address_bar():
+    assert not typed_address("12/5 Elm Street", "Street address")
+
+
+@pytest.mark.parametrize("text", ["javascript:alert(1)", " data:text/html,hi"])
+def test_a_script_is_not_typed_into_the_address_bar(text):
+    act = {"tool": "type_submit", "element_id": 1, "text": text}
+    bar = el(1, "textbox", "Address and search bar")
+    tree = SimpleNamespace(app="Brave Browser", url="", elements={}, find=lambda i: bar)
+    assert Guard()._check(act, tree).blocked
