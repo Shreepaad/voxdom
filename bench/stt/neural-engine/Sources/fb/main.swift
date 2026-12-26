@@ -52,28 +52,22 @@ if let j = args.firstIndex(of: "--jobs") {
     for line in try String(contentsOfFile: args[j + 1], encoding: .utf8).split(separator: "\n") {
         let f = line.components(separatedBy: "\t")
         let words = f[1].split(separator: "|").map(String.init)
-        let terms = (mode == "app" ? Favoured.terms(words) : words).map { CustomVocabularyTerm(text: $0, weight: mode == "bias" ? boost : nil) }
+        let terms = words.map { CustomVocabularyTerm(text: $0, weight: mode == "bias" ? boost : nil) }
         let audio = try samples("clips/\(f[0]).wav")
         var t = Date()   // setting up the list counts apart
-        var session: VocabularyBoostingSession?
+        var session: VocabularyBoostingSession?, favoured: Favoured?
         if mode == "bias" { await asr.setCustomVocabulary(terms) }
-        if let ctc { session = try await VocabularyBoostingSession(vocabulary: CustomVocabularyContext(terms: terms), ctcModels: ctc,
-            thresholds: .init(minSimilarity: env["SIM"].flatMap(Float.init))) }
+        if mode == "ctc", let ctc { session = try await VocabularyBoostingSession(vocabulary: CustomVocabularyContext(terms: terms), ctcModels: ctc) }
+        if mode == "app", let ctc { favoured = await Favoured(words, models: ctc) }
         let setup = Date().timeIntervalSince(t) * 1000
         t = Date()
         let r = try await hear(audio)
-        var text = r.text, changes = ""
-        if mode == "app", !(session?.hasCTCRescoringCandidates(text: text, tokenTimings: r.tokenTimings ?? []) ?? false) { session = nil }
+        var text = r.text
+        if let favoured { text = await favoured.corrected(r, audio: audio) }
         if let session, let better = await session.rescore(text: text, tokenTimings: r.tokenTimings ?? [], audioSamples: audio) {
-            text = mode == "app" ? Favoured.apply(better.replacements.filter(\.shouldReplace).compactMap { c in
-                c.wordRange.map { ($0, c.originalWord, c.replacementWord ?? c.originalWord) }
-            }, to: text) : better.text
-            // For trying out rules in names.py: which words, for what, and the scores.
-            changes = better.replacements.filter(\.shouldReplace).map {
-                "\($0.wordRange.map { "\($0.lowerBound)-\($0.upperBound)" } ?? "?")=\($0.originalWord)=\($0.replacementWord ?? "")=\($0.originalScore)=\($0.replacementScore ?? 0)"
-            }.joined(separator: "|")
+            text = better.text
         }
-        print("\(f[0])\t\(Int(Date().timeIntervalSince(t) * 1000))\t\(text)\t\(Int(setup))\t\(r.text)\t\(changes)")
+        print("\(f[0])\t\(Int(Date().timeIntervalSince(t) * 1000))\t\(text)\t\(Int(setup))")
     }
 } else {
     for path in args.dropFirst() {

@@ -187,9 +187,19 @@ def _join(text: str) -> str:
     return "".join(_tokens(text)).lower()
 
 
+_NAME = re.compile(r"[A-Z][\w'’]+(?: [A-Z][\w'’]+){0,2}")   # also inside longer texts ("Priya Shah, see you at 5, 3:41 PM")
+_SITE = re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b")
+
+
+def expected(labels: list[str], apps: list[str] = (), sites: list[str] = (), most: int = 500) -> list[str]:
+    """Names that may be said now, for the speech recognizer (Favoured in the app): apps, sites, and those on screen."""
+    on_screen = (n for x in labels for n in (*_NAME.findall(x[:200]), *_SITE.findall(x[:200])))
+    return list(dict.fromkeys((*apps, *sites, *on_screen)))[:most]
+
+
 def _people(labels: list[str]) -> dict[str, list[str]]:
-    """Names on screen, also inside longer texts ("Priya Shah, see you at 5, 3:41 PM"): whole, first and last."""
-    names = [n for x in labels for n in re.findall(r"[A-Z][\w'’]+(?: [A-Z][\w'’]+){0,2}", x)]
+    """Names on screen: whole, first and last."""
+    names = [n for x in labels for n in _NAME.findall(x)]
     return {n: [_join(n), *map(str.lower, _tokens(n))] for n in names}
 
 

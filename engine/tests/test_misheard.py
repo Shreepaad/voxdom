@@ -9,7 +9,7 @@ from voxdom.brain import prompt
 from voxdom.brain.agent import Agent
 from voxdom.brain.memory import Memory
 from voxdom.brain.sites import SEARCH
-from voxdom.brain.soundalike import misheard
+from voxdom.brain.soundalike import expected, misheard
 
 APPS = ["App Store", "Brave Browser", "Calendar", "Discord", "Docker", "Finder", "Google Chrome", "Google Drive", "Kalshi", "Mail",
         "Notes", "Notion", "Obsidian", "Photos", "Slack", "Spotify", "System Settings", "Telegram", "Terminal", "Xcode"]
@@ -179,3 +179,9 @@ def test_a_scrap_gets_a_short_reply_and_nothing_else():
     # Less sure of it: the model writes the reply, as before.
     _, llm = say("so then he was", ["click 1\n", "answer: What would you like?\n"], env, kind=prompt.SCRAP, sure=0.7)
     assert len(llm.prompts) == 1 and not env.done
+
+
+def test_the_recognizer_is_told_the_names_on_screen_apps_and_sites():
+    names = expected(["Priyantha Devar, see you at 5, 3:41 PM", "search messages", "Pages on lichess.org", "Slack"], ["Slack", "Notion"], ["arxiv"])
+    assert names == ["Slack", "Notion", "arxiv", "Priyantha Devar", "PM", "Pages", "lichess.org"]
+    assert len(expected([f"Person Number{i}" for i in range(2000)])) == 500

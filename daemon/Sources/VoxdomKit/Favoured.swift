@@ -1,51 +1,87 @@
 import AppKit
 import FluidAudio
 
-/// Names to expect in what is said: those on screen, apps, tabs and sites, sent by the engine at key-down.
+/// Names to expect in what is said: apps, sites and those on screen, sent by the engine at key-down.
 /// Kept in memory only, never logged. The recognizer writes "Priyanta" or "Code Forces"; a second, small model
 /// (Parakeet CTC 110M) then checks in the audio whether a name from the list fits better (bench/stt/RESULTS.md).
-/// On its own that also turns "page" into "Paige", so a word that is spelled right is never replaced.
-public enum Favoured {
-    static let most = 200
+/// On its own that also turns "page" into "Paige", so words that are spelled right are never replaced.
+public struct Favoured: Sendable {
+    static let most = 200   // checking more takes longer after the key is let go
+
+    let session: VocabularyBoostingSession
+
+    /// nil if there's nothing worth listening for.
+    public init?(_ names: [String], models: CtcModels) async {
+        let terms = await Self.terms(names).map { CustomVocabularyTerm(text: $0) }
+        guard !terms.isEmpty, let s = try? await VocabularyBoostingSession(
+            vocabulary: CustomVocabularyContext(terms: terms), ctcModels: models) else { return nil }
+        session = s
+    }
+
+    /// What was heard, with the names in it put right.
+    public func corrected(_ heard: ASRResult, audio: [Float]) async -> String {
+        let timings = heard.tokenTimings ?? []
+        guard session.hasCTCRescoringCandidates(text: heard.text, tokenTimings: timings),
+              let r = await session.rescore(text: heard.text, tokenTimings: timings, audioSamples: audio) else { return heard.text }
+        return await Self.apply(r.replacements.filter(\.shouldReplace).compactMap { c in
+            c.wordRange.map { ($0, c.originalWord, c.replacementWord ?? c.originalWord) }
+        }, to: heard.text)
+    }
 
     /// Which of these are worth listening for: names of two or three words, and any word that isn't an ordinary one.
-    public static func terms(_ names: [String], isWord: (String) -> Bool = isWord) -> [String] {
+    static func terms(_ names: [String], misspelled: ([String]) async -> Set<String> = misspelled) async -> [String] {
+        let names = names.map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }.filter { 1...3 ~= $0.count }
+        // In small letters only ordinary words pass, not "siobhan".
+        let rare = await misspelled(names.joined().filter { $0.filter(\.isLetter).count >= 4 }.map { $0.lowercased() })
         var out: [String] = [], seen = Set<String>()
-        for name in names {
-            let words = name.split(whereSeparator: \.isWhitespace).map(String.init)
-            guard words.count <= 3 else { continue }
-            // In small letters only ordinary words pass, not "siobhan".
-            let rare = words.filter { $0.filter(\.isLetter).count >= 4 && !isWord($0.lowercased()) }
+        for words in names {
             let whole = words.count > 1 && words.allSatisfy { $0.first?.isUppercase == true }
-            for t in (whole ? [words.joined(separator: " ")] : []) + rare where seen.insert(t.lowercased()).inserted { out.append(t) }
-            if out.count >= most { return Array(out.prefix(most)) }
+            for t in (whole ? [words.joined(separator: " ")] : []) + words.filter({ rare.contains($0.lowercased()) })
+            where seen.insert(t.lowercased()).inserted { out.append(t) }
+        }
+        return Array(out.prefix(most))
+    }
+
+    /// `text` with only those changes made that replace something misspelled, or the same letters written apart.
+    static func apply(_ changes: [(words: Range<Int>, heard: String, name: String)], to text: String,
+                      misspelled: ([String]) async -> Set<String> = misspelled) async -> String {
+        var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        let letters = { (s: String) in s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        var changed = false
+        for c in changes.sorted(by: { $0.words.lowerBound > $1.words.lowerBound }) {
+            guard !c.words.isEmpty, c.words.upperBound <= words.count,
+                  words[c.words].joined(separator: " ") == c.heard else { continue }   // counted differently
+            if letters(c.heard) != letters(c.name) {
+                // Anything in capitals passes as an abbreviation.
+                let said = words[c.words].map { $0 == $0.uppercased() ? $0.capitalized : $0 }
+                if await misspelled(said).isEmpty { continue }
+            }
+            let end = String(c.heard.reversed().prefix { ".,?!;:".contains($0) }.reversed())
+            words.replaceSubrange(c.words, with: [c.name + end])
+            changed = true
+        }
+        return changed ? words.joined(separator: " ") : text
+    }
+
+    /// Those that macOS's spelling checker doesn't know. It knows common names ("Hannah", "London").
+    static func misspelled(_ words: [String]) async -> Set<String> {
+        var out = Set<String>()
+        for start in stride(from: 0, to: words.count, by: 100) {   // 4 ms each: the main thread has more to do
+            out.formUnion(await check(words[start..<min(start + 100, words.count)].joined(separator: "\n")))
         }
         return out
     }
 
-    /// `text` with only those changes made that replace something misspelled, or the same letters written apart.
-    public static func apply(_ changes: [(words: Range<Int>, heard: String, name: String)], to text: String,
-                             isWord: (String) -> Bool = isWord) -> String {
-        var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        for c in changes.sorted(by: { $0.words.lowerBound > $1.words.lowerBound }) {
-            guard c.words.upperBound <= words.count, !c.words.isEmpty,
-                  words[c.words].joined(separator: " ") == c.heard else { continue }   // counted differently
-            let same = letters(c.heard) == letters(c.name)
-            guard same || words[c.words].contains(where: { !isWord($0) }) else { continue }
-            let end = String(c.heard.reversed().prefix { ".,?!;:".contains($0) }.reversed())
-            words.replaceSubrange(c.words, with: [c.name + end])
+    @MainActor private static func check(_ text: String) -> Set<String> {
+        var out = Set<String>(), at = 0
+        let text = text as NSString
+        while at < text.length {
+            let r = NSSpellChecker.shared.checkSpelling(of: text as String, startingAt: at, language: "en", wrap: false,
+                                                        inSpellDocumentWithTag: 0, wordCount: nil)
+            if r.length == 0 { break }
+            out.insert(text.substring(with: r))
+            at = r.location + r.length
         }
-        return words.joined(separator: " ")
-    }
-
-    private static func letters(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
-
-    /// Spelled right, names included ("Hannah", "London"), by macOS's spelling checker.
-    public static func isWord(_ s: String) -> Bool {
-        var w = s.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        if w == w.uppercased() { w = w.capitalized }   // anything in capitals passes as an abbreviation
-        if w.isEmpty { return true }
-        return NSSpellChecker.shared.checkSpelling(of: w, startingAt: 0, language: "en", wrap: false,
-                                                   inSpellDocumentWithTag: 0, wordCount: nil).length == 0
+        return out
     }
 }

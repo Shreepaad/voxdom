@@ -103,6 +103,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSLog("voxdom: speech model failed to load: %@", "\(error)")
                 self?.hud.setPart("Speech recognition", .failed)
             }
+            do { try await Transcriber.shared.loadNames() } catch { NSLog("voxdom: names model failed to load: %@", "\(error)") }
             do {
                 let s = try await Voice.shared.load()
                 NSLog("voxdom: voice ready in %.1fs (Neural Engine)", s)
@@ -200,6 +201,7 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hud.begin(dictating: dictate)
         recording.reset()
+        Task.detached { await Transcriber.shared.favour([]) }   // those of the last screen
         // Mic first: every millisecond before it runs is speech that gets cut off.
         do { try mic.start() } catch { hud.set(.error, line: "Mic error: \(error.localizedDescription)"); return }
         stopSaying()
@@ -359,6 +361,15 @@ final class Daemon: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Main thread only.
     func handle(_ m: [String: Any]) {
         let type = m["type"] as? String ?? ""
+        if type == "names" {   // on screen when the key went down
+            guard !dictating else { return }
+            let names = m["names"] as? [String] ?? [], rec = recording
+            Task.detached {
+                await Transcriber.shared.favour(names)
+                rec.forgetPartial()   // heard without them
+            }
+            return
+        }
         if dictation.holds(m) {
             // Its time limit waits until you can see it (see endDictation).
             if type == "confirm_request" { link.send(["type": "confirm_shown", "shown": false]) }

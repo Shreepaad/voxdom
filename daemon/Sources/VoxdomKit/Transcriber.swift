@@ -13,6 +13,9 @@ public actor Transcriber {
 
     private var asr: AsrManager?
     private var layers = 0
+    private var names: CtcModels?       // checks for favoured names, once it's loaded
+    private var favoured: Favoured?
+    private var lists = 0
     private let readyFlag = OSAllocatedUnfairLock(initialState: false)
 
     /// Safe to check from any thread.
@@ -22,6 +25,7 @@ public actor Transcriber {
     /// later loads are offline) and warms it. Returns the seconds it took.
     public func load() async throws -> TimeInterval {
         let t0 = Date()
+        Self.keepQuiet()
         let models = try await AsrModels.downloadAndLoad(version: .v3)
         let m = AsrManager(config: .default)
         try await m.loadModels(models)
@@ -32,14 +36,36 @@ public actor Transcriber {
         return Date().timeIntervalSince(t0)
     }
 
+    /// The small model that checks for names (98 MB, downloaded once like the other). Without it all works as before.
+    public func loadNames() async throws {
+        Self.keepQuiet()
+        let m = try await CtcModels.downloadAndLoad()
+        // The first check compiles for the chip.
+        if let f = await Favoured(["Siobhan"], models: m) { _ = await run(SpeechGate.tone(seconds: 1), f) }
+        names = m
+    }
+
+    /// FluidAudio's warnings and debug lines can have the names and what was said in them.
+    static func keepQuiet() { AppLogger.minimumLevel = .error }
+
+    /// Names to expect until the next call; none for []. See Favoured.
+    public func favour(_ list: [String]) async {
+        lists += 1
+        let this = lists
+        favoured = nil
+        guard !list.isEmpty, let names else { return }
+        let f = await Favoured(list, models: names)
+        if this == lists { favoured = f }   // the key may have gone down again meanwhile
+    }
+
     /// 16 kHz mono samples in [-1, 1]. Returns "" unless someone actually spoke.
     public func transcribe(_ samples: [Float]) async -> String {
         guard samples.count >= 1600, SpeechGate.hasSpeech(samples) else { return "" }
-        let text = await run(samples)
+        let text = await run(samples, favoured)
         return SpeechGate.isFiller(text) ? "" : text
     }
 
-    private func run(_ samples: [Float]) async -> String {
+    private func run(_ samples: [Float], _ favoured: Favoured? = nil) async -> String {
         guard let asr else { return "" }
         var audio = samples
         let need = ASRConstants.minimumRequiredSamples(forSampleRate: 16000)
@@ -47,7 +73,8 @@ public actor Transcriber {
         var state = TdtDecoderState.make(decoderLayers: layers)
         // .english keeps the multilingual model to Latin letters (it once wrote English as Cyrillic).
         guard let r = try? await asr.transcribe(audio, decoderState: &state, language: .english) else { return "" }
-        return r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = await favoured?.corrected(r, audio: audio) ?? r.text
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -73,6 +100,7 @@ public final class Recording: @unchecked Sendable {
     }
 
     public func snapshot() -> [Float] { lock.withLock { samples } }
+    public func forgetPartial() { lock.withLock { partial = nil } }
     public func setPartial(count: Int, text: String) { lock.withLock { partial = (count, text) } }
     public func latestPartial() -> (count: Int, text: String)? { lock.withLock { partial } }
 }

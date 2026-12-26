@@ -14,10 +14,11 @@ import threading
 import time
 import traceback
 
-from ..brain import dictation, prompt
-from ..brain.agent import Agent
+from ..brain import dictation, prompt, sites
+from ..brain.agent import Agent, _names
 from ..brain.llm import DEFAULT_MODEL, LLM, MLXWorker
 from ..brain.memory import Memory
+from ..brain.soundalike import expected
 from ..brain.splash import SplashLLM
 from ..browser.cdp import CDPError
 from ..browser.extension import ExtensionHub
@@ -276,6 +277,7 @@ class Engine:
         needed = lambda: self.prefetch is asyncio.current_task()
         if needed():
             self._read_ahead(tree)
+            await self._send_names(tree)
         selection = ""
         try:
             selection = await asyncio.wait_for(env.read_selection(), 1.0)
@@ -284,6 +286,14 @@ class Engine:
         if selection and needed():
             self._read_ahead(tree, selection)
         return env, tree, selection
+
+    async def _send_names(self, tree) -> None:
+        """Names on screen, for the speech recognizer. Only to the app, and never logged."""
+        try:
+            if self.daemon is not None:
+                await self.daemon.send({"type": "names", "names": expected(_names(tree), prompt.APPS, sites.SEARCH)})
+        except Exception:  # noqa: BLE001
+            pass   # it's heard as before, without them
 
     def _read_ahead(self, tree, selection: str | None = None) -> None:
         if self.llm is None:

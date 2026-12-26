@@ -69,6 +69,7 @@ All JSON, broadcast to the daemon and to the CLI that started the request:
 - `confirm_request {reason, rect}` (sent again if the answer wasn't clear) · `confirm_result {ok}` (always follows, also when stopped)
 - `speech_delta {text}` · `speech_end`
 - `say {utterance, text}`: speak this phrase (the daemon synthesizes it) · `audio_stop {utterance}`
+- `names {names}`: names on screen, of apps and of sites, sent when the key goes down so they are heard right. Only to the daemon, never logged
 - `inspect_step`, `inspect_text`, `inspect_result`, `inspect_settle`: what the model saw, wrote and got back. Only while the Inspector is open; never saved
 - `agent_done {status, speech}` · `error {message}`
 

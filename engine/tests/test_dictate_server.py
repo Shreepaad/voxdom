@@ -195,6 +195,31 @@ def test_reading_ahead_stops_when_nothing_comes_of_it(tmp_path):
         assert ahead[-1][1].is_set() and not prompts, request
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_app_alone_gets_the_names_on_screen(tmp_path, caplog, fails):
+    caplog.set_level("DEBUG")
+    eng, sent = engine(tmp_path)
+    got = []
+
+    class App:
+        async def send(self, m):
+            got.append(m)
+            if fails: raise OSError
+    env = FakeEnv(screen("App: Messages", "Thandiwe Okoro, see you at 5", els=[el(1, "row", "Priyantha Devar")]))
+    async def make_env(context, target="auto"): return env
+    async def selection(): return ""
+    eng._env, env.read_selection, eng.daemon = make_env, selection, App()
+    eng.llm.prefill_screen = lambda *a, **k: None
+
+    async def go():
+        await eng._ptt_down({})
+        return await eng.prefetch
+    assert asyncio.run(go())[1] is env.tree     # the screen is there even if it couldn't be sent
+    names = got[0]["names"]
+    assert got[0]["type"] == "names" and {"Thandiwe Okoro", "Priyantha Devar", "leetcode"} <= set(names)
+    assert not any("names" in e for e in sent) and "Thandiwe" not in caplog.text
+
+
 def test_nothing_said_or_shown_reaches_the_logs(tmp_path, caplog):
     caplog.set_level("DEBUG")
     eng, _ = engine(tmp_path, link=Link())
