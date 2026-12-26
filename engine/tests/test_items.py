@@ -304,7 +304,7 @@ def test_an_endless_list_stops_at_the_limit_and_says_so():
 @live
 def test_an_open_dialog_is_kept_on_a_page_with_too_many_buttons():
     page_ = "".join(f"<button>B{i}</button>" for i in range(160))
-    html = page_ + "<div role=dialog aria-label=Sure style='position:fixed;top:0;left:0;background:#fff'><p>Delete it for good?</p><button>Keep</button><button>Delete</button></div>"
+    html = page_ + "<div role=dialog aria-label=Sure style='position:fixed;top:400px;left:0;background:#fff'><p>Delete it for good?</p><button>Keep</button><button>Delete</button></div>"
 
     async def steps(s, page):
         from voxdom.browser.tree import snapshot

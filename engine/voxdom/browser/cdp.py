@@ -29,6 +29,16 @@ class CDP:
         self._pending: dict[int, asyncio.Future] = {}
         self._listeners: dict[str, list[Callable[[dict, str | None], Any]]] = defaultdict(list)
         self._reader = asyncio.create_task(self._read_loop())
+        self.frames: dict[str, str] = {}   # frames of other sites, which run in processes of their own -> their session
+        self.on("Target.attachedToTarget", self._frame_attached)
+        self.on("Target.detachedFromTarget", self._frame_detached)
+
+    def _frame_attached(self, params: dict, _sid) -> None:
+        if params.get("targetInfo", {}).get("type") == "iframe":
+            self.frames[params["targetInfo"]["targetId"]] = params["sessionId"]
+
+    def _frame_detached(self, params: dict, _sid) -> None:
+        self.frames = {f: s for f, s in self.frames.items() if s != params.get("sessionId")}
 
     @classmethod
     async def connect(cls, port: int = DEFAULT_PORT) -> "CDP":
@@ -121,6 +131,24 @@ class Page:
     async def send(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
         return await self.cdp.send(method, params, self.session_id, timeout=timeout)
 
+    async def watch_frames(self) -> None:
+        """Have the browser attach to the frames in it that come from other sites. Asked again each time: a tab the
+        extension let go of forgets it."""
+        try:
+            await self.send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True,
+                                                     "filter": [{"type": "iframe", "exclude": False}]})
+        except CDPError:   # an extension from before this
+            pass
+
+    def within(self, frame_id: str | None) -> "Page":
+        """This page, or the frame in it that runs in a process of its own."""
+        sid = self.cdp.frames.get(frame_id or "")
+        return self if sid in (None, self.session_id) else Frame(self, frame_id, sid)
+
+    async def corner(self) -> tuple[float, float]:
+        """Where its top left corner is in the tab."""
+        return 0.0, 0.0
+
     async def evaluate(self, expression: str, await_promise: bool = False) -> Any:
         r = await self.send("Runtime.evaluate", {
             "expression": expression, "returnByValue": True, "awaitPromise": await_promise,
@@ -128,6 +156,32 @@ class Page:
         if "exceptionDetails" in r:
             raise CDPError(r["exceptionDetails"].get("text", "evaluate failed"))
         return r.get("result", {}).get("value")
+
+
+class Frame(Page):
+    """A frame of another site inside a page. Everything about its elements is asked of the frame; the mouse
+    and the keys go to the tab, as they would by hand."""
+
+    def __init__(self, parent: Page, frame_id: str, session_id: str):
+        super().__init__(parent.cdp, parent.target_id, session_id, parent.url, parent.title)
+        self.parent, self.frame_id = parent, frame_id
+
+    async def send(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+        if method.startswith("Input."):
+            return await self.parent.send(method, params, timeout)
+        return await super().send(method, params, timeout)
+
+    async def corner(self) -> tuple[float, float]:
+        top = (await self.send("Page.getFrameTree"))["frameTree"]["frame"]   # its element can be in a frame of this one
+        outer: Page = self.parent
+        try:
+            owner = await outer.send("DOM.getFrameOwner", {"frameId": top["id"]})
+        except CDPError:   # deeper down: in another frame of the page
+            outer = self.parent.within(top.get("parentId"))
+            owner = await outer.send("DOM.getFrameOwner", {"frameId": top["id"]})
+        quad = (await outer.send("DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]}))["model"]["content"]
+        x, y = await outer.corner()
+        return x + quad[0], y + quad[1]
 
 
 class Browser:

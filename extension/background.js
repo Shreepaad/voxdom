@@ -24,9 +24,11 @@ const COMMANDS = new Set([
   "Page.enable", "Page.getFrameTree", "Page.getLayoutMetrics", "Page.getNavigationHistory",
   "Page.navigate", "Page.navigateToHistoryEntry",
   "Runtime.callFunctionOn", "Runtime.evaluate",
+  "DOM.getBoxModel", "DOM.getFrameOwner", "Target.setAutoAttach"
 ]);
 const EVENTS = new Set([
   "Network.loadingFailed", "Network.loadingFinished", "Network.requestWillBeSent", "Page.loadEventFired",
+  "Target.attachedToTarget", "Target.detachedFromTarget"
 ]);
 
 let port = null;
@@ -34,6 +36,7 @@ let lastTry = 0;
 let failures = 0;
 const opened = new Set();     // tabs Voxdom asked for since it connected
 const attached = new Set();
+const frames = new Map();   // sessions of frames from other sites -> the tab they are in
 let releaseTimer = null;
 
 const sid = (tabId) => `tab-${tabId}`;
@@ -117,6 +120,7 @@ async function attach(tabId) {
 function releaseAll() {
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
   attached.clear();
+  frames.clear();
 }
 
 function info(t) {
@@ -126,12 +130,13 @@ function info(t) {
 
 async function run({ method, params = {}, sessionId }) {
   if (sessionId) {
-    const tabId = tabOf(String(sessionId).replace("tab-", ""));
-    if (!opened.has(tabId)) throw new Error(`no session ${sessionId}`);
+    const inFrame = frames.has(sessionId);
+    const tabId = inFrame ? frames.get(sessionId) : tabOf(String(sessionId).replace(/^tab-/, ""));
+    if (!tabId || !opened.has(tabId)) throw new Error(`no session ${sessionId}`);
     if (!COMMANDS.has(method)) throw new Error(`${method} isn't available through the extension`);
     if (method === "Page.navigate") webOnly(params.url);
     await attach(tabId);
-    return chrome.debugger.sendCommand({ tabId }, method, params);
+    return chrome.debugger.sendCommand(inFrame ? { tabId, sessionId } : { tabId }, method, params);
   }
   switch (method) {
     case "Voxdom.activeTab": {
@@ -172,7 +177,12 @@ async function run({ method, params = {}, sessionId }) {
 }
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
-  if (EVENTS.has(method) && opened.has(src.tabId) && !src.sessionId) post({ method, params, sessionId: sid(src.tabId) });
+  if (src.tabId === undefined || !EVENTS.has(method) || !opened.has(src.tabId)) return;
+  if (method === "Target.attachedToTarget" && params.targetInfo && params.targetInfo.type === "iframe") {
+    frames.set(params.sessionId, src.tabId);
+  }
+  if (method === "Target.detachedFromTarget") frames.delete(params.sessionId);
+  post({ method, params, sessionId: src.sessionId || sid(src.tabId) });
 });
 
 chrome.debugger.onDetach.addListener((src, reason) => {
