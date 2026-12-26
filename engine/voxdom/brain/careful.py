@@ -15,6 +15,7 @@ _FIELDS = {"textbox", "textarea", "textfield", "combobox", "searchbox", "searchf
 _HEADER = ("Page:", "App:", "Tabs:", "Menus:", "Shortcuts:", "Media:", "Focused:", "Every element also")
 AROUND = 8          # lines of a question that isn't in a dialog, on either side of the button
 SMALL = 25          # a whole screen of at most so many lines may be nothing but a question
+ANSWERS = 4         # a question has at most so many buttons
 
 
 def bare(line: str) -> str:
@@ -57,6 +58,8 @@ def question(tree, el, was: str) -> list[str]:
         while b - at < AROUND and fresh(b + 1):
             b += 1
         block = lines[a:b + 1]
+        if len(re.findall(r"\[\d+\] ", "\n".join(block if same_page else lines))) > ANSWERS:
+            return []
     says = words(block)
     if not says or all(bare(ln) in before for ln in block):
         return []
@@ -107,7 +110,8 @@ def says_so(el, request: str, tree) -> str:
     named = _named(el.context, request)
     if not (named or plain or _ON & set(el.states or [])):
         return ""
-    return "other" if el.context and not named and plain else "so"
+    others = any(e is not el and e.name == el.name and e.context != el.context for e in tree.elements.values())
+    return "other" if el.context and not named and (plain or others) else "so"
 
 
 def _named(context: str | None, request: str) -> bool:

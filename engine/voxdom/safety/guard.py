@@ -67,10 +67,10 @@ class Guard:
         same = " ".join(el.name.lower().split()) == " ".join(button.lower().split())
         return same or not _risky_label(el.name, el.role)
 
-    def agreed(self, name: str, reasons: list[str]) -> bool:
-        """The risky words of this button were all in a question that was answered with yes."""
+    def agreed(self, name: str, before: list[str]) -> bool:
+        """The risky words of this button were all on one that the user said yes to."""
         words = lambda t: {m.lower() for m in _RISKY.findall(t)}
-        return bool(words(name)) and any(words(name) <= words(r) for r in reasons)
+        return bool(words(name)) and any(words(name) <= words(b) for b in before)
 
     def check(self, action: dict, tree=None) -> Verdict:
         try:

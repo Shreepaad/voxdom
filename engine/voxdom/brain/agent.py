@@ -160,7 +160,7 @@ class Agent:
         self._same_error: dict[tuple, int] = {}     # (page, action without its numbers, error) -> times
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
         self._first_screen = ""                     # before it did anything
-        self._yes_to: list[str] = []                # what the user was asked and said yes to
+        self._yes_to: list[str] = []                # buttons the user said yes to
         self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
         self._unsure: dict | None = None            # one that can't be pressed twice, and nothing shows if it worked
 
@@ -445,7 +445,8 @@ class Agent:
                     elif self._not_picked(tree, history) or await self._surely_not_done(msgs):
                         result = AgentResult("stuck", _NOT_DONE)
                     else:
-                        result = AgentResult("done", "Done." if already >= 2 or worked or "it worked" in detail else
+                        result = AgentResult("done", "It's like that already." if already >= 2 and not self._worked else
+                                             "Done." if already >= 2 or worked or "it worked" in detail else
                                              "I did that, but I don't see a change on screen.")
                     break
                 if refusals >= 2 and not self._own_up:   # more tries got nowhere either: say what isn't done
@@ -1759,7 +1760,8 @@ class Agent:
         if p > LOSES:
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
             verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
-        elif says and verdict.needs_confirmation and not person and self.guard.agreed(name, self._yes_to):
+        elif says and verdict.needs_confirmation and not person and self.guard.agreed(name, self._yes_to) \
+                and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
@@ -1771,7 +1773,7 @@ class Agent:
                 _emit(emit, {"type": "confirm_result", "ok": ok})
             if not ok:
                 return "cancelled", "user declined"
-            self._yes_to.append(verdict.reason)
+            self._yes_to.append(name)
             if person:
                 self._agreed.add(self._open_with(tree))
 

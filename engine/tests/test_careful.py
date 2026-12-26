@@ -85,6 +85,8 @@ def test_buttons_that_ask_nothing_are_not_looked_at():
     other = screen('Page: "Next"', *(f"Line {i}" for i in range(30)), '[5] button "Go"', els=[el(5, "button", "Go")])
     assert careful.question(form, form.elements[2], PAGE.text()) == []
     assert careful.question(other, other.elements[5], PAGE.text()) == []          # a new page isn't a question
+    listed = screen('Page: "Doc"', *(f'[{i}] button "B{i}"' for i in range(1, 7)), "Some new text here", els=[el(i, "button", f"B{i}") for i in range(1, 7)])
+    assert careful.question(listed, listed.elements[6], PAGE.text()) == []        # too many answers
     assert careful.question(PAGE, PAGE.elements[1], PAGE.text()) == []
     assert careful.question(PAGE, None, PAGE.text()) == []                        # Enter, and no dialog
 
@@ -195,6 +197,13 @@ def test_what_is_so_already_presses_nothing(request_, press, done):
     env = FakeEnv(PEOPLE)
     res, _, _ = go(request_, [f"click {press}\n"], env)
     assert bool(env.done) == done, res.steps[0]["detail"]
+
+
+def test_someone_else_being_followed_says_nothing_about_them():
+    alan = row("Alan Turing", "Following", "Message", pressed=True, first=3)
+    t = screen('Page: "People"', OMAR[0], alan[0], els=OMAR[1] + alan[1])
+    assert careful.says_so(t.elements[3], "follow Priya", t) == "other"
+    assert careful.says_so(t.elements[3], "follow Alan", t) == "so"
 
 
 def test_a_place_with_such_a_name_is_not_a_state():
