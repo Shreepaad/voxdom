@@ -201,3 +201,38 @@ async def _limits(cdp_port, site):
 
 def test_the_extension_does_only_what_voxdom_needs_and_reconnects(setup):
     asyncio.run(_limits(*setup))
+
+
+# It lets go of a tab after 15 s without a command.
+LET_GO_S = 17
+
+
+async def _after_letting_go(cdp_port, site):
+    hub = ExtensionHub()
+    await hub.start()
+    ext = await hub.wait_for_browser(30)
+    web = BrowserSession(ext)
+    page = await web.refresh_page()
+    await A.navigate(page, site + "/article.html?framed")
+    await page.evaluate("""document.body.prepend(Object.assign(document.createElement("iframe"), {title: "Sign up", width: 600, height: 400,
+        src: location.origin.replace("127.0.0.1", "localhost") + "/form.html"}))""")
+    await asyncio.sleep(0.8)
+    await web.snapshot()
+    reads = []
+    for _ in range(2):   # several commands at once, on a tab to attach to again
+        await asyncio.sleep(LET_GO_S)
+        reads.append(len((await web.snapshot()).elements))
+    field = next(e for e in web.tree.elements.values() if e.name == "First name")
+    await asyncio.sleep(LET_GO_S)   # the user thinks about it, then answers
+    clicked = await web.execute({"tool": "click", "element_id": field.id})
+    await asyncio.sleep(LET_GO_S)
+    await web.execute({"tool": "type", "element_id": field.id, "text": "Ada"})
+    value = next(e.value for e in (await web.snapshot()).elements.values() if e.name == "First name")
+    await _stop(hub)
+    return reads, clicked, value
+
+
+def test_a_tab_it_let_go_of_is_read_and_its_frames_used_again(setup):
+    reads, clicked, value = asyncio.run(_after_letting_go(*setup))
+    assert reads[0] == reads[1] > 0
+    assert clicked.ok and "via DOM" not in clicked.detail and value == "Ada", (clicked, value)   # a real click, in the frame
