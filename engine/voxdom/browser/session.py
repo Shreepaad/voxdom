@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..safety.untrusted import shows
 from . import actions as A
 from . import items
 from .cdp import Browser, Page
@@ -88,8 +89,10 @@ class BrowserSession:
         targets = self._tabs = await self.browser.page_targets()
         self.shown_as = {i: str(i) for i in range(1, len(targets) + 1)}
         if len(targets) > 1:
-            tabs = " · ".join(f'{i + 1}. {with_site(t["title"][:45], t)}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
-                              for i, t in enumerate(targets))
+            # (a title with " · 3. Bank" in it would read as one more tab)
+            names = self.tree.tab_names = {i: re.sub(r"·(?=\s*\d+\.)", "-", with_site(" ".join(t["title"].split())[:45], t)) for i, t in enumerate(targets, 1)}
+            self.tree.this_tab = next((i for i, t in enumerate(targets, 1) if t["targetId"] == self.tree.target_id), 0)
+            tabs = " · ".join(f"{i}. {name}" + (" (this tab)" if i == self.tree.this_tab else "") for i, name in names.items())
             self.tree.lines.insert(1, f"Tabs: {tabs}")
         return self.tree
 
@@ -102,10 +105,27 @@ class BrowserSession:
 
     # ------------------------------------------------------------- persistence (CLI)
 
+    async def hrefs(self, ids: list[int]) -> list[str]:
+        return [u for i in ids if (u := await A.link_href(self.page, self.element(i)))]
+
+    async def label_at(self, point: str) -> str:
+        """What a click at "x,y" would press ("" if nothing there has a name)."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        return await self.page.evaluate("""((x, y) => {
+            let e = document.elementFromPoint(x, y);
+            while (e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y) && e.shadowRoot.elementFromPoint(x, y) !== e)
+                e = e.shadowRoot.elementFromPoint(x, y);
+            e = e && e.closest('button,a,input,summary,[role=button],[role=link],[role=menuitem],[role=option]');
+            return e ? (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim().slice(0, 200) : '';
+        })(%f, %f)""" % (x, y)) or ""
+
     def save_state(self) -> None:
         if self.tree:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            (STATE_DIR / "last_tree.json").write_text(json.dumps(self.tree.to_json()))
+            p = STATE_DIR / "last_tree.json"
+            p.touch(mode=0o600)
+            p.chmod(0o600)
+            p.write_text(json.dumps(self.tree.to_json()))
 
     def load_state(self) -> TreeSnapshot | None:
         p = STATE_DIR / "last_tree.json"
@@ -339,6 +359,12 @@ class BrowserSession:
         if self.page is not None:
             quiet, cap = self.SETTLE.get(kind, self.SETTLE["full"])
             await A.wait_settle(self.page, quiet_ms=quiet, cap_ms=cap)
+
+    async def has_address(self, url: str) -> bool:
+        """The page in front links to this very address, or shows it."""
+        page = self.page or await self.refresh_page()
+        found = await page.evaluate("[...document.links].map(a => a.href).join('\\n') + '\\n' + (document.body ? document.body.innerText : '')")
+        return shows(found or "", url)
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         """Element rect in macOS screen points (for the HUD highlight)."""

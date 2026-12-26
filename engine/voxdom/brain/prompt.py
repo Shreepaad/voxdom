@@ -6,6 +6,7 @@ Layout (static parts first so their KV cache is computed once):
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 
@@ -489,7 +490,7 @@ def checkpoints(text: str) -> list[int]:
     lines (app, menus, shortcuts / page, tabs), which stay the same while the rest of the screen
     changes, and just before CHECKPOINT (after the whole screen). A step whose screen changed
     then re-reads only from the first changed line instead of the whole screen."""
-    end = text.rfind(CHECKPOINT)
+    end = text.rfind("\n" + CHECKPOINT) + 1   # not one in a text that was read
     if end <= 0:
         return []
     scr = text.rfind("Screen:\n", 0, end)
@@ -515,7 +516,7 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
     parts = ["Screen:", screen]
     if selection:
         sel = selection if len(selection) < 1500 else selection[:1500] + "…"
-        parts.append(f'Selected text: "{sel}"')
+        parts.append(f"Selected text: {json.dumps(sel, ensure_ascii=False)}")   # on one line, whatever is in it
     if extra:
         parts.append(extra)
     if history and memory:

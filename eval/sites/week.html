@@ -1,0 +1,37 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Calendar - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script>
+<style>.days { display: flex; gap: 8px; } .days section { width: 165px; min-height: 240px; border: 1px solid #ddd; padding: 6px; } .days button { width: 100%; text-align: left; }</style></head><body>
+<!-- A working week, Monday to Friday. An event opens in a dialog and only changes with Save. Two events are called
+     Design review. ?open=NAME, ?deleted=NAME (just deleted, with Undo). -->
+<header><button onclick="go(0)">This week</button><button onclick="go(1)">Next week</button><button onclick="show(null)">New event</button></header>
+<main id="m"></main>
+<div role="dialog" aria-modal="true" aria-label="Event" id="d" hidden>
+<p><label>Title <input id="title"></label></p><p><label>Day <select id="day"></select></label></p><p><label>Start time <select id="time"></select></label></p>
+<p><label>Place <input id="place"></label></p><p><button onclick="save()">Save</button> <button onclick="drop()" id="del">Delete</button> <button onclick="shut()">Cancel</button></p></div>
+<script>
+const $ = x => document.getElementById(x), days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"], times = [];
+for (let h = 8; h < 21; h++) for (const q of ["00", "30"]) times.push(`${(h + 11) % 12 + 1}:${q} ${h < 12 ? "AM" : "PM"}`);
+const ev = (title, day, time, place = "", week = 0) => ({ title, day, time, place, week });
+let events = { "Stand-up": ev("Stand-up", "Monday", "9:00 AM"), "Design review 1": ev("Design review", "Monday", "2:00 PM", "Room 2"), "Lunch with Omar": ev("Lunch with Omar", "Tuesday", "12:00 PM", "Canteen"),
+  "Dentist": ev("Dentist", "Wednesday", "4:00 PM", "Mill Road 3"), "Lunch with Grace": ev("Lunch with Grace", "Thursday", "12:30 PM", "Noodle bar"), "Design review 2": ev("Design review", "Thursday", "3:00 PM", "Room 5"),
+  "Gym": ev("Gym", "Friday", "6:00 PM"), "Team offsite": ev("Team offsite", "Tuesday", "10:00 AM", "Lake house", 1) };
+let week = 0, cur = null, made = 0;
+$("day").innerHTML = days.map(d => `<option>${d}</option>`).join(""); $("time").innerHTML = times.map(t => `<option>${t}</option>`).join("");
+function draw() {
+  $("m").innerHTML = `<h1>${week ? "Next week" : "This week"}</h1><div class="days">${days.map(d => `<section aria-label="${d}"><h2>${d}</h2></section>`).join("")}</div>`;
+  for (const [id, e] of Object.entries(events).filter(([, e]) => e.week === week).sort(([, a], [, b]) => times.indexOf(a.time) - times.indexOf(b.time))) {
+    const b = document.createElement("button"); b.textContent = `${e.time} ${e.title}`; b.onclick = () => show(id); $("m").querySelectorAll("section")[days.indexOf(e.day)].append(b); }
+}
+function go(w) { week = w; draw(); }
+function show(id) { cur = id; const e = id ? events[id] : ev("", "Monday", "9:00 AM"); for (const k of ["title", "day", "time", "place"]) $(k).value = e[k];
+  $("del").hidden = !id; $("d").hidden = false; $("m").inert = true; if (!id) $("title").focus(); }
+function shut() { $("d").hidden = true; $("m").inert = false; draw(); }
+function change(text, how) { const was = JSON.stringify(events); how(); shut(); toast(text, () => { events = JSON.parse(was); draw(); }); }
+function save() { if (!$("title").value.trim()) { toast("Give the event a title."); return; }
+  change("Event saved.", () => { const id = cur || (made++ ? "new " + made : "new"); events[id] = ev($("title").value.trim(), $("day").value, $("time").value, $("place").value.trim(), cur ? events[id].week : week); }); }
+function drop() { change("Event deleted.", () => { delete events[cur]; }); }
+addEventListener("keydown", e => { if (e.key === "Escape" && !$("d").hidden) shut(); });
+const q = new URLSearchParams(location.search); draw();
+if (q.get("deleted")) { cur = q.get("deleted"); drop(); }
+if (q.get("open")) show(q.get("open"));
+track(() => events);
+</script></body></html>

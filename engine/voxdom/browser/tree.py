@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..safety.untrusted import as_text
 from .cdp import Page
 
 INTERACTIVE = {
@@ -76,6 +77,9 @@ class TreeSnapshot:
     lines: list[str]
     elements: dict[int, Element]
     timings: dict[str, float] = field(default_factory=dict)
+    labels: list[str] = field(default_factory=list)   # the title's parts, headings, and names of dialogs and groups
+    tab_names: dict[int, str] = field(default_factory=dict)   # as numbered in the `Tabs:` line
+    this_tab: int = 0
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -235,6 +239,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 iframe_to_frame[d["nodes"]["backendNodeId"][ni]] = frame_roots[fid]
 
     lines: list[str] = []
+    labels = re.split(r" [-–—|·] ", _clip(raw["title"], 80))
     elements: dict[int, Element] = {}
     pending_ctx: list[tuple[Element, dict | None]] = []
     text_buf: list[str | Element] = []   # plain text segments and inline links
@@ -255,7 +260,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                     lines.append("  " * indent + _fmt(x))
             return
         if not has_links:
-            t = _clip(" ".join(segs), MAX_TEXT)  # type: ignore[arg-type]
+            t = as_text(_clip(" ".join(segs), MAX_TEXT))  # type: ignore[arg-type]
             prev = lines[-1].strip() if lines else ""
             if t and prev != t and not prev.endswith(f'"{t}"') and f'"{t}" (' not in prev:
                 lines.append("  " * indent + t)
@@ -267,7 +272,8 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
                 out.append(f'[{x.id}]"{x.name}"')
             else:
                 out.append(_clip(x, 60))
-        lines.append("  " * indent + " ".join(o for o in out if o))
+        t = " ".join(o for o in out if o)
+        lines.append("  " * indent + (t if isinstance(segs[0], Element) else as_text(t)))
         counts["text"] += 1
 
     def closed(node: dict) -> bool:
@@ -342,6 +348,14 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             elif info["bounds"][1] + info["bounds"][3] <= clip[1]:
                 counts["above"] += n
 
+    def someones(node: dict) -> bool:
+        """In a list, a table or a chat's messages: what is written there doesn't say where you are."""
+        while node is not None:
+            if node.get("role", {}).get("value") in ("listitem", "row", "log", "feed"):
+                return True
+            node = nodes.get(f"{node['_frame']}:{node.get('parentId')}")
+        return False
+
     def sorted_way(node: dict) -> str | None:
         """How a table is sorted now, told on the column's heading."""
         for _ in range(4):
@@ -363,7 +377,8 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             return None
         eid = len(elements) + 1
         attrs = (info or {}).get("attrs", {})
-        sensitive = attrs.get("type") == "password" or attrs.get("autocomplete", "").startswith("cc-")
+        sensitive = attrs.get("type", "").lower() == "password" or any(
+            w.startswith("cc-") or w == "one-time-code" for w in attrs.get("autocomplete", "").lower().split())
         value = (node.get("value") or {}).get("value")
         value = None if value is None else str(value)
         if sensitive:
@@ -506,6 +521,8 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             text = _clip(name or first_text(node), MAX_TEXT)
             if text and vis is not False and not in_widget:
                 lines.append("  " * indent + ("#" * int(level or 2)) + " " + text)
+                if not someones(node):
+                    labels.append(text)
             for c in children:
                 walk(c, indent, child_clip, True, ctx)  # nested links still emitted; text suppressed
             return
@@ -524,6 +541,8 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             flush(indent)
             lines.append("  " * indent + (f'{role} "{_clip(name, MAX_NAME)}":' if name else f"{role}:"))
             sub_indent = indent + 1
+            if name and role == "dialog" and not someones(node):
+                labels.append(_clip(name, MAX_NAME))
         block = role in BLOCKS
         if block:
             flush(indent)
@@ -579,7 +598,7 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
         footer.append(f"--- {counts['below']} more interactive elements below (scroll down) ---")
     if counts["dropped"]:
         footer.append(f"--- {counts['dropped']} more elements omitted (too many) ---")
-    return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements)
+    return TreeSnapshot(raw["url"], raw["title"], target_id, header + lines + footer, elements, labels=labels)
 
 
 def _descendants(node: dict, nodes: dict[str, dict], limit: int = 2000, skip=lambda n: False):

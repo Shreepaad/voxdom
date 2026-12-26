@@ -40,6 +40,8 @@ class CDP:
                 f"Chrome debug endpoint not reachable on port {port}. "
                 "Start it with scripts/chrome-debug.sh"
             ) from e
+        if not str(info.get("webSocketDebuggerUrl")).startswith((f"ws://127.0.0.1:{port}/", f"ws://localhost:{port}/")):
+            raise CDPError(f"what answers on port {port} isn't Chrome's debug port")
         ws = await websockets.connect(info["webSocketDebuggerUrl"], max_size=256 * 1024 * 1024)
         return cls(ws)
 

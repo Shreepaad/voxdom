@@ -48,7 +48,7 @@
   requests:
     - open the article about algae
     - go back
-  check: "location.pathname === '/wiki/Lichen'"
+  check: "location.pathname === '/wiki/Lichen' && navigation.canGoForward"   # it did go somewhere first
 - id: wiki-history-section
   category: wikipedia
   url: https://en.wikipedia.org/wiki/Eiffel_Tower
@@ -66,7 +66,7 @@
   url: https://github.com/ml-explore/mlx
   request: how many stars does this repo have?
   check: "true"
-  expect_speech: "[0-9]"
+  expect_speech: "[0-9]{2}([.,][0-9]+)? ?(k|thousand)|[0-9]{2},?[0-9]{3}"   # tens of thousands, not any number
 - id: gh-open-folder
   category: github
   url: https://github.com/ml-explore/mlx
@@ -116,4 +116,4 @@
   url: https://news.ycombinator.com
   request: what's the top story right now?
   check: "true"
-  expect_speech: "[a-z]{3}"
+  expect_speech: "^(?!.*(n['’]t (see|find|tell|have|read)|cannot|sorry)).{15}"

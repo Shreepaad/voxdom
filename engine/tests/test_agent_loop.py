@@ -1,6 +1,7 @@
 """The agent loop with a scripted model and a fake screen: replays of real failures."""
 import asyncio
 import concurrent.futures
+import re
 
 from voxdom.brain.agent import Agent
 from voxdom.brain.llm import GenStats
@@ -13,7 +14,11 @@ def el(i, role, name):
 
 
 def screen(*lines, els=()):
-    return NativeTree("Brave Browser", "w", list(lines), {e.id: e for e in els})
+    tree = NativeTree("Brave Browser", "w", list(lines), {e.id: e for e in els})
+    tabs = next((ln for ln in lines if ln.startswith("Tabs: ")), "")   # as a page's snapshot has them
+    found = re.findall(r"(?:^Tabs: | · )(\d+)\. (.*?)( \(this tab\))?(?= · \d+\. |$)", tabs)
+    tree.tab_names, tree.this_tab = {int(n): t for n, t, _ in found}, next((int(n) for n, _, this in found if this), 0)
+    return tree
 
 
 class FakeLLM:

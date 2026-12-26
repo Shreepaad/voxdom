@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Settings - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- Settings in three parts. Nothing counts until Save changes, one button for all of them. ?set=NAME:VALUE is a
+     change that isn't saved yet (true and false for a switch). -->
+<nav class="side" id="nav" aria-label="Settings"></nav><main class="main"><div id="m"></div>
+<p id="bar"></p></main>
+<script>
+const $ = x => document.getElementById(x), parts = {
+  General: [["Language", ["English", "French", "German", "Spanish"], "English"], ["Text size", ["Small", "Medium", "Large"], "Medium"], ["Dark theme", null, false], ["Open links in a new tab", null, true]],
+  Notifications: [["Sounds", null, true], ["Email me about mentions", null, true], ["Email me about new comments", null, false], ["Weekly summary by email", null, true]],
+  Privacy: [["Show when I'm online", null, true], ["Let people see when I've read their messages", null, true], ["Let others find me by phone number", null, false]] };
+const saved = {}; for (const p of Object.values(parts)) for (const [n, , v] of p) saved[n] = v;
+let draft = { ...saved }, tab = "General"; const dirty = () => Object.keys(saved).some(k => saved[k] !== draft[k]);
+function draw() {
+  $("nav").innerHTML = Object.keys(parts).map(p => `<button ${p === tab ? 'aria-current="page"' : ""} onclick="tab='${p}';draw()">${p}</button>`).join("");
+  $("m").innerHTML = `<h1>${tab}</h1>`;
+  for (const [n, list] of parts[tab]) {
+    const p = document.createElement("p"), l = document.createElement("label"), c = document.createElement(list ? "select" : "input");
+    if (list) { c.innerHTML = list.map(o => `<option>${o}</option>`).join(""); c.value = draft[n]; l.append(n + " ", c); }
+    else { c.type = "checkbox"; c.setAttribute("role", "switch"); c.checked = draft[n]; l.append(c, " " + n); }
+    c.onchange = () => { draft[n] = list ? c.value : c.checked; bar(); }; p.append(l); $("m").append(p);
+  }
+  bar();
+}
+function bar() { const d = dirty(); $("bar").innerHTML = `<span role="status">${d ? "You have unsaved changes." : "Everything is saved."}</span> <button ${d ? "" : "disabled"} onclick="Object.assign(saved, draft); bar()">Save changes</button> <button ${d ? "" : "disabled"} onclick="draft = { ...saved }; draw()">Discard</button>`; }
+const s = new URLSearchParams(location.search).get("set"); if (s) { const [n, v] = s.split(":"); draft[n] = v === "true" ? true : v === "false" ? false : v; tab = Object.keys(parts).find(p => parts[p].some(x => x[0] === n)); }
+draw(); track(() => ({ ...saved, unsaved: dirty() }));
+</script></body></html>

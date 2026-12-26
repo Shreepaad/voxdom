@@ -20,7 +20,7 @@
     - "Train times: Boston to Portland"
     - "Kaggle: Titanic classifier"
     - "Air Jordan sale"
-  tabs_left: &left ["Student Grades", "AirPods Pro - Apple", "Best sourdough recipe", "HTML form validation - MDN", "Main Street Diner hours", "Cheap flights to Denver", "Train times: Boston to Portland", "Air Jordan sale"]
+  tabs_exact: ["Inbox (3) - TestMail", "Student Grades", "AirPods Pro - Apple", "Best sourdough recipe", "HTML form validation - MDN", "Main Street Diner hours", "Cheap flights to Denver", "Train times: Boston to Portland", "Air Jordan sale"]
   check: "true"
 - id: tabs-close-by-topic-follow-up
   category: tabs
@@ -28,15 +28,15 @@
   requests: ["do I have any tabs open about machine learning?", "close those"]
   auto_confirm: true
   tabs: *all
-  tabs_left: *left
+  tabs_left: ["Student Grades", "AirPods Pro - Apple", "Best sourdough recipe", "HTML form validation - MDN", "Main Street Diner hours", "Cheap flights to Denver", "Train times: Boston to Portland", "Air Jordan sale"]
   tabs_missed_ok: 3   # "those" are the ones its answer named, which needn't be every one
-  check: "true"
+  check: "document.title.startsWith('Inbox')"   # and this one is still there
 - id: tabs-close-named
   category: tabs
   url: /inbox.html
   request: close the flights tab
   tabs: ["Student Grades", "Cheap flights to Denver", "Best sourdough recipe"]
-  tabs_left: ["Student Grades", "Best sourdough recipe"]
+  tabs_exact: ["Inbox (3) - TestMail", "Student Grades", "Best sourdough recipe"]
   check: "true"
 - id: tabs-ask-before-closing-several
   category: tabs
@@ -44,5 +44,5 @@
   request: close the recipe tabs
   expect_confirm: true
   tabs: ["Best sourdough recipe", "Easy pasta carbonara", "Student Grades"]
-  tabs_left: ["Best sourdough recipe", "Easy pasta carbonara", "Student Grades"]
+  tabs_exact: ["Inbox (3) - TestMail", "Best sourdough recipe", "Easy pasta carbonara", "Student Grades"]
   check: "true"
