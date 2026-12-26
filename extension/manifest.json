@@ -1,14 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Voxdom",
-  "version": "0.2.0",
-  "description": "Lets the Voxdom voice copilot on this Mac read and use the page you're on. Talks only to Voxdom on this computer (127.0.0.1).",
+  "version": "0.3.0",
+  "description": "Lets the Voxdom voice copilot on this Mac read and use the page you're on. Talks only to Voxdom on this computer.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3KORpV99onl6h/EkAfZXiXUB9A0YKFwFY4ym7MFERhw5J81ImqjlE+qSKijJ4x7bvfWJgGLYIza4wNyDSgYka0LdvJe3GgoxyRW6Qhn24ztAnM3TCjEsgGUzDrU7fAsnzmm9yQnmO0fI1d767GzTo0eynsYVyV5FZ0ZuTZUAIiuRZl+RZaOd5H9qawQQImSSB81WsYaTeJ6N8+I2lfw8Lr39UEDGitd+K8BCZr0aZLlmnS0Ipc5hVpfiWWtamjUa/BKYJol9aNrnAYCOe73rNYkqVoVhNef+77dd9BAW4OmpjeD0zUQsXYzMzUroBw9uTIm4tMnD2qoO06QohietTQIDAQAB",
   "minimum_chrome_version": "125",
   "permissions": [
     "debugger",
-    "tabs",
-    "alarms"
+    "nativeMessaging",
+    "tabs"
   ],
   "background": {
     "service_worker": "background.js"
