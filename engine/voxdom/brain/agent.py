@@ -169,6 +169,7 @@ class Agent:
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
         self._first_screen = ""                     # before it did anything
         self._yes_to: list[str] = []                # buttons the user said yes to
+        self._yes_who: set[str] = set()             # "send this to X (I heard Y)" questions they said yes to
         self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
         self._waiting: dict[str, float] = {}        # questions that came up, and how likely the screen waits for an answer
         self._open_question = ""                    # one that is still open at the end
@@ -1976,7 +1977,7 @@ class Agent:
         if p > LOSES:
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
             verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
-        elif says and self.guard.agreed(name, self._yes_to) and not person and not unsure \
+        elif says and self.guard.agreed(name, self._yes_to) and not person and (not unsure or unsure in self._yes_who) \
                 and "system-dialog" not in (el.states if el is not None else []):
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
@@ -1990,8 +1991,8 @@ class Agent:
             if not ok:
                 return "cancelled", "user declined"
             self._yes_to.append(name)
-            if unsure:   # they've said who: the app's own "Send?" after it isn't asked about with that again
-                self._doubtful = [(h, n) for h, n in self._doubtful if f"send this to {n[:40]} (" not in unsure]
+            if unsure:   # for the app's own "Send?" after it; another send is asked about again
+                self._yes_who.add(unsure)
             if person:
                 self._agreed.add(self._open_with(tree))
 

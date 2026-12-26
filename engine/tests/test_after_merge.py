@@ -1,5 +1,6 @@
 """What a review found after several branches were merged together."""
 import asyncio
+import time
 
 from test_agent_loop import FakeEnv, Worker, el, screen, yes
 from test_loading import Asked as Loads, Slow
@@ -13,15 +14,19 @@ CHAT = ('App: Pigeon | Window: "Elena Marsh"', '[1] textbox "Message"', '[2] but
 ELS = [el(1, "textbox", "Message"), el(2, "button", "Send")]
 
 
-def test_after_the_yes_to_a_name_the_apps_own_question_does_not_ask_it_again():
+def test_after_a_yes_the_apps_own_question_is_not_asked_again_but_the_next_send_is():
     def act(env, a):
         if a.get("element_id") == 2:
-            env.tree = screen(*CHAT[:1], 'dialog "Send?":', '  [3] button "Send now"', els=[el(3, "button", "Send now")])
+            env.tree = screen(CHAT[0], 'dialog "Send?":', '  [3] button "Send now"', els=[el(3, "button", "Send now")])
+        if a.get("element_id") == 3:   # on to another Elena
+            env.tree = screen('App: Pigeon | Window: "Elena Wood"', '[4] textbox "Message"', '[5] button "Send message"',
+                              els=[el(4, "textbox", "Message"), el(5, "button", "Send message")])
     t = Talk(FakeEnv(screen(*CHAT, els=ELS), act))
-    t.say("open my chat with Trelina and press send", ["click 2\n", "why: confirm it\nclick 3\n", "why: x\ndone\n"],
+    t.say("open my chat with Trelina, press send, then send the other draft",
+          ["click 2\n", "why: confirm it\nclick 3\n", "why: the other chat\nclick 5\n", "why: x\ndone\n", "why: x\ndone\n"],
           [("Trelina", "Elena")])
-    assert [a["element_id"] for a in t.env.done] == [2, 3]
-    assert [q for q in t.asked if "Trelina" in q] == ['send this to Elena (I heard "Trelina")']
+    assert [a["element_id"] for a in t.env.done] == [2, 3, 5]
+    assert [q for q in t.asked if "Trelina" in q] == ['send this to Elena (I heard "Trelina")'] * 2
 
 
 def test_what_was_heard_is_still_told_after_waiting_for_the_page():
@@ -50,27 +55,37 @@ class Page:
         return frame
 
 
-def test_a_frame_that_does_not_answer_is_waited_for_once(monkeypatch):
-    page = Page()
+def test_a_frame_that_did_not_answer_is_waited_for_briefly_and_comes_back(monkeypatch):
+    page, inner = Page(), []
 
     async def fetch(p):
         if p is not page:
             page.tried += 1
-            await asyncio.sleep(60)
+            if page.tried < 3:   # loading: no answer yet
+                await asyncio.sleep(60)
+            return {"snapshot": {"strings": []}, "metrics": {"layoutViewport": {}}, "frames": {"F": []}}
         snap = {"strings": ["IFRAME"], "documents": [{"nodes": {"nodeName": [0], "backendNodeId": [7], "attributes": [[]]},
                                                       "layout": {"nodeIndex": [0], "bounds": [[0, 0, 500, 400]]}}]}
         return {"snapshot": snap, "metrics": {"layoutViewport": {"pageX": 0, "pageY": 0, "clientWidth": 800, "clientHeight": 600}}}
 
-    monkeypatch.setattr(T, "_fetch_one", fetch)
-    monkeypatch.setattr(T, "FRAME_WAIT_S", 0.05, raising=False)
-    monkeypatch.setattr(T, "build", lambda raw, target_id: T.TreeSnapshot("", "", target_id, ["Page"], {}))
+    def build(raw, target_id):
+        inner.append(len(raw["inner"]))
+        return T.TreeSnapshot("", "", target_id, ["Page"], {})
 
-    async def twice():
-        web = BrowserSession(page)
-        await web.snapshot()
-        await web.snapshot()
-    asyncio.run(twice())
-    assert page.tried == 1
+    monkeypatch.setattr(T, "_fetch_one", fetch)
+    monkeypatch.setattr(T, "FRAME_WAIT_S", 1.5)
+    monkeypatch.setattr(T, "build", build)
+
+    async def reads():
+        web, took = BrowserSession(page), []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            await web.snapshot()
+            took.append(time.perf_counter() - t0)
+        return took
+    took = asyncio.run(reads())
+    assert took[0] > 1.4 and took[1] < 1, took
+    assert inner == [0, 0, 1]
 
 
 def test_an_extension_from_before_these_fixes_is_said_to_be_old():

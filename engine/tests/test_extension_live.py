@@ -215,9 +215,15 @@ async def _after_letting_go(cdp_port, site):
     page = await web.refresh_page()
     await A.navigate(page, site + "/article.html?framed")
     await page.evaluate("""document.body.prepend(Object.assign(document.createElement("iframe"), {title: "Sign up", width: 600, height: 400,
-        src: location.origin.replace("127.0.0.1", "localhost") + "/form.html"}))""")
+        src: location.origin.replace("127.0.0.1", "localhost") + "/article.html"}))""")
     await asyncio.sleep(0.8)
     await web.snapshot()
+    # A frame of a third one inside it: only the frame between them is asked about it.
+    await page.within(web.tree.frames[0]).evaluate("""document.body.prepend(Object.assign(document.createElement("iframe"),
+        {title: "Sign up", width: 500, height: 300, src: location.origin.replace("localhost", "127.0.0.1") + "/form.html"}))""")
+    await asyncio.sleep(0.8)
+    await web.snapshot()
+    assert len(web.tree.frames) == 2, web.tree.frames
     reads = []
     for _ in range(2):   # several commands at once, on a tab to attach to again
         await asyncio.sleep(LET_GO_S)

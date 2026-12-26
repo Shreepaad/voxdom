@@ -145,12 +145,13 @@ async def _fetch_one(page: Page) -> dict:
 
 MAX_INNER = 6
 FRAME_WAIT_S = 3
+HUNG_WAIT_S = 0.3   # for one that didn't answer in that: it may have been loading
 _AD = re.compile(r"(?<![a-z])(ad|ads|advert\w*|sponsor\w*)(?![a-z])", re.I)
 
 
 async def _fetch_inner(page: Page, raw: dict, hung: set[str], depth: int = 2) -> list[dict]:
     """The frames in view that come from other sites (a cookie notice, a player, a form). They run in processes
-    of their own, so the page's tree doesn't have them. One that doesn't answer is added to `hung` and left out."""
+    of their own, so the page's tree doesn't have them. One that doesn't answer is added to `hung`: waited for only briefly until it does."""
     snap, m = raw["snapshot"], raw["metrics"]["layoutViewport"]   # in the same dots as the boxes
     if not page.cdp.frames or "IFRAME" not in snap["strings"]:
         return []
@@ -175,10 +176,11 @@ async def _fetch_inner(page: Page, raw: dict, hung: set[str], depth: int = 2) ->
     async def one(bid: int) -> dict | None:
         try:
             frame = page.within((await page.send("DOM.describeNode", {"backendNodeId": bid}))["node"].get("frameId"))
-            if frame is page or frame.frame_id in hung:
+            if frame is page:
                 return None
             try:
-                r = await asyncio.wait_for(_fetch_one(frame), FRAME_WAIT_S)
+                r = await asyncio.wait_for(_fetch_one(frame), HUNG_WAIT_S if frame.frame_id in hung else FRAME_WAIT_S)
+                hung.discard(frame.frame_id)
             except TimeoutError:
                 hung.add(frame.frame_id)
                 return None
