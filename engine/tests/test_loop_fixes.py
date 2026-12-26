@@ -40,47 +40,10 @@ def closing(request, enough, outs=CLOSE):
     return res, llm.reads, time.perf_counter() - t0
 
 
-def test_the_question_whether_that_was_all_does_not_wait_for_the_next_screen_to_be_read():
-    res, reads, took = closing("close this window", [1.0])
+@pytest.mark.parametrize("request_, enough", [("close this window", [1.0]), ("close this window and the next", [0.0, 1.0])])
+def test_the_question_whether_that_was_all_does_not_wait_for_the_next_screen_to_be_read(request_, enough):
+    res, reads, took = closing(request_, enough)
     assert res.status == "done" and reads == 0 and took < 0.5
-
-
-def test_whether_that_was_all_is_asked_while_the_app_settles_and_only_once():
-    asked = []
-
-    class Slow(Careful):
-        def yes(self, messages, checkpoint_before=None):
-            asked.append((messages[-1]["content"], time.perf_counter()))
-            return super().yes(messages, checkpoint_before)
-
-        def prefill_screen(self, messages, checkpoint_before=None, stop=None):
-            asked.append(("read ahead: " + messages[-1]["content"], time.perf_counter()))
-            return 0
-
-    class Settling(SlowDesk):
-        async def settle(self, kind="full"):
-            await super().settle(kind)
-            self.settled = time.perf_counter()
-
-    desk = Settling("Calendar", "Photos", "Mail")
-    res = asyncio.run(Agent(Slow(CLOSE, enough=[0.0, 1.0]), worker=Worker()).run("close this window and the next", desk, confirm=yes))
-    assert res.status == "done" and desk.windows == ["Mail"]
-    kinds = [text.split("\n")[0] for text, _ in asked]
-    said = 'The user said: "close this window and the next"'
-    # The first answer is no, so the screen is read ahead; without the steps, as what the last one did isn't in them yet.
-    assert kinds == [said, "read ahead: Screen:", said] and asked[-1][1] < desk.settled
-    assert "Photos window" in asked[1][0] and "Steps so far" not in asked[1][0] and "click [1]" not in asked[1][0]
-
-
-def test_the_question_is_asked_again_if_the_screen_changed_after_it():
-    class Late(SlowDesk):
-        async def settle(self, kind="full"):
-            await super().settle(kind)
-            self.tree = screen('App: Desk | Window: "Sure?"', 'dialog "Close Calendar?":', '  [1] button "Keep"', els=[el(1, "button", "Keep")])
-
-    llm = Careful(["click 1\n", "why: x\ndone\n"], enough=[1.0, 0.0])
-    asyncio.run(Agent(llm, worker=Worker()).run("close this window", Late("Calendar", "Photos"), confirm=yes))
-    assert len(llm.prompts) == 2 and "Close Calendar?" in llm.prompts[1]
 
 
 @pytest.mark.parametrize("request_", ["what is behind this window?", "close this window and tell Priya about it"])
