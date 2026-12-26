@@ -12,7 +12,11 @@ public final class Hotkey {
     public var onConfirmKey: ((Bool) -> Void)?
     public var onEscape: (() -> Void)?
     /// When true, Return/Escape are swallowed and reported via onConfirmKey.
-    public var capturingConfirm = false
+    public var capturingConfirm = false { didSet { if capturingConfirm { askedAt = now() } } }
+    /// A Return this soon after a question came up was meant for something else: it isn't a yes.
+    static let readFirst: TimeInterval = 0.5
+    var now: () -> Date = Date.init
+    private var askedAt = Date.distantPast
 
     private var tap: CFMachPort?
     private var down: Date?
@@ -59,7 +63,10 @@ public final class Hotkey {
         if type == .keyDown {
             if capturingConfirm && (code == Int64(kVK_Return) || code == Int64(kVK_Escape)) {
                 let yes = code == Int64(kVK_Return)
-                DispatchQueue.main.async { self.onConfirmKey?(yes) }
+                // Nor is a key that is being held down. Esc (no) counts at once.
+                let meant = event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+                    && (!yes || now().timeIntervalSince(askedAt) >= Self.readFirst)
+                if meant { DispatchQueue.main.async { self.onConfirmKey?(yes) } }
                 return nil  // swallow: never let Return reach the app while confirming
             }
             // Not the Escape Voxdom presses itself: that would stop its own command.
