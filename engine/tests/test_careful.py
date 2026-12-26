@@ -148,10 +148,10 @@ def test_it_does_not_order_twice(again):
 
 
 def test_an_answer_does_not_claim_what_nothing_shows():
-    claim = "answer: The order has been placed.\nsay: Done.\n"
+    claim = "why: x\nanswer: The order has been placed.\nsay: Done.\n"
     res, _, _ = go("buy the lamp", ["click 1\n", claim], FakeEnv(shop()), twice=0.9)
     assert "nothing on the screen shows" in res.speech and "has been placed" not in res.speech
-    res, _, _ = go("what does the lamp cost", ["click 1\n", "answer: It costs 24.\n"], FakeEnv(shop()), twice=0.9)
+    res, _, _ = go("what does the lamp cost", ["click 1\n", "why: x\nanswer: It costs 24.\n"], FakeEnv(shop()), twice=0.9)
     assert res.speech == "It costs 24."   # a question still gets its answer
 
 
