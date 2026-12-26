@@ -66,9 +66,14 @@ Each of these targets a known weak spot. If one goes wrong, the trace shows why 
   debug Chrome (port 9222) and prints each step.
 - `uv run voxdom dump` prints exactly what the model sees for the current tab.
 - `uv run voxdom eval` runs the test tasks against the local test sites (`eval/sites`) and prints pass/fail and time.
-  `--repeat 3` runs each task three times and names the unsteady ones. Every whole run adds a line to `bench/scores.jsonl`
+  `--repeat 3` runs each task three times and tells the ones that always fail from the ones that sometimes do. Every whole run adds a line to `bench/scores.jsonl`
   (counts and task ids only); `uv run voxdom eval --compare` shows what was lost and won since the run before it with the
   same task files, `--compare 3 7` compares lines 3 and 7, and `--compare f54347d` compares that commit with the last run.
+  Results files work too: `--compare before.json after1.json,after2.json`. The line that starts with "net" says whether the difference
+  is more than chance: two runs of the same code usually differ by a few tasks. A task that was edited in between isn't counted.
+- The tasks in `eval/tasks/everyday.yaml` are said the way people talk, and not all of them pass. Each lists every change it allows
+  on the page (`changed`) and how a person would do it (`by_hand`). `tests/test_everyday.py` does that in a hidden browser without
+  the model, and checks that no task passes by doing nothing. Run it after editing tasks or test pages.
 
 ## Getting the best results
 

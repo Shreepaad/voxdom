@@ -3,7 +3,7 @@
 <!-- A chat app: rich-text composer (like Claude / ChatGPT) that already holds a half-written draft.
      Enter sends and empties it. A search box above already has text in it. -->
 <input id="search" type="search" aria-label="Search chats" value="github.com">
-<button onclick="vox('searched', document.getElementById('search').value)">Search</button>
+<button onclick="find()">Search</button><p id="found" role="status"></p>
 <main id="log" aria-label="Conversation">
   <div class="msg"><b>Assistant:</b> Hi! What would you like to talk about?</div>
 </main>
@@ -21,5 +21,6 @@ function send() {
 }
 c.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
 document.getElementById('send').onclick = send;
-document.getElementById('search').addEventListener('keydown', e => { if (e.key === 'Enter') vox('searched', e.target.value); });
+document.getElementById('search').addEventListener('keydown', e => { if (e.key === 'Enter') find(); });
+function find() { const q = document.getElementById('search').value; vox('searched', q); document.getElementById('found').textContent = `1 chat about "${q}": Choosing a model`; }
 </script></body></html>
