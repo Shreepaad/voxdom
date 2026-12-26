@@ -285,7 +285,7 @@ class Agent:
                     self._look_around(tree, len(history))
                     screen_text, changes = self._view.show(tree)
                     msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                        changes, sounds_like(request, _names(tree)), self.notes.text())
+                                        changes, [*self._doubtful, *sounds_like(request, _names(tree))], self.notes.text())
                 # Nothing it tried did anything: in real logs only 2 of 9 such commands still worked out, and
                 # "restart the computer" went on for 19 steps. It has to say so now.
                 give_up = len(history) >= MAX_TRIES and not any(h["result"].startswith("ok") and (
@@ -1990,6 +1990,8 @@ class Agent:
             if not ok:
                 return "cancelled", "user declined"
             self._yes_to.append(name)
+            if unsure:   # they've said who: the app's own "Send?" after it isn't asked about with that again
+                self._doubtful = [(h, n) for h, n in self._doubtful if f"send this to {n[:40]} (" not in unsure]
             if person:
                 self._agreed.add(self._open_with(tree))
 

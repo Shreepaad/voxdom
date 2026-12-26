@@ -105,11 +105,11 @@ class TreeSnapshot:
 
 # ---------------------------------------------------------------- fetching
 
-async def fetch_raw(page: Page) -> dict:
+async def fetch_raw(page: Page, hung: set[str] | None = None) -> dict:
     """Everything needed for pruning, in one dict (also what fixtures store)."""
     t0 = time.perf_counter()
     raw = await _fetch_one(page)
-    raw["inner"] = await _fetch_inner(page, raw)
+    raw["inner"] = await _fetch_inner(page, raw, set() if hung is None else hung)
     t1 = time.perf_counter()
     info = await page.evaluate("[location.href, document.title]")
     return {**raw, "url": info[0] if info else page.url, "title": info[1] if info else page.title,
@@ -144,12 +144,13 @@ async def _fetch_one(page: Page) -> dict:
 
 
 MAX_INNER = 6
+FRAME_WAIT_S = 3
 _AD = re.compile(r"(?<![a-z])(ad|ads|advert\w*|sponsor\w*)(?![a-z])", re.I)
 
 
-async def _fetch_inner(page: Page, raw: dict, depth: int = 2) -> list[dict]:
+async def _fetch_inner(page: Page, raw: dict, hung: set[str], depth: int = 2) -> list[dict]:
     """The frames in view that come from other sites (a cookie notice, a player, a form). They run in processes
-    of their own, so the page's tree doesn't have them."""
+    of their own, so the page's tree doesn't have them. One that doesn't answer is added to `hung` and left out."""
     snap, m = raw["snapshot"], raw["metrics"]["layoutViewport"]   # in the same dots as the boxes
     if not page.cdp.frames or "IFRAME" not in snap["strings"]:
         return []
@@ -174,20 +175,24 @@ async def _fetch_inner(page: Page, raw: dict, depth: int = 2) -> list[dict]:
     async def one(bid: int) -> dict | None:
         try:
             frame = page.within((await page.send("DOM.describeNode", {"backendNodeId": bid}))["node"].get("frameId"))
-            if frame is page:
+            if frame is page or frame.frame_id in hung:
                 return None
-            r = await asyncio.wait_for(_fetch_one(frame), 3)
+            try:
+                r = await asyncio.wait_for(_fetch_one(frame), FRAME_WAIT_S)
+            except TimeoutError:
+                hung.add(frame.frame_id)
+                return None
             page.cdp.frames.update({f: frame.session_id for f in r["frames"]})
-            return {**r, "at": bid, "inner": await _fetch_inner(frame, r, depth - 1) if depth else []}
+            return {**r, "at": bid, "inner": await _fetch_inner(frame, r, hung, depth - 1) if depth else []}
         except Exception:  # noqa: BLE001  (gone meanwhile, or it doesn't answer)
             return None
     return [f for f in await asyncio.gather(*(one(b) for b in seen[:MAX_INNER])) if f]
 
 
-async def snapshot(page: Page) -> TreeSnapshot:
+async def snapshot(page: Page, hung: set[str] | None = None) -> TreeSnapshot:
     gc.disable()   # a big page is a hundred thousand small objects: looking for garbage among them took longer than the rest
     try:
-        raw = await fetch_raw(page)
+        raw = await fetch_raw(page, hung)
         t0 = time.perf_counter()
         snap = build(raw, target_id=page.target_id)
     finally:

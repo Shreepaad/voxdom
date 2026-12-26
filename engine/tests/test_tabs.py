@@ -62,7 +62,7 @@ def on_screen(monkeypatch, tabs, strip, page_els=(), states=None):
     """The user's browser: its open tabs, and which are in sight in its window."""
     from voxdom.browser import session as bs
 
-    async def snapshot(page):
+    async def snapshot(page, hung=None):
         els = {i: Element(i, r, n, None, [], None, i, None, None) for i, (r, n) in enumerate(page_els, 1)}
         return TreeSnapshot(page.url, page.title, page.target_id, [f'Page: "{page.title}"'], els)
     monkeypatch.setattr(bs, "snapshot", snapshot)
