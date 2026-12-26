@@ -34,13 +34,15 @@ _SAFE_CMD = re.compile(
     r"^\s*(ls|ll|la|pwd|whoami|date|cal|uptime|echo|cat|head|tail|less|more|wc|du|df|which|type|file|stat|tree|"
     r"grep|rg|history|clear|cd|env|printenv|man|"
     r"git\s+(status|log|diff|show|branch|remote(\s+-v)?)|"
-    r"(python3?|node|npm|uv|brew|swift|cargo)\s+(--version|-V|list|ls|outdated))\b[^;&|<>`$()]*$")
+    r"(python3?|node|npm|uv|brew|swift|cargo)\s+(--version|-V|list|ls|outdated))\b[^;&|<>`$()\r\n]*\Z")
+_WRITES = re.compile(r"\s--?(pre|output|o)\b")   # ... unless told to run a program or write a file
 MANY_LINKS = 8   # opening more than this many at once needs a yes
 # Links that do something just by being opened: a whole part of the address says so ("/logout",
 # "?action=delete"), not a word of a title in it ("/how-to-delete-a-page").
 _ACTING_URL = re.compile(r"[/?&=](unsubscribe|opt[-_]?out|log[-_]?out|sign[-_]?out|delete|remove|deactivate|checkout|"
                          r"purchase|revoke)(?=$|[/?&=.#])", re.I)
 _SUBMIT_KEYS = {"enter", "return", "meta+enter", "cmd+enter", "ctrl+enter", "meta+return", "cmd+return"}
+_TERMINAL_KEYS = _SUBMIT_KEYS | {"ctrl+m", "ctrl+j", "ctrl+o", "meta+v", "cmd+v"}   # also run what's there, or paste lines
 
 
 @dataclass
@@ -59,6 +61,10 @@ class Guard:
             (do != "open" and (n > 1 or self.check({"tool": "click", "text": button or ""}).needs_confirmation))
         return Verdict(needs_confirmation=bool(asks), reason=f"{what} {n} item{'s' * (n != 1)}: {_named(items)}")
 
+    def composes(self, el) -> bool:
+        """A field for something that goes to another person."""
+        return bool(_COMPOSE.search(f"{el.name} {el.context or ''}"))
+
     def covers(self, button: str, el) -> bool:
         """`each` found this control for the button you agreed to. False: it does something else that
         needs its own yes ("Archive and Delete" for "Archive", a button in a macOS prompt)."""
@@ -66,6 +72,11 @@ class Guard:
             return False
         same = " ".join(el.name.lower().split()) == " ".join(button.lower().split())
         return same or not _risky_label(el.name, el.role)
+
+    def agreed(self, name: str, before: list[str]) -> bool:
+        """The risky words of this button were all on one that the user said yes to."""
+        words = lambda t: {m.lower() for m in _RISKY.findall(t)}
+        return bool(words(name)) and any(words(name) <= words(b) for b in before)
 
     def check(self, action: dict, tree=None) -> Verdict:
         try:
@@ -83,7 +94,7 @@ class Guard:
             except (TypeError, ValueError):
                 el = None
 
-        if tool == "navigate":
+        if tool in ("navigate", "new_tab"):
             url = (action.get("text") or "").strip()
             if re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I) and not url.lower().startswith(("http:", "https:")):
                 return Verdict(blocked=True, reason=f"non-web URL {url!r}")
@@ -96,21 +107,25 @@ class Guard:
             if not (tool == "click" and _DECLINE.match(el.name or "")):
                 return Verdict(needs_confirmation=True, reason=f'{tool.replace("_", " ")} "{el.name}" in a macOS system prompt')
 
+        focused = next((e for e in getattr(tree, "elements", {}).values() if "focused" in (e.states or [])), None)
+        if tool in ("type", "type_submit") and getattr(el or focused, "sensitive", False):
+            return Verdict(blocked=True, reason="typing into a password or payment field")
+
         app = getattr(tree, "app", "") if tree is not None else ""
         if app in TERMINALS and tool in ("type_submit", "type", "key"):
             line = (action.get("text") or "").strip()
+            pastes = tool == "key" and line.lower().replace(" ", "") in ("meta+v", "cmd+v")
             enter = (tool == "type_submit" or action.get("submit")
-                     or (tool == "key" and line.lower().replace(" ", "") in _SUBMIT_KEYS))
-            if tool == "type" and "\n" in line:
+                     or (tool == "key" and line.lower().replace(" ", "") in _TERMINAL_KEYS))
+            if tool == "type" and re.search(r"[\r\n]", action.get("text") or ""):
                 enter = True
+            if pastes:
+                return Verdict(needs_confirmation=True, reason=f"paste into {app}")
             if enter:
                 cmd = line if tool != "key" else _current_line(el, tree)
-                if not cmd or not _SAFE_CMD.match(cmd):
-                    return Verdict(needs_confirmation=True, reason=f'run "{(cmd or "the typed command")[:60]}" in {app}')
+                if not cmd or not _SAFE_CMD.match(cmd) or _WRITES.search(cmd):
+                    return Verdict(needs_confirmation=True, reason=f'run "{_both_ends(cmd or "the typed command")}" in {app}')
             return Verdict()
-
-        if tool in ("type", "type_submit") and el is not None and el.sensitive:
-            return Verdict(blocked=True, reason="typing into a password or payment field")
 
         if tool in ("click", "double_click", "select"):
             text = (action.get("text") or "").strip()
@@ -118,8 +133,11 @@ class Guard:
             if by_text:
                 el = _showing(text, tree)
             name, role = (el.name, el.role) if el is not None else (text, "")
-            if _risky_label(name, role) or (by_text and _risky_label(text, "")) \
-                    or (role == "clickable" and tool != "select" and _RISKY.search(el.context or "")):
+            if tool == "select" and _risky_label(text, ""):
+                name = text   # the option, not the list it is in
+            if _risky_label(name, role) or (by_text and _risky_label(text, "")) or (tool == "select" and name == text and text) \
+                    or (role == "clickable" and tool != "select" and _RISKY.search(el.context or "")) \
+                    or (el is not None and not el.name.strip() and tool != "select" and _risky_label(el.context or "", "")):
                 return Verdict(needs_confirmation=True, reason=f'{tool.replace("_", " ")} "{_plain(name, 80)}"')
 
         if tool == "open_tabs":
@@ -138,8 +156,9 @@ class Guard:
 
         if tool == "vision_click":
             desc = action.get("text") or ""
-            if _RISKY.search(desc):
-                return Verdict(needs_confirmation=True, reason=f'click "{desc}"')
+            under = action.get("under") or ""   # what is really at that place
+            if _risky_label(under, "button") if under else _RISKY.search(desc):
+                return Verdict(needs_confirmation=True, reason=f'click "{_plain(under or desc, 80)}"')
 
         if tool == "menu_search":
             cmd = action.get("text") or ""
@@ -148,13 +167,17 @@ class Guard:
 
         submits = (tool == "key" and (action.get("keys") or action.get("text") or "").lower().replace(" ", "")
                    in _SUBMIT_KEYS) or (tool == "type" and action.get("submit")) or tool == "type_submit" \
-            or (tool == "type" and "\n" in (action.get("text") or "") and app in MESSAGING_APPS)   # a line break is Enter
+            or (tool == "type" and app and re.search(r"[\r\n]", action.get("text") or "") and _messaging_place(tree))   # a line break is Enter
+        pressed = (action.get("keys") or action.get("text") or "").lower().strip() if tool == "key" else ""
+        if pressed in ("enter", "return", "space") and focused is not None and focused.role in ("button", "menuitem") \
+                and _risky_label(focused.name, focused.role):
+            return Verdict(needs_confirmation=True, reason=f'press "{_plain(focused.name, 80)}"')
         if submits:
             target = el
             if target is None and tree is not None:
                 target = next((e for e in tree.elements.values() if "focused" in e.states), None)
             name = f"{target.name} {target.context or ''}" if target is not None else ""
-            is_search = target is not None and (target.role in ("searchbox", "searchfield") or "search" in name.lower())
+            is_search = target is not None and (target.role in ("searchbox", "searchfield") or re.search(r"\bsearch\b", target.name, re.I))
             where = _messaging_place(tree)
             if where and not is_search:
                 return Verdict(needs_confirmation=True, reason=_send_reason(where, tree, action, target))
@@ -183,14 +206,25 @@ def _risky_label(name: str, role: str) -> bool:
     m = _RISKY.search(name)
     if m is None or role not in _TITLE_ROLES:
         return m is not None
-    return len(name.split()) <= TITLE_WORDS and (m.start() == 0 or m.end() == len(name.rstrip()))
+    name = re.sub(r"[\s?!.…:]+$", "", name)
+    return len(name.split()) <= TITLE_WORDS and (m.start() == 0 or m.end() == len(name))
 
 
 def _showing(text: str, tree):
-    """The element a click by text most likely lands on: the shortest name containing the text."""
-    want = text.lower()
-    return min((e for e in getattr(tree, "elements", {}).values() if want in e.name.lower()),
-               key=lambda e: len(e.name), default=None)
+    """The element a click by text most likely lands on: the shortest name containing the text. When none is called
+    just that, one that needs a yes goes first: "Del" could be "Delivery" or "Delete account"."""
+    want = " ".join(text.lower().split())
+    found = sorted((e for e in getattr(tree, "elements", {}).values() if want in e.name.lower()), key=lambda e: len(e.name))
+    if found and " ".join(found[0].name.lower().split()) != want:
+        starts = re.compile(r"(?<!\w)" + re.escape(want), re.I)
+        return next((e for e in found if starts.search(e.name) and _risky_label(e.name, e.role)), found[0])
+    return found[0] if found else None
+
+
+def _both_ends(cmd: str, room: int = 120) -> str:
+    """A command in a question: its end is shown too, that can be the part that matters."""
+    cmd = _plain(re.sub(r"[\r\n]+", " ⏎ ", cmd.strip()), 10_000)
+    return cmd if len(cmd) <= room else f"{cmd[:room // 2]} … {cmd[-room // 2:]}"
 
 
 def shortcut_command(combo: str, shortcuts: list[str]) -> str:
@@ -220,7 +254,7 @@ def _messaging_place(tree) -> str:
     app = getattr(tree, "app", "") or ""
     if app in MESSAGING_APPS:
         return app
-    url = (getattr(tree, "url", "") or "").split("://", 1)[-1]
+    url = (getattr(tree, "url", "") or "").split("://", 1)[-1].lower()
     return next((h.split("/")[0] for h in MESSAGING_HOSTS if url.startswith(h) or url.startswith("www." + h)), "")
 
 

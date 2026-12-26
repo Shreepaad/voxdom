@@ -8,8 +8,9 @@
   <li data-n="426">426. Convert Binary Search Tree to Sorted Doubly Linked List</li>
   <li data-n="4260">4260. Minimum Cost to Reach the Sky</li>
 </ul>
+<main id="m"></main>
 <script>
 document.getElementById('sugg').addEventListener('click', e => {
-  const li = e.target.closest('li'); if (li) vox('opened', Number(li.dataset.n));
+  const li = e.target.closest('li'); if (li) { vox('opened', Number(li.dataset.n)); document.getElementById('m').innerHTML = `<h2>${li.textContent}</h2><p>Write a function that solves it.</p>`; }
 });
 </script></body></html>

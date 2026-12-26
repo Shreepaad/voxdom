@@ -2,27 +2,57 @@
 //
 // Voxdom reads and uses web pages through the browser's DevTools protocol (the same commands
 // its tests use on a debug Chrome). Your everyday browser refuses a debug port, so this
-// extension carries those commands instead: Voxdom on this Mac connects to it over a local
-// socket, and it runs them on the tab you're looking at with chrome.debugger.
+// extension runs those commands instead, on the tab you're looking at, with chrome.debugger.
 //
-// - Only Voxdom on 127.0.0.1 can connect; Voxdom only accepts this extension's id.
+// - The browser itself connects it to Voxdom: it starts a small program that scripts/install.sh
+//   registered for this extension only (native messaging). No port is open.
+// - It runs only the commands listed below, the ones Voxdom uses.
 // - It attaches to a tab only when Voxdom asks, and lets go 15 s after the last command
 //   (while attached the browser shows "Voxdom started debugging this browser").
 // - Nothing is stored or sent anywhere else.
 
-const PORT = 47615;
+const HOST = "dev.voxdom.browser";
 const RELEASE_AFTER_MS = 15000;
 
-let ws = null;
-let connecting = false;
+// What the engine uses on a page (engine/tests/test_extension_link.py compares them).
+const COMMANDS = new Set([
+  "Accessibility.enable", "Accessibility.getFullAXTree",
+  "DOM.describeNode", "DOM.focus", "DOM.getContentQuads", "DOM.resolveNode", "DOM.scrollIntoViewIfNeeded",
+  "DOMSnapshot.captureSnapshot", "Emulation.setFocusEmulationEnabled",
+  "Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText",
+  "Network.disable", "Network.enable",
+  "Page.enable", "Page.getFrameTree", "Page.getLayoutMetrics", "Page.getNavigationHistory",
+  "Page.navigate", "Page.navigateToHistoryEntry",
+  "Runtime.callFunctionOn", "Runtime.evaluate",
+  "DOM.getBoxModel", "DOM.getFrameOwner", "Target.setAutoAttach"
+]);
+const EVENTS = new Set([
+  "Network.loadingFailed", "Network.loadingFinished", "Network.requestWillBeSent", "Page.loadEventFired",
+  "Target.attachedToTarget", "Target.detachedFromTarget"
+]);
+
+let port = null;
+let lastTry = 0;
+let failures = 0;
+const opened = new Set();     // tabs Voxdom asked for since it connected
 const attached = new Set();
+const frames = new Map();   // sessions of frames from other sites -> the tab they are in
 let releaseTimer = null;
 
 const sid = (tabId) => `tab-${tabId}`;
-const tabOf = (s) => Number(String(s).slice(4));
+
+function tabOf(id) {
+  if (!/^\d+$/.test(id)) throw new Error(`no tab ${id}`);
+  return Number(id);
+}
+
+function webOnly(url) {
+  if (url !== "about:blank" && !/^https?:\/\//i.test(url)) throw new Error("only http(s) pages can be opened");
+  return url;
+}
 
 function post(msg) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  if (port) port.postMessage(msg);
 }
 
 function browserName() {
@@ -31,46 +61,47 @@ function browserName() {
   return b ? b.brand : "Chromium";
 }
 
+// The program waits for Voxdom by itself and keeps this service worker alive meanwhile, so there is
+// nothing to poll. It ends when Voxdom does; a new one then waits for the next start.
 function connect() {
-  if (connecting || (ws && ws.readyState <= WebSocket.OPEN)) return;
-  connecting = true;
-  let s;
-  try {
-    s = new WebSocket(`ws://127.0.0.1:${PORT}/`);
-  } catch (e) {
-    connecting = false;
-    return;
-  }
-  s.onopen = () => {
-    ws = s;
-    connecting = false;
-    post({ type: "hello", voxdom: 1, browser: browserName(), version: chrome.runtime.getManifest().version });
-  };
-  s.onmessage = (e) => handle(JSON.parse(e.data));
-  s.onclose = () => {
-    if (ws === s) ws = null;
-    connecting = false;
+  if (port) return;
+  lastTry = Date.now();
+  const p = port = chrome.runtime.connectNative(HOST);
+  p.onMessage.addListener((m) => handle(m, p));
+  p.onDisconnect.addListener(() => {
+    const why = (chrome.runtime.lastError && chrome.runtime.lastError.message) || "";
+    port = null;
+    opened.clear();
     releaseAll();
-  };
-  s.onerror = () => {};
+    if (/not found|forbidden/i.test(why)) {
+      console.error("Voxdom isn't installed on this Mac, or is an older version. Run its scripts/install.sh, then reload this extension.");
+      return;
+    }
+    failures = Date.now() - lastTry > 10000 ? 0 : failures + 1;
+    if (failures < 5) setTimeout(connect, 1000 * 2 ** failures);
+  });
+  post({ type: "hello", browser: browserName(), version: chrome.runtime.getManifest().version });
 }
 
-// Keep the connection (and this service worker) alive, and reconnect when Voxdom starts.
-setInterval(() => post({ type: "ping" }), 20000);
-setInterval(connect, 5000);
-chrome.alarms.create("voxdom-connect", { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(connect);
+// If it gave up, try again when you use the browser.
+function retry() {
+  if (Date.now() - lastTry > 5000) connect();
+}
+chrome.tabs.onActivated.addListener(retry);
+chrome.windows.onFocusChanged.addListener(retry);
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 connect();
 
-async function handle(m) {
+async function handle(m, from) {
   if (m.id === undefined) return;
+  // The answer goes to the Voxdom that asked, not to one started since.
+  const answer = (msg) => { if (port === from) post(msg); };
   try {
     const result = await run(m);
-    post({ id: m.id, result: result || {} });
+    answer({ id: m.id, result: result || {} });     // throws when it's over the browser's 64 MB
   } catch (e) {
-    post({ id: m.id, error: { message: String((e && e.message) || e), code: -32000 } });
+    answer({ id: m.id, error: { message: String((e && e.message) || e), code: -32000 } });
   }
   scheduleRelease();
 }
@@ -89,6 +120,7 @@ async function attach(tabId) {
 function releaseAll() {
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
   attached.clear();
+  frames.clear();
 }
 
 function info(t) {
@@ -98,9 +130,13 @@ function info(t) {
 
 async function run({ method, params = {}, sessionId }) {
   if (sessionId) {
-    const tabId = tabOf(sessionId);
+    const inFrame = frames.has(sessionId);
+    const tabId = inFrame ? frames.get(sessionId) : tabOf(String(sessionId).replace(/^tab-/, ""));
+    if (!tabId || !opened.has(tabId)) throw new Error(`no session ${sessionId}`);
+    if (!COMMANDS.has(method)) throw new Error(`${method} isn't available through the extension`);
+    if (method === "Page.navigate") webOnly(params.url);
     await attach(tabId);
-    return chrome.debugger.sendCommand({ tabId }, method, params);
+    return chrome.debugger.sendCommand(inFrame ? { tabId, sessionId } : { tabId }, method, params);
   }
   switch (method) {
     case "Voxdom.activeTab": {
@@ -119,32 +155,39 @@ async function run({ method, params = {}, sessionId }) {
       return { targetInfos: tabs.map(info) };
     }
     case "Target.attachToTarget": {
-      const tabId = Number(params.targetId);
+      const tabId = tabOf(params.targetId);
       await attach(tabId);
+      opened.add(tabId);
       return { sessionId: sid(tabId) };
     }
     case "Target.createTarget": {
-      const t = await chrome.tabs.create({ url: params.url || "about:blank", active: !params.background });
+      const t = await chrome.tabs.create({ url: webOnly(params.url || "about:blank"), active: !params.background });
       return { targetId: String(t.id) };
     }
     case "Target.activateTarget": {
-      const t = await chrome.tabs.update(Number(params.targetId), { active: true });
+      const t = await chrome.tabs.update(tabOf(params.targetId), { active: true });
       await chrome.windows.update(t.windowId, { focused: true });
       return {};
     }
     case "Target.closeTarget":
-      await chrome.tabs.remove(Number(params.targetId));
+      await chrome.tabs.remove(tabOf(params.targetId));
       return { success: true };
   }
   throw new Error(`${method} isn't available through the extension`);
 }
 
 chrome.debugger.onEvent.addListener((src, method, params) => {
-  if (src.tabId !== undefined && !src.sessionId) post({ method, params, sessionId: sid(src.tabId) });
+  if (src.tabId === undefined || !EVENTS.has(method) || !opened.has(src.tabId)) return;
+  if (method === "Target.attachedToTarget" && params.targetInfo && params.targetInfo.type === "iframe") {
+    frames.set(params.sessionId, src.tabId);
+  }
+  if (method === "Target.detachedFromTarget") frames.delete(params.sessionId);
+  post({ method, params, sessionId: src.sessionId || sid(src.tabId) });
 });
 
 chrome.debugger.onDetach.addListener((src, reason) => {
   if (src.tabId === undefined) return;
   attached.delete(src.tabId);
+  opened.delete(src.tabId);
   post({ method: "Target.detachedFromTarget", params: { sessionId: sid(src.tabId), targetId: String(src.tabId), reason } });
 });

@@ -2,7 +2,8 @@
 
 The Python engine listens on a Unix domain socket at `~/.voxdom/voxdom.sock`
 (mode 0600, inside the user's home, not world-writable `/tmp`). Clients are the
-Swift daemon (`voxdomd`) and the `voxdom` CLI.
+Swift daemon (`voxdomd`) and the `voxdom` CLI. The browser extension has a socket of its own,
+`~/.voxdom/browser/browser.sock`: see [extension/README.md](../extension/README.md).
 
 ## Framing
 
@@ -47,7 +48,7 @@ daemon answers with `{"type":"reply","id":..., ...}`.
 | `frontmost` | `{context}`: the app in front, as in `ptt_down` |
 | `task_app {pid?}` | `{pid, front}`: the app the command is in, and the app in front. A command stays in its app; only its own action moves it |
 | `ax_snapshot {pid?, skip_url?, skip_title?}` | `skip_*`: leave out the page the extension reads. `{apps:[running apps], lines:[...], elements:{id:{id,role,name,value,states,context,bounds,sensitive}}, app, window, url}`. `url`: the web page on screen, or "" |
-| `ax_action {action}` | `{ok, detail}`. Tools: click, double_click, type, type_submit, key, scroll, select, menu_search, back, open_app, navigate, close_tabs (`ids`: closed one by one, stops at the first that stays open). `open_app` also returns `launched`: the opened app's pid |
+| `ax_action {action}` | `{ok, detail}`. Tools: click, double_click, type, type_submit, key, scroll, select, menu_search, back, open_app, navigate, close_tabs (`ids`: closed one by one, stops at the first that stays open). `open_app` also returns `launched`: the opened app's pid. `type` or `select` on a slider or stepper sets its value. An element that changed or went since the last `ax_snapshot` is looked for again; if it isn't there, nothing is done and `detail` starts with "nothing done:". `find` also scrolls lists that only hold the rows in sight, which can take 10 s |
 | `action_begins` | `{ok}`: an action starts outside the daemon (through the extension) |
 | `action_over` | `{}`: its result was read; an app coming forward after this is the user's doing |
 | `ax_settle {timeout_ms}` | `{ok}` once the focused app's UI is quiet (AXObserver) |

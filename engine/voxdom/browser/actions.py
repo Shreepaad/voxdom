@@ -120,6 +120,20 @@ async def _object_id(page: Page, el: Element) -> str:
     return r["object"]["objectId"]
 
 
+# The page's document and everything inside it with a document of its own: web components and frames of this site.
+DEEP_JS = """
+const innerOf = e => { if (e.shadowRoot) return e.shadowRoot; if (e.tagName !== "IFRAME") return null;
+    try { return e.contentDocument && e.contentDocument.body ? e.contentDocument : null; } catch (_) { return null; } };
+const rootsIn = from => { const all = [from];
+    for (const r of all) for (const e of r.querySelectorAll("*")) { const i = innerOf(e); if (i) all.push(i); }
+    return all; };
+const deepAll = sel => rootsIn(document).flatMap(r => [...r.querySelectorAll(sel)]);
+const placeOf = e => { const r = e.getBoundingClientRect(); let x = r.left, y = r.top, w = e.ownerDocument.defaultView;
+    for (; w && w !== window && w.frameElement; w = w.parent) { const f = w.frameElement, b = f.getBoundingClientRect(); x += b.left + f.clientLeft; y += b.top + f.clientTop; }
+    return {x: x + r.width / 2, y: y + r.height / 2}; };
+"""
+
+
 STILL_JS = """async function() {
     const el = this.nodeType === 1 ? this : this.parentElement, end = performance.now() + 600;
     const at = () => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); };
@@ -146,7 +160,8 @@ async def center_of(page: Page, el: Element) -> tuple[float, float]:
     if not quads:
         raise ActionError(f"element [{el.id}] is not visible")
     q = max(quads, key=_quad_area)
-    return sum(q[0::2]) / 4, sum(q[1::2]) / 4
+    x, y = await page.corner()
+    return x + sum(q[0::2]) / 4, y + sum(q[1::2]) / 4
 
 
 def _quad_area(q: list[float]) -> float:
@@ -168,9 +183,9 @@ async def _hit_ok(page: Page, obj: str, x: float, y: float) -> bool:
                         x -= r.left + fe.clientLeft; y -= r.top + fe.clientTop; w = w.parent;
                     }
                 } catch (err) { return true; }  // cross-origin frame: trust the quads
-                const e = document.elementFromPoint(x, y);
-                if (!e) return false;
                 const host = this.nodeType === 1 ? this : this.parentElement;
+                const e = host.getRootNode().elementFromPoint(x, y);   // its web component's, if it's in one
+                if (!e) return false;
                 return host === e || host.contains(e) || e.contains(host) && e.getRootNode() !== document;
             }"""})
         return bool(r.get("result", {}).get("value"))
@@ -184,6 +199,28 @@ async def mouse_click(page: Page, x: float, y: float, clicks: int = 1) -> None:
         base = {"x": x, "y": y, "button": "left", "clickCount": n}
         await page.send("Input.dispatchMouseEvent", dict(base, type="mousePressed"))
         await page.send("Input.dispatchMouseEvent", dict(base, type="mouseReleased"))
+
+
+OPENED_JS = """(async () => {
+    const end = new Promise(r => setTimeout(r, 900));
+    await new Promise(r => setTimeout(r, 300));   // menus wait a little, in case the pointer is only passing
+    const moving = document.getAnimations().filter(a => a.playState === "running" && a.effect && a.effect.getComputedTiming().endTime < 2000);
+    await Promise.race([end, Promise.allSettled(moving.map(a => a.finished))]);
+})()"""
+
+
+async def point_at(page: Page, x: float, y: float) -> None:
+    """Rest the pointer there, and give what opens under it the time to."""
+    if not await page.evaluate("window.__voxdomPointed || !(window.__voxdomPointed = true)"):
+        # Some menus only open for a pointer that comes from somewhere, not for one that is suddenly there.
+        for away in (60, 30):
+            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y + away})
+            await asyncio.sleep(0.03)
+    await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    try:
+        await page.evaluate(OPENED_JS, await_promise=True)
+    except CDPError:
+        pass
 
 
 async def click(page: Page, el: Element, double: bool = False) -> ActionResult:
@@ -223,13 +260,15 @@ MEDIA_JS = """(() => {
 })()"""
 
 
-async def link_href(page: Page, el: Element) -> str:
-    """The address a link element points to ("" if it isn't a link)."""
+async def link_href(page: Page, el: Element, only_goes: bool = False) -> str:
+    """The address a link element points to ("" if it isn't a link). `only_goes`: nor if it does something else
+    than open that in this tab, as one that opens a menu does, or one in a frame."""
     try:
         obj = await _object_id(page, el)
         r = await page.send("Runtime.callFunctionOn", {
-            "objectId": obj, "returnByValue": True,
-            "functionDeclaration": "function(){ const a = this.closest('a'); return a ? a.href : ''; }"})
+            "objectId": obj, "returnByValue": True, "arguments": [{"value": only_goes}],
+            "functionDeclaration": """function(only) { const a = this.closest("a");
+                return a && !(only && (window !== window.top || a.matches("[aria-haspopup]:not([aria-haspopup=false]),[aria-expanded],[role=button]"))) ? a.href : ""; }"""})
         return (r.get("result") or {}).get("value") or ""
     except Exception:  # noqa: BLE001
         return ""
@@ -311,6 +350,19 @@ async def _no_text(page: Page, el: Element) -> str:
         return ""
 
 
+async def _type_keys(page: Page, text: str) -> None:
+    """Letter by letter: some fields put together what to suggest from the keys, not from what is in them."""
+    sends = []
+    for c in text:
+        if c.isascii() and c.isalnum():
+            p = key_event_params(8 if c.isupper() else 0, c)
+        else:
+            p = {"key": c, "text": c, "unmodifiedText": c}
+        sends.append(page.send("Input.dispatchKeyEvent", dict(p, type="keyDown")))
+        sends.append(page.send("Input.dispatchKeyEvent", {**{k: v for k, v in p.items() if "ext" not in k}, "type": "keyUp"}))
+    await asyncio.gather(*sends)   # they go out in this order
+
+
 async def type_text(page: Page, el: Element | None, text: str, clear: bool = False,
                     submit: bool = False) -> ActionResult:
     note = ""
@@ -347,7 +399,9 @@ async def type_text(page: Page, el: Element | None, text: str, clear: bool = Fal
     if clear:
         await press_key(page, "Meta+A")
         await press_key(page, "Backspace")
-    if text:
+    if text and el is not None and el.role in ("combobox", "searchbox") and len(text) <= 60 and text.isprintable():
+        await _type_keys(page, text)
+    elif text:
         await page.send("Input.insertText", {"text": text})
         # Some dropdowns filter on keyup. Never Enter: some chats send on that.
         last_key = "Unidentified" if text[-1] in "\n\r" else text[-1]
@@ -480,8 +534,8 @@ const starts = q => {
 """
 
 # What a home-made dropdown or menu offers once it's open. First call: note what shows already.
-CHOICES_JS = """function(want) {""" + STARTS_JS + """
-    const all = [...document.querySelectorAll("[role=option],[role^=menuitem],button,[role=button]")].filter(e => e.getClientRects().length);
+CHOICES_JS = """function(want) {""" + DEEP_JS + STARTS_JS + """
+    const all = deepAll("[role=option],[role^=menuitem],button,[role=button]").filter(e => e.getClientRects().length);
     if (want === null) {
         const open = this.getAttribute && this.getAttribute("aria-expanded") === "true";
         const other = all.filter(e => !/^(option|menuitem)/.test(e.getAttribute("role")));   // the page's own buttons
@@ -552,7 +606,8 @@ END_WAIT = 2        # the same while the page is still loading something
 async def _scroll_to_end(page: Page, direction: str, x: float, y: float, own: bool) -> ActionResult:
     """`own`: only the area at that point, not what is around it."""
     far = 1e9 if direction == "bottom" else -1e9
-    step = lambda mode: page.evaluate(SCROLL_JS % (x, y, 0, far, json.dumps(mode)))
+    left, top = await page.corner()
+    step = lambda mode: page.evaluate(SCROLL_JS % (x - left, y - top, 0, far, json.dumps(mode)))
     async with requests_of(page) as asked:   # before the first step, which can already make it load more
         moved = await step("own" if own else "any")
         if moved is None:
@@ -592,7 +647,8 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
         return ActionResult(False, f"unknown scroll direction {direction!r}")
     # Scroll the scrollable area under the point directly: instant, no animation to wait for.
     try:
-        moved = await page.evaluate(SCROLL_JS % (x, y, dx, dy, "null"))
+        left, top = await page.corner()
+        moved = await page.evaluate(SCROLL_JS % (x - left, y - top, dx, dy, "null"))
     except CDPError:
         moved = False
     if not moved:
@@ -605,17 +661,26 @@ async def scroll(page: Page, direction: str = "down", amount: float = 0.8,
 
 # To an end: "any" takes the first area around the point that can still move that way (null: all are at that
 # end), "own" only the innermost one, "again" the same one as before (what is at the point has moved since).
-SCROLL_JS = """(() => {
+SCROLL_JS = """(() => {""" + DEEP_JS.replace("%", "%%") + """
     const [x, y, dx, dy, toEnd] = [%f, %f, %f, %f, %s];
     const scrollable = e => {
-        if (!(e instanceof Element)) return false;
+        if (!e || e.nodeType !== 1) return false;
         if (e === document.scrollingElement) return true;
+        if (e === e.ownerDocument.scrollingElement) return e.scrollHeight > e.clientHeight + 1;   // of a frame in the page
         const s = getComputedStyle(e);
         return (dy && /(auto|scroll|overlay)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 1)
             || (dx && /(auto|scroll|overlay)/.test(s.overflowX) && e.scrollWidth > e.clientWidth + 1);
     };
     const page = document.scrollingElement || document.documentElement;
-    const around = e => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+    const around = e => e.parentElement || (e.getRootNode && e.getRootNode().host) || (e.ownerDocument.defaultView || {}).frameElement || null;
+    const at = () => {   // the innermost thing there, also inside web components and frames
+        let root = document, e = null, [px, py] = [x, y];
+        for (let next; root && (next = root.elementFromPoint(px, py)) && next !== e; root = innerOf(e)) {
+            e = next;
+            if (e.tagName === "IFRAME") { const r = e.getBoundingClientRect(); px -= r.left + e.clientLeft; py -= r.top + e.clientTop; }
+        }
+        return e;
+    };
     const area = e => { while (e && !scrollable(e)) e = around(e); return e || page; };
     const move = t => {
         const [bx, by] = [t.scrollLeft, t.scrollTop];
@@ -623,7 +688,7 @@ SCROLL_JS = """(() => {
         return t.scrollLeft !== bx || t.scrollTop !== by;
     };
     if (toEnd === "again") return move(window.__voxdomScrolled);
-    let t = area(document.elementFromPoint(x, y)), long = false;
+    let t = area(at()), long = false;
     for (;; t = area(around(t))) {
         window.__voxdomScrolled = t;
         if (move(t)) return true;
@@ -689,10 +754,15 @@ async def drag(page: Page, x1: float, y1: float, x2: float, y2: float, steps: in
     return ActionResult(True, f"dragged from ({x1:.0f},{y1:.0f}) to ({x2:.0f},{y2:.0f})")
 
 
-READ_JS = r"""((q) => {
+READ_JS = r"""((q) => {""" + DEEP_JS + r"""
     const root = document.querySelector("article") || document.querySelector("main, [role=main]") || document.body;
     let t = (root.innerText || "").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
     if (root !== document.body && t.length < 400) t = document.body.innerText.trim();
+    for (const r of rootsIn(root).slice(1)) {   // web components and frames: not in the text of what is around them
+        if (r.host ? !r.host.getClientRects().length : !r.defaultView.frameElement.getClientRects().length) continue;
+        const more = [...(r.body || r).children].map(e => e.innerText || "").join("\n").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+        if (more.length > 1 && !t.includes(more)) t += "\n" + more;
+    }
     if (q) { const i = t.toLowerCase().indexOf(q.toLowerCase()); if (i >= 0) t = "…" + t.slice(Math.max(0, i - 200)); }
     return t.slice(0, 60000);
 })(%s)"""
@@ -751,18 +821,29 @@ async def read(page: Page, query: str = "") -> ActionResult:
 
 
 async def click_text(page: Page, query: str, double: bool = False) -> ActionResult:
-    """Click the thing showing this text (for items the screen lists without an ID)."""
+    return await on_text(page, query, "double_click" if double else "click")
+
+
+async def on_text(page: Page, query: str, tool: str) -> ActionResult:
+    """Click, right-click or point at the thing showing this text (for items the screen lists without an ID)."""
     try:
         r = await page.evaluate(FIND_JS % (json.dumps(query), "true"))
     except CDPError as e:
         return ActionResult(False, f"click failed: {e}")
     if not r or not r.get("found"):
         return ActionResult(False, f"{query!r} is not on this page")
-    await mouse_click(page, r["x"], r["y"], clicks=2 if double else 1)
+    left, top = await page.corner()
+    x, y = r["x"] + left, r["y"] + top
+    if tool == "right_click":
+        return await right_click_at(page, x, y)
+    if tool == "hover":
+        await point_at(page, x, y)
+        return ActionResult(True, f"pointer over {r['text']!r}")
+    await mouse_click(page, x, y, clicks=2 if tool == "double_click" else 1)
     return ActionResult(True, f"clicked {r['text']!r}")
 
 
-FIND_JS = """((q, onScreenFirst) => {""" + STARTS_JS + """
+FIND_JS = """((q, onScreenFirst) => {""" + (DEEP_JS + STARTS_JS).replace("%", "%%") + """
     const norm = s => (s || "").replace(/\\s+/g, " ").trim().toLowerCase();
     const Q = norm(q);
     const esc = Q.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
@@ -771,7 +852,7 @@ FIND_JS = """((q, onScreenFirst) => {""" + STARTS_JS + """
     let best = null, bestScore = 0, matches = 0;
     // To click it, it's the one you can see: not the same word further up the page, or behind an open list.
     const seen = el => {
-        const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        const r = el.getBoundingClientRect(), at = el.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         return !!at && (el.contains(at) || at === el.parentElement);
     };
     const a = document.activeElement || document.body;
@@ -791,18 +872,19 @@ FIND_JS = """((q, onScreenFirst) => {""" + STARTS_JS + """
         const score = open + (t === Q ? 3 : word.test(t) ? 2 : 1) * 3 + kind + (onScreenFirst && seen(el) ? 100 : 0);
         if (score > bestScore) { best = el; bestScore = score; }
     };
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-        const el = n.parentElement;
-        if (el && el.getClientRects().length) consider(el, n.textContent);
-    }
-    for (const el of document.querySelectorAll("[aria-label],[title],[placeholder]")) {
-        if (el.getClientRects().length) consider(el, el.getAttribute("aria-label") || el.title || el.placeholder);
+    for (const root of rootsIn(document)) {
+        const walker = (root.ownerDocument || root).createTreeWalker(root.body || root, NodeFilter.SHOW_TEXT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            const el = n.parentElement;
+            if (el && el.getClientRects().length) consider(el, n.textContent);
+        }
+        for (const el of root.querySelectorAll("[aria-label],[title],[placeholder]")) {
+            if (el.getClientRects().length) consider(el, el.getAttribute("aria-label") || el.title || el.placeholder);
+        }
     }
     if (!best) return {found: false};
     best.scrollIntoView({block: "center", inline: "nearest", behavior: "instant"});
-    const r = best.getBoundingClientRect();
-    return {found: true, matches, x: r.left + r.width / 2, y: r.top + r.height / 2, text: norm(best.innerText || best.textContent || best.getAttribute("aria-label")).slice(0, 80)};
+    return {found: true, matches, ...placeOf(best), text: norm(best.innerText || best.textContent || best.getAttribute("aria-label")).slice(0, 80)};
 })(%s, %s)"""
 
 
@@ -877,17 +959,18 @@ async def menu_search(page: Page, command: str) -> ActionResult:
 async def read_selection(page: Page) -> str:
     return await page.evaluate("""(() => {
         const a = document.activeElement;
+        if (a && (a.type === 'password' || /(^|\\s)(cc-|one-time-code)/i.test(a.autocomplete || ''))) return '';
         if (a && 'selectionStart' in a && a.selectionStart !== a.selectionEnd)
             return a.value.slice(a.selectionStart, a.selectionEnd);
         return String(window.getSelection() || '');
     })()""") or ""
 
 
-SETTLE_JS = """new Promise(resolve => {
+SETTLE_JS = """new Promise(resolve => {""" + DEEP_JS.replace("%", "%%") + """
     let timer; const quiet = %d, cap = %d;
     const done = (why) => { obs.disconnect(); clearTimeout(timer); clearTimeout(capT); resolve(why); };
     const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(() => done('quiet'), quiet); });
-    obs.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+    for (const root of rootsIn(document)) obs.observe(root, {subtree: true, childList: true, attributes: true, characterData: true});
     timer = setTimeout(() => done('quiet'), quiet);
     const capT = setTimeout(() => done('cap'), cap);
 })"""

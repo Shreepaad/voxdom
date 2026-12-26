@@ -10,6 +10,7 @@ from typing import Any
 
 from ..browser.session import with_site
 from ..browser.tree import Element
+from ..safety.guard import RISKY_WORDS
 
 
 @dataclass
@@ -26,6 +27,18 @@ class NativeTree:
     @property
     def front_app(self) -> str:
         return self.app
+
+    @property
+    def labels(self) -> list[str]:
+        """The window's title, headings and named groups. The app puts text that looks like one of these in quotes."""
+        out = []
+        for ln in self.lines:
+            t = ln.strip()
+            if m := re.match(r'(?:Page: |App: .*\| Window: )"(.*?)"', t):
+                out += re.split(r" [-–—|·] ", m.group(1))
+            elif m := re.match(r'#+ (.+)|(?:dialog|group) "(.+?)":?$', t):
+                out.append(m.group(1) or m.group(2))
+        return out
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -45,6 +58,7 @@ class BrowserWindow:
     def __init__(self, page, window: NativeTree, tabs: list[dict] | None = None):
         self.page, self.window = page, window
         self.url, self.title = page.url, page.title
+        self.labels = page.labels + window.labels
         self.timings = {**page.timings, **window.timings}
         self.apps, self.front_app = window.apps, window.app
         self.offset = max(page.elements, default=0)
@@ -68,6 +82,8 @@ class BrowserWindow:
 
     def _line(self, line: str) -> str:
         """A line of the window, with the numbers and the tab names of this screen."""
+        if line.lstrip().startswith("---"):   # "980 more rows in this list (scroll [20], or find)"
+            return self.renumbered(line)
         m = self._ID.match(line)
         if not m:
             return line
@@ -316,7 +332,7 @@ class NativeSession:
                         return NativeResult(False, "not done: some of these are parts of the page, not the browser's tabs")
                     action = dict(action, ids=ids)
                 r = await self._execute_native(action)
-                if action.get("tool") in ("type", "type_submit"):   # the only ones whose results name elements
+                if action.get("tool") in ("type", "type_submit") or r.detail.startswith("nothing done:"):   # the only ones that name elements
                     r.detail = self.screen.renumbered(r.detail)
                 return r
         return await self._execute_native(action)
@@ -465,10 +481,12 @@ class NativeSession:
             action = {"tool": "drag", "element_id": None, "text": f"{x1:.0f},{y1:.0f} {x2:.0f},{y2:.0f}"}
         elif tool in ("click", "double_click") and eid is None and text:
             action = dict(action, tool="click_text", count=2 if tool == "double_click" else 1)
+        elif tool == "menu_search":
+            action = dict(action, risky=RISKY_WORDS)   # "Move to" finds "Move to Trash": it says so instead of choosing it
         elif tool in ("hover", "right_click") and eid is None and text:
             action = dict(action, tool=tool + "_text")
         r = await self.link.request("ax_action", action=action, pid=self.pid,
-                                    timeout=8.0 + 3 * len(action.get("ids") or []))
+                                    timeout=(15.0 if action.get("tool") == "find" else 8.0) + 3 * len(action.get("ids") or []))
         ok = bool(r.get("ok"))
         if ok and action.get("tool") in self.SWITCHES_APP:
             # next snapshot: the app it opened, or whatever app is now in front
@@ -523,6 +541,21 @@ class NativeSession:
                 await self.web.settle(kind)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def has_address(self, url: str) -> bool:
+        return self.web is not None and await self.web.has_address(url)
+    async def hrefs(self, ids: list[int]) -> list[str]:
+        """Where links of the page go, as far as the browser says."""
+        if self.web is None:
+            return []
+        return await self.web.hrefs([i for i in ids if self.screen is None or self.screen.window_id(i) is None])
+
+    async def label_at(self, point: str) -> str:
+        """The name of the smallest thing at this place on the screen, of those that were read."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        here = [e for e in (self.tree.elements.values() if self.tree else ()) if e.bounds and e.name
+                and e.bounds[0] <= x <= e.bounds[0] + e.bounds[2] and e.bounds[1] <= y <= e.bounds[1] + e.bounds[3]]
+        return min(here, key=lambda e: e.bounds[2] * e.bounds[3]).name if here else ""
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         if self.web is not None and not (self.screen and self.screen.window_id(el.id) is not None):

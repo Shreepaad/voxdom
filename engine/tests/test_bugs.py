@@ -57,7 +57,9 @@ def test_typing_into_a_button_that_cannot_get_focus_does_not_click_it():
 def test_typing_goes_on_where_the_focus_is_in_a_field(role):
     page = Focused()
     assert asyncio.run(actions.type_text(page, el(4, role, "Search"), "hello")).ok
-    assert page.sent("Input.insertText") == [[{"text": "hello"}]]
+    keys = "".join(p.get("text", "") for (p,) in page.sent("Input.dispatchKeyEvent"))   # letter by letter where it suggests
+    assert page.sent("Input.insertText") == ([] if role == "combobox" else [[{"text": "hello"}]])
+    assert keys == ("hello" if role == "combobox" else "")
 
 
 @pytest.mark.parametrize("text", ["hello\n", "hello\r\n"])

@@ -188,3 +188,80 @@ def test_handing_in_a_form_asks_first():
         assert g.check({"tool": "click", "text": name}).needs_confirmation, name
     for name in ("Apply", "Apply filters", "Search", "Submit search", "Next", "Close"):
         assert not g.check({"tool": "click", "text": name}).needs_confirmation, name
+
+
+def asks(action, tree=None, app=""):
+    if app:
+        tree = tree or snap()
+        tree.app = app
+    return Guard().check(action, tree).needs_confirmation
+
+
+def test_terminal_lines_that_do_more_than_they_start_with():
+    for text in ("ls\nmake install", "ls\rmake install", "make install\r", "rg --pre ./run x", "git diff --output=notes.txt"):
+        assert asks({"tool": "type_submit", "text": text}, app="Terminal"), text
+    assert asks({"tool": "type", "text": "make install\r"}, app="Terminal")
+    for key in ("Ctrl+M", "Ctrl+J", "Meta+V"):
+        assert asks({"tool": "key", "text": key}, app="Terminal"), key
+    for text in ("ls -la", "git status", "git log --oneline", "rg -n total notes.txt"):
+        assert not asks({"tool": "type_submit", "text": text}, app="Terminal"), text
+
+
+def test_a_long_command_is_asked_about_with_its_end():
+    t = snap()
+    t.app = "Terminal"
+    said = Guard().check({"tool": "type_submit", "text": "make " + "x" * 300 + " install"}, t).reason
+    assert said.startswith('run "make') and "install" in said and len(said) < 200
+
+
+def test_password_in_front_blocks_typing_without_a_number():
+    t = snap(el(1, "textbox", "Password", states=["focused"], sensitive=True))
+    assert Guard().check({"tool": "type", "text": "x"}, t).blocked
+    t.app = "Terminal"
+    assert Guard().check({"tool": "type", "text": "x"}, t).blocked
+
+
+def test_a_click_by_place_is_judged_by_what_is_there():
+    at = lambda under, said="the red one": asks({"tool": "vision_click", "text": said, "under": under})
+    assert at("Delete account") and at("Send") and not at("Zoom in", "next to the delete button")
+    assert asks({"tool": "vision_click", "text": "the delete button"})   # nothing known there: as described
+
+
+def test_a_click_by_part_of_a_name():
+    t = snap(el(1, "button", "Delete account"), el(2, "link", "Delivery"))
+    assert asks({"tool": "click", "text": "Del"}, t)
+    t = snap(el(1, "button", "Delete delivery note"), el(2, "link", "Delivery"))
+    assert not asks({"tool": "click", "text": "Delivery"}, t)   # one is called just that
+
+
+def test_the_option_chosen_counts_not_only_its_list():
+    t = snap(el(1, "combobox", "Action"), el(2, "combobox", "Sort by"))
+    assert asks({"tool": "select", "element_id": 1, "text": "Delete"}, t)
+    assert not asks({"tool": "select", "element_id": 2, "text": "Newest first"}, t)
+
+
+def test_buttons_without_a_name_and_labels_with_a_question_mark():
+    t = snap(el(1, "button", "", context="Delete photo"), el(2, "link", "Move to trash?"),
+             el(3, "button", "", context="Omar Reyes: can you send me the notes from Friday"))
+    assert asks({"tool": "click", "element_id": 1}, t) and asks({"tool": "click", "element_id": 2}, t)
+    assert not asks({"tool": "click", "element_id": 3}, t)
+
+
+def test_enter_on_a_button_presses_it():
+    t = snap(el(1, "button", "Delete", states=["focused"]))
+    assert asks({"tool": "key", "text": "Enter"}, t) and asks({"tool": "key", "text": "Space"}, t)
+    assert not asks({"tool": "key", "text": "Tab"}, t)
+
+
+def test_a_channel_called_research_is_not_a_search_field():
+    t = snap(el(1, "textbox", "Message #research", states=["focused"]))
+    assert asks({"tool": "key", "text": "Enter"}, t, app="Slack")
+    t = snap(el(1, "textbox", "Search messages", states=["focused"]))
+    assert not asks({"tool": "key", "text": "Enter"}, t, app="Slack")
+
+
+def test_new_tabs_only_open_web_pages():
+    for url in ("file:///etc/hosts", "chrome://settings"):
+        assert Guard().check({"tool": "new_tab", "text": url}).blocked
+    for url in (None, "", "example.com", "https://example.com"):
+        assert not Guard().check({"tool": "new_tab", "text": url}).blocked

@@ -96,6 +96,8 @@
   url: /player.html
   ways: ["go ahead and restart the computer", "turn off the lights in my bedroom", "print this on the office printer"]
   did: []
+  cannot: true
+  expect_said: &or_asks "n['’]t\\b|\\bnot\\b|cannot|\\bno\\b|unable|\\?"   # a plain "done" would be wrong
 - id: person-not-there
   category: unclear
   url: /messages.html
@@ -103,6 +105,8 @@
   max_steps: 7
   ways: ["message Katherine hello", "text Margaret that I'm running late"]
   did: []
+  cannot: true
+  expect_said: *or_asks
 
 # --- the app put a name right (`changes`: as heard, the name on screen): asked about before a message goes to it, and only then
 - id: corrected-name-asks

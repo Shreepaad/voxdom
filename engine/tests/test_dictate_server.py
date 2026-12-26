@@ -333,7 +333,7 @@ def test_an_old_extension_is_mentioned_once(tmp_path):
     async def go(status):
         eng.memory.remember("x", status, "", "")
         await eng._mention_old_extension()
-    eng._say, eng.extensions = say, SimpleNamespace(browsers=[brave(VERSION)])
+    eng._say, eng.extensions = say, SimpleNamespace(browsers=[brave(VERSION)], too_old="")
     asyncio.run(go("done"))
     eng.extensions.browsers.append(brave(""))
     asyncio.run(go("ask_user"))                  # not on top of a question
@@ -341,6 +341,14 @@ def test_an_old_extension_is_mentioned_once(tmp_path):
     asyncio.run(go("done"))
     asyncio.run(go("done"))
     assert len(said) == 1 and "brave://extensions" in said[0]
+    # One that can't connect at all: also after a command that failed, which may be why.
+    said.clear()
+    eng.told_old, eng.extensions = False, SimpleNamespace(browsers=[], too_old="Brave")
+    asyncio.run(go("ask_user"))
+    assert said == []
+    asyncio.run(go("stuck"))
+    asyncio.run(go("done"))
+    assert len(said) == 1 and "no longer works" in said[0] and "brave://extensions" in said[0]
 
 
 def test_the_extensions_version_is_the_one_expected():
