@@ -6,6 +6,7 @@ Layout (static parts first so their KV cache is computed once):
 """
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 
@@ -436,6 +437,35 @@ def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
              "that. Answer yes or no."}]
 
 
+def loses_question(says: str, button: str) -> list[dict]:
+    """A question came up on the way ("Report exists. Replace it?"): does this answer lose something? Asked apart from
+    what the user said: both in one question, the model hardly told the two kinds apart."""
+    return [{"role": "user", "content": f'A computer shows this:\n{says}\nSomeone presses "{button[:60]}". Does that delete, '
+             "overwrite or lose anything (a file, a text, changes that aren't saved)? Answer yes or no."}]
+
+
+def may_go_question(request: str) -> list[dict]:
+    return [{"role": "user", "content": f'Someone said: "{request}"\nDid they say in these words that something may be deleted, '
+             "replaced, overwritten, or not saved? Answer yes or no."}]
+
+
+def waiting_question(says: str) -> list[dict]:
+    return [{"role": "user", "content": f'This came up on a computer after someone pressed something:\n{says}\n'
+             "Is the computer waiting for an answer before it does what was asked? Answer yes or no."}]
+
+
+def once_question(request: str, button: str) -> list[dict]:
+    """Nothing showed whether that worked: would pressing it again do it twice?"""
+    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIt pressed the button '
+             f'"{button[:60]}". Suppose that worked without showing it, and it presses the button once more: would something '
+             "then have been sent, bought, added, deleted or done a second time? Answer yes or no."}]
+
+
+def same_again_question(request: str, was: str, button: str) -> list[dict]:
+    return [{"role": "user", "content": f'The user said "{request}". Do the buttons "{was[:60]}" and "{button[:60]}" both do that? '
+             "Answer yes or no."}]
+
+
 def which_items(request: str, fits: str, context: list[str] | None = None) -> list[dict]:
     """Asks of one item of a list whether it fits (see LLM.yes_each)."""
     if context:
@@ -478,7 +508,7 @@ def checkpoints(text: str) -> list[int]:
     lines (app, menus, shortcuts / page, tabs), which stay the same while the rest of the screen
     changes, and just before CHECKPOINT (after the whole screen). A step whose screen changed
     then re-reads only from the first changed line instead of the whole screen."""
-    end = text.rfind(CHECKPOINT)
+    end = text.rfind("\n" + CHECKPOINT) + 1   # not one in a text that was read
     if end <= 0:
         return []
     scr = text.rfind("Screen:\n", 0, end)
@@ -504,7 +534,7 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
     parts = ["Screen:", screen]
     if selection:
         sel = selection if len(selection) < 1500 else selection[:1500] + "…"
-        parts.append(f'Selected text: "{sel}"')
+        parts.append(f"Selected text: {json.dumps(sel, ensure_ascii=False)}")   # on one line, whatever is in it
     if extra:
         parts.append(extra)
     if history and memory:

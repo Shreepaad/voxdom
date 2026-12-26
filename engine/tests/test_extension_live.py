@@ -1,25 +1,27 @@
 """The browser extension, end to end, in a real headless Brave (or Chrome).
 
 Opt-in: VOXDOM_EXT_TEST=1 uv run pytest tests/test_extension_live.py
-Starts its own headless browser with a throwaway profile and a copy of the extension pointed
-at a test port, so it never touches your browser or a running Voxdom. The same tab is read
+Starts its own headless browser with a throwaway profile, home folder and copies of the extension and
+of the program that connects it, so it never touches your browser or a running Voxdom, and macOS has
+nothing to ask permission for. The same tab is read
 both through the extension and through a debug port: the model must see exactly the same page.
 """
 from __future__ import annotations
 
 import asyncio
 import os
-import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from voxdom.browser import actions as A
-from voxdom.browser.cdp import Browser
+from voxdom.browser import host
+from voxdom.browser.cdp import Browser, CDPError
 from voxdom.browser.extension import ExtensionHub
 from voxdom.browser.session import BrowserSession
 
@@ -40,11 +42,15 @@ def _free_port() -> int:
 
 @pytest.fixture
 def setup(tmp_path):
-    ext_port, cdp_port, site_port = _free_port(), _free_port(), _free_port()
+    cdp_port, site_port = _free_port(), _free_port()
     ext = tmp_path / "extension"
     shutil.copytree(REPO / "extension", ext)
-    js = (ext / "background.js").read_text()
-    (ext / "background.js").write_text(re.sub(r"const PORT = \d+;", f"const PORT = {ext_port};", js))
+    # The browser looks for the program in the home folder, whatever its profile. The venv's Python may
+    # be in Documents, which would make macOS ask: use the one it was made from.
+    support, script = tmp_path / "home/Library/Application Support", tmp_path / "host.py"
+    (support / "Google/Chrome").mkdir(parents=True)
+    shutil.copy(host.__file__, script)
+    host.register(Path(os.path.realpath(sys.executable)), script, support)
     site = subprocess.Popen(["python3", "-m", "http.server", str(site_port), "-d", str(REPO / "eval/sites"),
                              "--bind", "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     exe = BROWSERS[os.environ.get("VOXDOM_EXT_BROWSER", "brave")]
@@ -52,18 +58,32 @@ def setup(tmp_path):
         exe, "--headless=new", f"--user-data-dir={tmp_path / 'profile'}", f"--load-extension={ext}",
         f"--disable-extensions-except={ext}", f"--remote-debugging-port={cdp_port}",
         "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
-        "--window-size=1280,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        "--window-size=1280,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=os.environ | {"CFFIXED_USER_HOME": str(tmp_path / "home")}, cwd=tmp_path)
     time.sleep(0.5)
-    yield ext_port, cdp_port, f"http://127.0.0.1:{site_port}"
+    yield cdp_port, f"http://127.0.0.1:{site_port}"
     browser.terminate()
     site.terminate()
     browser.wait(10)
     site.wait(10)
+    for _ in range(20):
+        if not (left := subprocess.run(["pgrep", "-f", str(script)], capture_output=True, text=True).stdout.split()):
+            break
+        time.sleep(0.1)
+    for pid in left:
+        os.kill(int(pid), 9)
+    assert not left     # the program ended with its browser
 
 
-async def _run(ext_port, cdp_port, site):
+async def _stop(hub):
+    hub._server.close()
+    for b in list(hub.browsers):
+        await b.close()
+
+
+async def _run(cdp_port, site):
     hub = ExtensionHub()
-    await hub.start(ext_port)
+    await hub.start()
     ext = await hub.wait_for_browser(30)
     assert not ext.outdated     # it says its version, and it's the one the engine expects
     web = BrowserSession(ext)
@@ -109,7 +129,20 @@ async def _run(ext_port, cdp_port, site):
     again = await web.execute({"tool": "open_tabs", "urls": [site + "/shop.html"]})
     await asyncio.sleep(0.5)
     lists = (len(mails), archived, left, others.detail, opened, again, (await web.snapshot()).url == here, len(await ext.page_targets()))
+    # A frame from another site: read the same both ways, and used.
+    await A.navigate(page, site + "/article.html?framed")
+    await page.evaluate("""document.body.prepend(Object.assign(document.createElement("iframe"), {title: "Sign up", width: 600, height: 400,
+        src: location.origin.replace("127.0.0.1", "localhost") + "/form.html"}))""")
+    await asyncio.sleep(0.6)
+    web.page, web.tree = page, await snapshot(page)
+    direct.page = await direct.browser.attach(next(t for t in await direct.browser.page_targets() if t["url"].endswith("?framed")))
+    framed = (web.tree.text(), (await snapshot(direct.page)).text())
+    name = next(e for e in web.tree.elements.values() if e.name == "First name")
+    await web.execute({"tool": "type", "element_id": name.id, "text": "Grace"})
+    web.tree = await snapshot(page)
+    lists += (framed, next(e.value for e in web.tree.elements.values() if e.name == "First name"))
     await direct.close()
+    await _stop(hub)
     return via_ext, via_port, (r1, r2, value, chosen), (tabs_before, tabs_after, inbox), (form, kept), lists
 
 
@@ -124,7 +157,47 @@ def test_extension_reads_and_acts_like_the_debug_port(setup):
     before, after, inbox = tabs
     assert after == before + 1 and "Reply" in inbox.text()
     assert "First name" in form.text() and sorted(kept) == ["form.html", "form.html", "inbox.html"]   # nothing replaced
-    n, archived, left, others, opened, again, stayed, n_tabs = lists
+    n, archived, left, others, opened, again, stayed, n_tabs, framed, typed = lists
+    assert framed[0] == framed[1] and "First name" in framed[0] and typed == "Grace"
     assert n == 3 and archived.ok and left == ["Alex K", "Priya "], (n, archived, left)
     assert "First name" in others
     assert opened.ok and '"' in opened.detail and again.detail.startswith("not repeated") and stayed and n_tabs == 5, (opened, again, stayed, n_tabs)
+
+
+async def _refused(ext, method, params=None, session=None):
+    try:
+        await ext.cdp.send(method, params, session)
+    except CDPError as e:
+        return str(e)
+
+
+async def _limits(cdp_port, site):
+    hub = ExtensionHub()
+    await hub.start()
+    ext = await hub.wait_for_browser(30)
+    page = await ext.active_page()
+    before = len(await ext.page_targets())
+    assert "isn't available" in await _refused(ext, "Network.getAllCookies", {}, page.session_id)
+    assert "isn't available" in await _refused(ext, "Browser.close")
+    for url in ("file:///etc/hosts", "chrome://settings", "javascript:1", "data:text/html,x"):
+        assert "only http(s)" in await _refused(ext, "Target.createTarget", {"url": url}), url
+        assert "only http(s)" in await _refused(ext, "Page.navigate", {"url": url}, page.session_id), url
+    assert "no session" in await _refused(ext, "Runtime.evaluate", {"expression": "1"}, "tab-999999")
+    for tab in ("x", "-1", "1.5", ""):
+        assert "no tab" in await _refused(ext, "Target.closeTarget", {"targetId": tab}), tab
+    assert len(await ext.page_targets()) == before
+    # Too much for one message: an error for that command, and the connection stays.
+    assert await _refused(ext, "Runtime.evaluate", {"expression": "'x'.repeat(70 << 20)", "returnByValue": True}, page.session_id)
+    assert await page.evaluate("1 + 1") == 2
+
+    # Voxdom starts again: the extension comes back by itself.
+    await _stop(hub)
+    hub = ExtensionHub()
+    await hub.start()
+    ext = await hub.wait_for_browser(10)
+    assert await (await ext.active_page()).evaluate("1 + 2") == 3
+    await _stop(hub)
+
+
+def test_the_extension_does_only_what_voxdom_needs_and_reconnects(setup):
+    asyncio.run(_limits(*setup))

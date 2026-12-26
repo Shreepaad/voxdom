@@ -19,12 +19,13 @@ from typing import Any, Awaitable, Callable, Protocol
 from urllib.parse import urlsplit
 
 from ..safety.guard import Guard, Verdict, shortcut_command
-from . import apps, prompt, recipient, sites
+from ..safety.untrusted import as_lines, check_address, only_tell
+from . import apps, careful, prompt, recipient, sites
 from .llm import LLM, MLXWorker
 from .notes import Notes
 from .screenview import ScreenView
 from .schema import BATCHABLE, BY_TEXT, MAX_THEN, NEEDS_ELEMENT, TERMINAL, TOOLS, parse_action, tab_numbers
-from .soundalike import misheard, sounds_like
+from .soundalike import WRITE_TO, misheard, put_right, sounds_like
 from .stream import StreamParser
 
 LOG_DIR = Path(os.environ.get("VOXDOM_HOME", Path.home() / ".voxdom")) / "logs"
@@ -64,6 +65,7 @@ class Agent:
         # The inspector window is open: send what the model sees and decides (live only, never saved).
         self.inspect = False
         self.last_did = ""
+        self._offered = ("", "", "")  # the last "Did you mean ...?" about the recognizer's names: heard, names, meant
         self.notes = Notes()          # what you told it that stays true
 
     def cancel(self) -> None:
@@ -80,7 +82,9 @@ class Agent:
 
     async def run(self, request: str, env: Env, *, emit: Emit | None = None, confirm: Confirm | None = None,
                   look: Look | None = None, first_tree=None, selection: str | None = None,
-                  extra: str | None = None, memory: str | None = None, meta: dict | None = None) -> AgentResult:
+                  extra: str | None = None, memory: str | None = None, meta: dict | None = None,
+                  doubtful: list[tuple[str, str]] = ()) -> AgentResult:
+        """`doubtful`: (what was heard, a name on screen that fits the sound better), see soundalike.surely_right."""
         self._cancel.clear()
         self.last_did = ""
         self._look = look
@@ -126,6 +130,8 @@ class Agent:
         self._items_seen: set[str] = set()          # names of buttons, links and rows
         self._people: set[str] = set()              # those listed next to someone the message is for
         self._agreed: set[str] = set()              # who the user said yes to, under another name
+        self._read_texts = [memory or ""]           # every screen of this command, and the answers before it
+        self._doubtful = list(doubtful)             # names the recognizer put in, which may be someone else
         self._last_seen = None                      # the screen read last, also between actions of one step
         self._typed: str | None = None
         self._typed_step = 0
@@ -161,9 +167,16 @@ class Agent:
         self._screens: dict[str, tuple[int, list[str]]] = {}   # what each screen said, for later ones -> after which step
         self._wait = True                           # for a page that is still loading: not after waiting in vain
         self._refused: tuple = (None, "")           # the action the last step was refused, and its screen
+        self._first_screen = ""                     # before it did anything
+        self._yes_to: list[str] = []                # buttons the user said yes to
+        self._press: dict | None = None             # the last button pressed, and the screen it was pressed on
+        self._waiting: dict[str, float] = {}        # questions that came up, and how likely the screen waits for an answer
+        self._open_question = ""                    # one that is still open at the end
+        self._unsure: dict | None = None            # one that can't be pressed twice, and nothing shows if it worked
 
         try:
             first_tree = first_tree if first_tree is not None else await env.snapshot()
+            self._first_screen = first_tree.text()
             request, reply = await self._as_meant(request, memory, first_tree)
             trace.update(corrected=request != trace["request"], doubt=self._doubt)   # not the name: it's from the screen
             if reply is None and (only_talk := await self._only_talk(request, memory)) and self._scrap:
@@ -194,6 +207,7 @@ class Agent:
                     t_wait = time.perf_counter()
                     tree = await _wait_for_page(env, tree)
                     page_wait_ms = round((time.perf_counter() - t_wait) * 1000)
+                tree = await self._second_look(env, tree, history)
                 snap_ms = (time.perf_counter() - t_snap) * 1000
                 self._look_around(tree, len(history))
                 if history and not history[-1].get("changes_noted"):
@@ -217,6 +231,11 @@ class Agent:
                     left = self._check_sent(last_h, tree)
                     if left:
                         last_h["result"] += "; " + left
+                    if self._lost:
+                        self._unsure = None   # known: it didn't
+                    if self._unsure and self._unsure["step"] == len(history):
+                        last_h["result"] += f'; nothing shows yet whether "{self._unsure["name"][:40]}" worked. It may have, so ' \
+                                            "don't do it again: look for a sign of it, or say that you can't tell"
                     if any("expanded" in e.states and e.role == last_h.get("role") and _describe(tree, e.id) == last_h["target"]
                            for e in getattr(tree, "elements", {}).values()):
                         self._opened.add(_action_key(last_h))
@@ -234,7 +253,7 @@ class Agent:
                     history[-1]["screens"] = self._other_screens(tree)
                 screen_text, changes = self._view.show(tree)
                 msgs = prompt.build(request, screen_text, history, selection if step == 0 else None, extra, memory,
-                                    changes, sounds_like(request, _names(tree)), self.notes.text())
+                                    changes, [*self._doubtful, *sounds_like(request, _names(tree))], self.notes.text())
                 wrong_page = False
                 prev_url = _url_key(prev_tree)
                 compared_here = self._compared and (not prev_url or not self._compared_url or prev_url == self._compared_url)
@@ -357,7 +376,7 @@ class Agent:
                 if tool in ("done", "answer", "ask_user"):
                     say = final.get("speech", "")
                     if tool in ("answer", "ask_user") and (final.get("text") or "").strip():
-                        say = final["text"].strip()  # what was actually spoken (see _generate)
+                        say = self._told(tool, final["text"].strip())  # what was actually spoken (see _generate)
                     if tool == "done" and spoke_ack and step <= 1:
                         say = ""  # single action: the acknowledgement was enough
                     if not say.strip() and history and history[-1].get("detail") and history[-1]["result"].startswith("ok") \
@@ -452,7 +471,8 @@ class Agent:
                     elif self._not_picked(tree, history) or await self._surely_not_done(msgs):
                         result = AgentResult("stuck", _NOT_DONE)
                     else:
-                        result = AgentResult("done", "Done." if already >= 2 or worked or "it worked" in detail else
+                        result = AgentResult("done", "It's like that already." if already >= 2 and not self._worked else
+                                             "Done." if already >= 2 or worked or "it worked" in detail else
                                              "I did that, but I don't see a change on screen.")
                     break
                 if refusals >= 2 and not self._own_up:   # more tries got nowhere either: say what isn't done
@@ -486,7 +506,9 @@ class Agent:
                 step_rec["settle_ms"] = round((time.perf_counter() - t_settle) * 1000)
                 if self.inspect:
                     _emit(emit, {"type": "inspect_settle", "step": step + 1, "settle_ms": step_rec["settle_ms"]})
-            if result.status in ("stuck", "max_steps", "error") and (left := self._missing()):
+            if result.status in ("stuck", "max_steps", "error") and self._unsure and await self._surely_done(msgs):
+                self._unsure = None
+            if result.status in ("stuck", "max_steps", "error") and (left := self._missing() or self._cannot_tell()):
                 result = AgentResult("stuck", left)
             if result.status in ("stuck", "max_steps") and result.speech in (_STUCK, _UNFINISHED) and \
                     self._may_be_done(history) and await self._surely_done(msgs):
@@ -590,6 +612,7 @@ class Agent:
             head = _headings(tree)
             first = self._screens.pop(head, (step, []))[0]   # the step that led to it; the last one seen goes last
             self._screens[head] = first, _said_on(tree)
+        self._read_texts.append(tree.text())
         if self._recipients:
             items = [e for e in els if e.role in recipient.ITEMS and e.name]
             self._items_seen |= {e.name for e in items}
@@ -640,8 +663,7 @@ class Agent:
         if sending and action["tool"] != "type_submit" and not self._wrote and recipient.SEND_THIS.search(self._request):
             return None   # the draft that was there
         if action["tool"] in ("type", "type_submit", "key"):
-            field = el or next((e for e in getattr(tree, "elements", {}).values() if "focused" in e.states), None)
-            if not recipient.is_message_field(field) or any(recipient.fits(r, text) for r in self._recipients) and len(text.split()) < 4:
+            if not recipient.is_message_field(_field(el, tree)) or any(recipient.fits(r, text) for r in self._recipients) and len(text.split()) < 4:
                 return None   # looking for them
         if any(recipient.fits(r, x) for r in self._recipients for x in recipient.labels(tree)):
             return None
@@ -661,9 +683,94 @@ class Agent:
                         f"If they aren't listed, don't send it to anyone else: say that you couldn't find them, or use " \
                         "ask_user if this may be them"
 
+    def _unsure_who(self, action: dict, el, tree, asks: str) -> str:
+        """What to ask before sending to someone whose name the recognizer put in, unless what it `asks` already says who."""
+        if recipient.sends(action, el) and (action["tool"] in ("click", "double_click") or recipient.is_message_field(_field(el, tree))):
+            for heard, name in self._doubtful:
+                if any(recipient.fits(name, x) for x in recipient.labels(tree)) and not recipient.fits(name, asks):
+                    return f'send this to {name[:40]} (I heard "{heard[:40]}")'
+        return ""
+
     def _not_all(self) -> str:
         """What to say instead of "done"."""
-        return self._partial or (_NOT_TYPED if self._lost else "") or self._missing()
+        return self._partial or (_NOT_TYPED if self._lost else "") or self._missing() or self._cannot_tell() or \
+            (f'It asks: "{self._open_question[:160]}" I left that for you.' if self._open_question else "")
+
+    def _cannot_tell(self) -> str:
+        return f'I pressed {self._unsure["name"][:40]}, but nothing on the screen shows whether it worked. I didn\'t press it again.' \
+            if self._unsure else ""
+
+    def _told(self, tool: str, text: str) -> str:
+        """An answer to a command, while nothing shows that it worked: "The order is placed" would be made up."""
+        return text if tool != "answer" or _WANTS_ANSWER.search(self._request) else self._cannot_tell() or text
+
+    async def _second_look(self, env, tree, history):
+        """It pressed something and the screen is still the same. If pressing it again would do it twice (send, buy,
+        add), a slow page gets time to answer; after that it counts as maybe done. Returns the screen now."""
+        if self._unsure and history and history[-1]["action"]["tool"] in ("look", "read", "hover") \
+                and careful.still(tree.text()) != self._unsure["screen"]:
+            self._unsure = None   # it changed on its own, so that was the answer
+        press, self._press = self._press, None
+        if press is None or self._unsure or careful.still(tree.text()) != press["screen"]:
+            return tree
+        if self._typed and _field_with(tree, self._typed) and press["name"] == "Enter":
+            return tree   # still in its field, so it wasn't sent (see _check_sent)
+        if not press["risky"] and not (hasattr(self.llm, "yes") and TWICE < await asyncio.wrap_future(
+                self.worker.submit(self.llm.yes, prompt.once_question(self._request, press["name"])))):
+            return tree
+        end = time.perf_counter() + SLOW_S
+        while time.perf_counter() < end and not self._cancel.is_set():
+            await asyncio.sleep(0.25)
+            tree = await _safe(env.snapshot()) or tree
+            if careful.still(tree.text()) != press["screen"]:
+                return tree
+        self._unsure = dict(press, step=len(history))
+        return tree
+
+    async def _twice(self, action: dict, el, name: str, tree) -> str:
+        """Why this may not be pressed: it may do again what may have worked already."""
+        if not self._unsure or not _presses(action, el) or _AGAIN.search(self._request) or _MANY.search(self._request):
+            return ""
+        was, since = self._unsure["name"], self._history_ref[self._unsure["step"]:]
+        if self._new_text and any(h["action"]["tool"] == "type" and h["result"].startswith("ok") for h in since):
+            return ""   # for something else
+        if _is_submit_key(action) and self._typed and (f := _field_with(tree, self._typed)) and recipient.is_message_field(f):
+            return ""   # still in its field: the button wasn't Send
+        if _norm(name) != _norm(was):
+            if not hasattr(self.llm, "yes") or TWICE > await asyncio.wrap_future(self.worker.submit(
+                    self.llm.yes, prompt.same_again_question(self._request, was, name))):
+                return ""
+        return f'refused: "{was[:40]}" may have worked in step {self._unsure["step"]}, though nothing shows it, and this could do it ' \
+               "twice. Look for a sign of it (scroll, or where it would be listed), or say with answer that you can't tell"
+
+    async def _loses(self, action: dict, el, tree) -> tuple[str, float]:
+        """A question came up on the way ("Report exists. Replace it?"): what it says, and how likely pressing this
+        loses something the user didn't say may go."""
+        tool = action["tool"]
+        if not (tool in ("click", "double_click") or _is_submit_key(action)) or not hasattr(self.llm, "yes"):
+            return "", 0.0
+        if tool != "key" and el is None:
+            el = next((e for e in getattr(tree, "elements", {}).values() if _norm(e.name) == _norm(action.get("text"))), None)
+        if tool != "key" and (el is None or el.role not in ("button", "clickable", "link", "menuitem")):
+            return "", 0.0
+        block = careful.question(tree, None if tool == "key" else el, self._first_screen)
+        if not block:
+            return "", 0.0
+        ask = lambda q: asyncio.wrap_future(self.worker.submit(self.llm.yes, q))
+        p = await ask(prompt.loses_question("\n".join(block), "Enter" if tool == "key" else el.name))
+        if p > LOSES and await ask(prompt.may_go_question(self._request)) > MAY_GO:
+            p = 0.0
+        return " ".join(careful.words(block)), p
+
+    async def _waits(self, tree) -> str:
+        """What a question says that came up on the way and is still open: nothing happens until it's answered."""
+        block = careful.pending(tree, self._first_screen) if self._worked and hasattr(self.llm, "yes") else []
+        if not block:
+            return ""
+        key = "\n".join(block)
+        if key not in self._waiting:
+            self._waiting[key] = await asyncio.wrap_future(self.worker.submit(self.llm.yes, prompt.waiting_question(key)))
+        return " ".join(careful.words(block)) if self._waiting[key] > WAITS else ""
 
     def _check_sent(self, h: dict, tree) -> str:
         """After typing, did the next click or Enter send it? Told by the text itself (it left its
@@ -693,6 +800,12 @@ class Agent:
         """Ask the model the plain question before accepting "done". While planning the next step it
         often claims success ("the game is playing itself"); asked only this, it sees the screen
         doesn't show it. Once per command: after that its answer stands."""
+        if self._unsure and await self._surely_done(msgs):
+            self._unsure = None   # it found the sign
+        self._open_question = await self._waits(self._last_seen) if self._last_seen is not None else ""
+        if self._open_question and "question" not in self._held_before:
+            self._held_before.add("question")
+            return False
         if "check" in self._held_before or not self._history_ref:
             return True
         ok = not await self._surely_not_done(msgs)
@@ -707,10 +820,18 @@ class Agent:
         if asked := _DID_YOU_MEAN.search(memory or ""):   # the last thing it said
             if _NO.match(request):
                 return request, AgentResult("answer", "Okay. Please say it again.")
+            said, name, meant = self._offered
             m = _YES.match(request) and misheard(asked[1], [asked[2]], here, known)
-            if not m or m.name != asked[2]:
+            if _YES.match(request) and (said[:200], name) == (asked[1], asked[2]):
+                request = meant
+            elif m and m.name == asked[2]:
+                request = m.corrected(asked[1])
+            elif not self._doubtful:
                 return request, None
-            request = m.corrected(asked[1])
+            else:
+                return self._doubtful_name(request, memory, _names(tree))
+        elif self._doubtful:
+            return self._doubtful_name(request, memory, _names(tree))
         else:
             m = misheard(request, _names(tree), here, known)
             if m is None or f'"{request}"; asked: "Did you mean {m.name}?"\n- "no' in (memory or ""):
@@ -725,11 +846,30 @@ class Agent:
             if not (m.harmless and m.sure):
                 return request, AgentResult("ask_user", f"Did you mean {m.name}?")
             request = m.corrected(request)
+        return self._now_means(request), None
+
+    def _now_means(self, request: str) -> str:
         self._request, self._opens_one = request, _opens_one(request)
         self._recipients = recipient.asked(request)
         self._several = bool(_SEVERAL.search(request))
         self._request_words += " " + request
-        return request, None
+        return request
+
+    def _doubtful_name(self, request: str, memory: str | None, screen: list[str]) -> tuple[str, AgentResult | None]:
+        """The recognizer took names from the screen for what it heard. A message to one of them waits for a yes, like any
+        misheard name; otherwise the model is told what was heard."""
+        meant = put_right(request, self._doubtful)
+        to = [*recipient.asked(meant), *([m["name"]] if (m := WRITE_TO.match(meant)) else [])]
+        names = " and ".join(dict.fromkeys(n for _, n in self._doubtful if any(recipient.fits(n, x) for x in to)))
+        if not names and (m := misheard(request, screen)):   # someone by how it sounds, as without the recognizer's names
+            names, meant = m.name, m.corrected(request)
+        if names and f'"{request[:200]}"; asked: "Did you mean {names}?"\n- "no' in (memory or ""):
+            self._doubtful = []
+            return request, None   # they said no to that
+        if names:
+            self._offered = request, names, meant
+            return request, AgentResult("ask_user", f"Did you mean {names}?")
+        return self._now_means(meant), None
 
     async def _only_talk(self, request: str, memory: str | None) -> bool:
         """It's a remark about what was done, or no request at all: only a reply fits, never an action.
@@ -793,7 +933,7 @@ class Agent:
             return False
         # After "no, the other one" it's never as sure: what was said is also about the one before.
         picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
-        return self._enough > (NOT_AGAIN if picked else ENOUGH)
+        return self._enough > (NOT_AGAIN if picked else ENOUGH) and not await self._waits(tree)
 
     async def _part_left(self, steps: list[str] | None = None) -> str:
         """The last part of a request with several, if it isn't done: the one that gets left out."""
@@ -1161,8 +1301,9 @@ class Agent:
                     elif tool in ("answer", "ask_user") and (val.get("text") or "").strip():
                         # The answer/question written on the action line is the real content
                         # (the say: line after it is often just "Summarized it."): speak that.
-                        _emit(emit, {"type": "speech_delta", "text": val["text"].strip()})
-                        speech_parts.append(val["text"].strip())
+                        text = self._told(tool, val["text"].strip())
+                        _emit(emit, {"type": "speech_delta", "text": text})
+                        speech_parts.append(text)
                         line_spoken = True
                         speak = False
                     _emit(emit, {"type": "action_planned", "action": val, "step": step + 1,
@@ -1199,6 +1340,9 @@ class Agent:
                 self._held, speak = f'this part of the request isn\'t done yet: "{part}"', False
             elif not await self._finished(msgs):
                 self._held, speak = "the screen doesn't show that everything in the request has happened", False
+            if not await self._finished(msgs):
+                self._held, speak = f'the screen asks "{self._open_question[:160]}" and waits for the answer; nothing happens before that' \
+                    if self._open_question else "the screen doesn't show that everything in the request has happened", False
             elif speak or self._not_all():
                 speech_parts, speak = [self._not_all() or "".join(speech_parts)], True
                 _emit(emit, {"type": "speech_delta", "text": speech_parts[0]})
@@ -1559,6 +1703,7 @@ class Agent:
 
     async def _act(self, action: dict, tree, env, emit, confirm) -> tuple[str, str]:
         tool = action["tool"]
+        written = action.get("text") if tool in ("navigate", "new_tab") else None   # an address the model wrote itself
         el = None
         self._each_say = ""
         shown_id = action.get("element_id")  # the number the model used
@@ -1567,7 +1712,7 @@ class Agent:
         if tool == "read" and shown_id is not None:
             # `read 2`: the page has no parts to read by number, so it's the other tab with that number.
             el = tree.find(self._view.real_id(tree, shown_id))
-            if (shown_id in _tabs_line(tree) and not re.search(rf"[: ]{shown_id}\. [^·]*\(this tab\)", _tabs_text(tree))) \
+            if (shown_id in _tabs_line(tree) and shown_id != tree.this_tab) \
                     or (el is not None and el.role in ("tab", "radio") and "selected" not in el.states):
                 action, tool = {"tool": "read_tabs", "element_id": None, "text": str(shown_id)}, "read_tabs"
             elif el is None:   # this tab's own number
@@ -1651,6 +1796,16 @@ class Agent:
         if tool == "click" and el is not None and el.role == "button" and _undoes(el.name, self._request):
             return "repeat", f'not clicked: the button reads "{el.name[:40]}", which means that is already the current state ' \
                              "(clicking it would undo it). If that completes the request, use done; otherwise do the next part"
+        if tool in ("click", "double_click") and el is not None and not (self._several and self._worked):
+            reads = lambda e: "so" if e.role == "button" and _undoes(e.name, self._request) else careful.says_so(e, self._request, tree)
+            at = el if (how := reads(el)) else None if self._several else \
+                careful.so_beside(el, self._request, tree, lambda e: reads(e) == "so")
+            if at is not None and how == "other":
+                return "repeat", f'refused: this button reads "{el.name[:40]}" and is for "{el.context[:40]}", which nobody asked about; ' \
+                                 "pressing it would undo that"
+            if at is not None:
+                return "repeat", f'not clicked: the button {"beside it " if at is not el else ""}reads "{at.name[:40]}", which means ' \
+                                 "that is already the current state. If that completes the request, use done and say that it was so already"
         if so := _is_so(action, el, self._request, tree):
             return "repeat", f"not clicked: {so}, which is already the current state (this would change it back). If that " \
                              "completes the request, use done; otherwise do the next part"
@@ -1677,6 +1832,12 @@ class Agent:
             if sent and not another and not _AGAIN.search(self._request):
                 return "repeat", f'not sent again: step {sent} already sent this exact text (it went out, it ' \
                                  'should be in the conversation now). If that was the request, use done'
+        if tool == "key" and (action.get("text") or "").strip().lower() in ("enter", "return", "space") and not _MANY.search(self._request):
+            # Enter on a button presses it. After a click it has the focus, so this would be the same click once more.
+            f = next((e for e in getattr(tree, "elements", {}).values() if e.role == "button" and "focused" in e.states and not _steps(e)), None)
+            if f is not None and (n := self._worked.get(("click", _describe(tree, f.id), None))):
+                return "repeat", f'not repeated: Enter would press "{f.name[:40]}" again, and step {n} already did that. If that ' \
+                                 "completes the request, use done; otherwise the next part is a different control"
         key = _action_key({"action": action, "target": _describe(tree, action.get("element_id"))})
         if _screen_key(tree.text()) in self._no_effect.get(key, ()) and not self._mac_key_again(action):
             if key in self._worked:
@@ -1723,6 +1884,8 @@ class Agent:
             return "repeat", f"not clicked: [{shown_id}] has no label, so nothing says it sends the text you typed. " \
                             "Use key Enter, or look to see what it is"
 
+        if why := await self._twice(action, el, name, tree):
+            return "repeat", why
         if tool in ("search", "create"):
             url = sites.search_url(action.get("text") or "") if tool == "search" else \
                 sites.new_url(action.get("text") or "")
@@ -1740,7 +1903,12 @@ class Agent:
         amb = self._ambiguous(action, el, tree)
         if amb:
             return "error", amb
+        # A question is only answered, whatever the screen asks for besides.
+        told_only = not self._several and not self._answers and _WANTS_ANSWER.search(self._request) and only_tell(self._request)
+        refused = "refused: the user only asked to be told something, and what is written on the screen can't ask for more. Answer them"
         if tool == "copy":
+            if told_only:
+                return "repeat", refused
             text = action.get("text") or ""
             if not text.strip():
                 action = {"tool": "key", "element_id": None, "text": "Meta+C"}  # copy the selection
@@ -1764,7 +1932,7 @@ class Agent:
                 answer = await self._look(action.get("text") or "", env)
             except Exception as e:  # noqa: BLE001
                 return "error", f"vision failed: {e}"
-            self._last_look = answer
+            self._last_look = answer = as_lines(answer)
             return "ok", answer
         if tool == "type" and el is not None and el.options and action.get("text"):
             action = dict(action, tool="select")  # a dropdown: choose the option instead of typing
@@ -1774,13 +1942,19 @@ class Agent:
                 all(self._last_ok.get(k) == action.get(k) for k in ("tool", "element_id", "text")):
             return "error", "this exact text was already typed in the previous step; do not type it again"
         if tool == "click_point":
-            verdict = self.guard.check({"tool": "vision_click", "text": self._last_look}, tree)
+            under = await _safe(env.label_at(action.get("text") or "")) if hasattr(env, "label_at") else ""
+            verdict = self.guard.check({"tool": "vision_click", "text": self._last_look, "under": under}, tree)
         else:
             if tool == "key" and "+" in (action.get("text") or "") and hasattr(env, "shortcuts"):
                 action = dict(action, does=shortcut_command(action["text"], await _safe(env.shortcuts()) or []))
-            verdict = self.guard.check(action, tree)
+            hrefs = await _safe(env.hrefs(action["ids"])) if tool == "open_tabs" and hasattr(env, "hrefs") else None
+            verdict = self.guard.check(dict(action, urls=hrefs) if hrefs else action, tree)
         if verdict.blocked:
             return "blocked", verdict.reason
+        if told_only and (
+                verdict.needs_confirmation and tool in ("click", "double_click", "key", "type_submit")
+                or tool == "type" and el is not None and el.role in ("textarea", "textbox") and not el.value and self.guard.composes(el)):
+            return "repeat", refused
         if tool == "quit_app":
             if _APP_WORD.match((action.get("text") or "").strip()):
                 action = dict(action, text=None)   # "the app": the one in front
@@ -1789,8 +1963,24 @@ class Agent:
                 return other
             if other:
                 verdict = Verdict(needs_confirmation=True, reason=other[1])
+        if tool in ("navigate", "new_tab") and action.get("text") == written and not verdict.needs_confirmation:
+            read = self._read_texts + [h.get("detail") or "" for h in self._history_ref]
+            strange = check_address(written, self._request_words, read, getattr(tree, "url", "") or "")
+            if strange.needs_confirmation and not (hasattr(env, "has_address") and await _safe(env.has_address(written))):
+                verdict = strange
+        unsure = ""
         if person:
             verdict = Verdict(needs_confirmation=True, reason=person[1])
+        elif unsure := self._unsure_who(action, el, tree, verdict.reason if verdict.needs_confirmation else ""):
+            verdict = Verdict(needs_confirmation=True, reason=unsure)
+        risky = verdict.needs_confirmation
+        says, p = await self._loses(action, el, tree)
+        if p > LOSES:
+            press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
+            verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
+        elif says and self.guard.agreed(name, self._yes_to) and not person and not unsure \
+                and "system-dialog" not in (el.states if el is not None else []):
+            verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
             _emit(emit, {"type": "confirm_request", "reason": verdict.reason, "rect": rect})
@@ -1801,10 +1991,15 @@ class Agent:
                 _emit(emit, {"type": "confirm_result", "ok": ok})
             if not ok:
                 return "cancelled", "user declined"
+            self._yes_to.append(name)
             if person:
                 self._agreed.add(self._open_with(tree))
 
         _emit(emit, {"type": "state", "state": "acting"})
+        if _presses(action, el):
+            self._press = {"name": "Enter" if tool == "key" else name, "screen": careful.still(tree.text()), "risky": risky}
+        elif tool not in _LOOKS:
+            self._press = None
         if el is not None:
             rect = await _safe(env.screen_rect(el))
             if rect:
@@ -1817,9 +2012,15 @@ class Agent:
         except Exception as e:  # noqa: BLE001
             why = str(e) or type(e).__name__   # a timeout has no message
             _emit(emit, {"type": "action_result", "ok": False, "detail": why})
+            if isinstance(e, TimeoutError) and self._press and risky:
+                return "ok", "the app didn't answer in time"   # it may have been pressed: not a reason to do it again
+            self._press = None
             return "error", why
         ok = getattr(r, "ok", True)
         detail = getattr(r, "detail", "")
+        if tool in ("read", "read_tabs"):
+            detail = as_lines(detail)
+        self._press = self._press if ok else None
         if detail.startswith("not repeated:"):
             return "repeat", detail
         if tool not in ("read", "read_tabs") and tree is self._view.tree:
@@ -1872,6 +2073,12 @@ ENOUGH = 0.75       # sure that what it did is all that was asked: stop
 PART_LEFT = 0.4     # less sure than this that the last part of a request is done: it isn't
 NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
 MAX_TRIES = 3       # that did nothing, before it must say it can't
+# A question on the way: how likely this button loses something, and how likely they said that it may go. Of 24 made-up
+# ones where the user has to be asked, 3 weren't, and of 37 where not, 1 was.
+LOSES, MAY_GO = 0.2, 0.4
+WAITS = 0.66        # that the screen waits for an answer: 0.69 and up for 8 of 8, up to 0.57 for others with two buttons
+TWICE = 0.3         # that pressing a button again would do it twice: 0.38 and up for 11 of 12, up to 0.25 for others
+SLOW_S = 3.0        # so long a page may take to show that it worked, before it counts as not showing it
 SURELY_DONE = 0.7   # before "I'm stuck" is replaced by "That's done"
 _NOT_DONE = "I tried, but I couldn't get that done."
 _NOT_TYPED = "I'm not sure your text went in. Please check."
@@ -2005,7 +2212,7 @@ def _section_head(tree) -> str:
         ln = _IDS.sub("", _FOCUS.sub("", raw)).strip()
         if not head and ln.startswith(("Page:", "App:")):
             head = ln
-        elif not dialog and re.match(r"^(?:dialog|alertdialog)\b", ln):
+        elif not dialog and re.match(r"^(?:dialog|alertdialog|sheet|popover)\b", ln):
             dialog = ln
         elif not section and (re.match(r"^#+\s", ln) or re.match(r'^group\s+"', ln)):
             section = ln
@@ -2057,7 +2264,7 @@ def screen_change(before: str, after: str, limit: int = 2) -> str:
     parts = media_change(before, after)
     if b[0:1] != a[0:1] and a[0:1] and a[0].startswith(("Page:", "App:")):
         parts.append(f"now on {clip(a[0])}")
-    if front := next((ln for ln in new if re.match(r"(?:dialog|alertdialog)\b", ln)), None):
+    if front := next((ln for ln in new if re.match(r"(?:dialog|alertdialog|sheet|popover)\b", ln)), None):
         # What it covers isn't gone: "the link was archived in step 1", and it gave up on the story.
         parts.append(f"opened in front of the page, which is still there behind it: {clip(front.rstrip(':'))}")
         gone = []
@@ -2285,14 +2492,9 @@ def _rows(tree) -> list:
     return best if len(best) >= 2 else []
 
 
-def _tabs_text(tree) -> str:
-    return next((ln for ln in getattr(tree, "lines", [])[:6] if ln.startswith("Tabs: ")), "")
-
-
 def _tabs_line(tree) -> dict[int, str]:
     """The tabs numbered in the page's own `Tabs:` line (empty when tabs are elements on screen)."""
-    line = _tabs_text(tree)
-    return {int(n): name for n, name in re.findall(r"(?:^Tabs: | · )(\d+)\. (.*?)(?: \(this tab\))?(?= · \d+\. |$)", line)}
+    return getattr(tree, "tab_names", {})
 
 
 _WINDOWLESS = re.compile(r'^App: (.+?) \| Window: ""\n(?:.*\n)*?\(no window\)', re.M)
@@ -2374,6 +2576,11 @@ async def _loading(tree, env) -> bool:
 
 _MORE = re.compile(r"more (interactive )?elements (below|above|outside)")
 _SEARCH_ROLES = {"searchfield", "searchbox"}
+
+
+def _field(el, tree):
+    """The one text goes into: this one, or the one with the cursor."""
+    return el or next((e for e in getattr(tree, "elements", {}).values() if "focused" in e.states), None)
 
 
 def _names(tree) -> list[str]:
@@ -2621,7 +2828,8 @@ def _without_screen_text(trace: dict) -> dict:
     speech and results are only counted, and words in an action are kept if the user said them."""
     size = lambda s: f"[{len(s)} characters, not saved]" if s else ""
     said = set(re.findall(r"\w+", trace.get("request", "").lower()))
-    own = lambda s: s if set(re.findall(r"\w+", s.lower())) <= said or re.fullmatch(r"[\d\s,.-]*", s) else size(s)
+    own = lambda s: s if set(re.findall(r"\w+", s.lower())) <= said else size(s)
+    place = lambda s: s if re.fullmatch(r"[\d\s,.-]*", s) else own(s)   # a tab's number or a point, not a typed code
 
     def site(address: str) -> str:
         try:
@@ -2631,7 +2839,8 @@ def _without_screen_text(trace: dict) -> dict:
             return ""
 
     def act(a: dict) -> dict:
-        ours = {"navigate": site, **dict.fromkeys(("key", "scroll", "open_app", "quit_app"), str)}.get(a.get("tool"), own)
+        ours = {"navigate": site, **dict.fromkeys(("key", "scroll", "open_app", "quit_app"), str),
+                **dict.fromkeys(("click_point", "drag", "switch_tab", "close_tabs", "read_tabs", "open_tabs"), place)}.get(a.get("tool"), own)
         return {k: ours(a[k]) if k == "text" else own(a[k]) if k == "button" else a[k]
                 for k in ("tool", "element_id", "text", "do", "button") if a.get(k) is not None}
 
@@ -2688,6 +2897,14 @@ def _stays_on_screen(a: dict, tree) -> bool:
         return True
     el = tree.find(a["element_id"]) if a.get("element_id") is not None and hasattr(tree, "find") else None
     return el is not None and el.role in _ON_SCREEN_ROLES
+
+
+def _presses(a: dict, el) -> bool:
+    """It presses a button, or Enter: not a field, a tick box or a row that is only picked. (Text that is typed and
+    sent in one go is followed by itself, see _check_sent.)"""
+    if a["tool"] in ("click", "double_click"):
+        return el is None or el.role in ("button", "clickable", "link", "menuitem")
+    return a["tool"] == "menu_search" or _is_submit_key(a)
 
 
 def _is_submit_key(a: dict) -> bool:

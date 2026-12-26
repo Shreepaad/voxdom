@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..safety.untrusted import shows
 from . import actions as A
 from . import items
 from .cdp import Browser, Page
@@ -96,8 +97,10 @@ class BrowserSession:
         targets = self._tabs = await self.browser.page_targets()
         self.shown_as = {i: str(i) for i in range(1, len(targets) + 1)}
         if len(targets) > 1:
-            tabs = " · ".join(f'{i + 1}. {with_site(t["title"][:45], t)}' + (" (this tab)" if t["targetId"] == self.tree.target_id else "")
-                              for i, t in enumerate(targets))
+            # (a title with " · 3. Bank" in it would read as one more tab)
+            names = self.tree.tab_names = {i: re.sub(r"·(?=\s*\d+\.)", "-", with_site(" ".join(t["title"].split())[:45], t)) for i, t in enumerate(targets, 1)}
+            self.tree.this_tab = next((i for i, t in enumerate(targets, 1) if t["targetId"] == self.tree.target_id), 0)
+            tabs = " · ".join(f"{i}. {name}" + (" (this tab)" if i == self.tree.this_tab else "") for i, name in names.items())
             self.tree.lines.insert(1, f"Tabs: {tabs}")
         return self.tree
 
@@ -110,10 +113,27 @@ class BrowserSession:
 
     # ------------------------------------------------------------- persistence (CLI)
 
+    async def hrefs(self, ids: list[int]) -> list[str]:
+        return [u for i in ids if (u := await A.link_href(self.page, self.element(i)))]
+
+    async def label_at(self, point: str) -> str:
+        """What a click at "x,y" would press ("" if nothing there has a name)."""
+        x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
+        return await self.page.evaluate("""((x, y) => {
+            let e = document.elementFromPoint(x, y);
+            while (e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y) && e.shadowRoot.elementFromPoint(x, y) !== e)
+                e = e.shadowRoot.elementFromPoint(x, y);
+            e = e && e.closest('button,a,input,summary,[role=button],[role=link],[role=menuitem],[role=option]');
+            return e ? (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim().slice(0, 200) : '';
+        })(%f, %f)""" % (x, y)) or ""
+
     def save_state(self) -> None:
         if self.tree:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            (STATE_DIR / "last_tree.json").write_text(json.dumps(self.tree.to_json()))
+            p = STATE_DIR / "last_tree.json"
+            p.touch(mode=0o600)
+            p.chmod(0o600)
+            p.write_text(json.dumps(self.tree.to_json()))
 
     def load_state(self) -> TreeSnapshot | None:
         p = STATE_DIR / "last_tree.json"
@@ -157,16 +177,20 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
 
+    ON_ELEMENT = {"click", "double_click", "hover", "right_click", "type", "type_submit", "scroll", "select"}
+
     async def _execute(self, action: dict) -> A.ActionResult:
         tool = action.get("tool")
         page = self.page or await self.refresh_page()
         eid = action.get("element_id")
         text = action.get("text") or ""
+        if eid is not None and tool in self.ON_ELEMENT:
+            page = page.within(self.element(eid).frame_id)
         if tool in ("click", "double_click") and eid is None and text.strip():
-            return await A.click_text(page, text, double=tool == "double_click")
+            return await self._in_frames_too(page, lambda p: A.on_text(p, text, tool))
         if tool == "click":
             el = self.element(eid)
-            if el.role != "link":
+            if el.role != "link" or page is not self.page:   # in a frame: only it changes, or all of it goes
                 return await A.click(page, el)
             before = await page.evaluate("location.href")
             r = await A.click(page, el)
@@ -177,7 +201,7 @@ class BrowserSession:
                     return r
                 await asyncio.sleep(0.1)
             # Still here: a page still starting up can drop the click (BBC "Sport"). Open the link.
-            href = await A.link_href(page, el)
+            href = await A.link_href(page, el, only_goes=True)
             if href and href.split("#")[0] != before.split("#")[0] and href.startswith(("http://", "https://")):
                 await A.navigate(page, href)
                 return A.ActionResult(True, f"{r.detail}; it didn't open, so opened its link {href[:80]}")
@@ -186,23 +210,21 @@ class BrowserSession:
             return await A.click(page, self.element(eid), double=True)
         if tool == "hover":
             if eid is None:
-                r = await page.evaluate(A.FIND_JS % (json.dumps(text), "true"))
-                if not r or not r.get("found"):
-                    return A.ActionResult(False, f"{text!r} is not on this page")
-                await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": r["x"], "y": r["y"]})
-                return A.ActionResult(True, f"pointer over {r['text']!r}")
+                return await self._in_frames_too(page, lambda p: A.on_text(p, text, tool))
             x, y = await A.center_of(page, self.element(eid))
-            await page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            await A.point_at(page, x, y)
             return A.ActionResult(True, f"pointer over [{eid}]")
         if tool == "right_click":
             if eid is None:
-                r = await page.evaluate(A.FIND_JS % (json.dumps(text), "true"))
-                if not r or not r.get("found"):
-                    return A.ActionResult(False, f"{text!r} is not on this page")
-                return await A.right_click_at(page, r["x"], r["y"])
+                return await self._in_frames_too(page, lambda p: A.on_text(p, text, tool))
             return await A.right_click(page, self.element(eid))
         if tool == "read":
-            return await A.read(page, text)
+            r = await A.read(page, text)
+            for f in self._frames(page):
+                more = await A.read(f, text)
+                if more.ok:
+                    r = A.ActionResult(True, f"{r.detail}\n{more.detail}" if r.ok else more.detail)
+            return r
         if tool == "drag":
             from ..brain.schema import parse_drag
             ends = parse_drag(eid, text)
@@ -228,7 +250,7 @@ class BrowserSession:
             el = self.element(eid) if eid is not None else None
             return await A.scroll(page, (text or "down").lower(), el=el)
         if tool == "find":
-            return await A.find(page, text)
+            return await self._in_frames_too(page, lambda p: A.find(p, text))
         if tool == "navigate":
             if action.get("new_tab"):
                 page = self.page = await self.browser.new_tab("about:blank")
@@ -263,7 +285,7 @@ class BrowserSession:
             self.page = None
             return A.ActionResult(True, f"closed {len(action['ids'])} tab(s)")
         if tool == "open_tabs":
-            urls = action.get("urls") or [await A.link_href(page, self.element(i)) for i in action["ids"]]
+            urls = action.get("urls") or [await A.link_href(page.within(self.element(i).frame_id), self.element(i)) for i in action["ids"]]
             urls = [u for u in urls if u and u.startswith(("http://", "https://"))]
             have = {t["url"].rstrip("/") for t in await self.browser.page_targets()}
             if urls and not (urls := [u for u in dict.fromkeys(urls) if u.rstrip("/") not in have]):
@@ -296,6 +318,19 @@ class BrowserSession:
             rc = await proc.wait()
             return A.ActionResult(rc == 0, f"opened {text}" if rc == 0 else f"no app named {text!r}")
         raise A.ActionError(f"unknown tool {tool!r}")
+
+    def _frames(self, page: Page) -> list[Page]:
+        """The frames from other sites that the last screen showed."""
+        found = [page.within(f) for f in (self.tree.frames if self.tree else [])]
+        return [f for f in found if f is not page]
+
+    async def _in_frames_too(self, page: Page, act) -> A.ActionResult:
+        r = await act(page)
+        for f in [] if r.ok else self._frames(page):
+            inside = await act(f)
+            if inside.ok:
+                return inside
+        return r
 
     # ------------------------------------------------------------- other tabs, whole lists
 
@@ -350,6 +385,11 @@ class BrowserSession:
 
     async def loading(self) -> bool:
         return self.page is not None and bool(await asyncio.wait_for(self.page.evaluate(LOADING_JS), 1))
+    async def has_address(self, url: str) -> bool:
+        """The page in front links to this very address, or shows it."""
+        page = self.page or await self.refresh_page()
+        found = await page.evaluate("[...document.links].map(a => a.href).join('\\n') + '\\n' + (document.body ? document.body.innerText : '')")
+        return shows(found or "", url)
 
     async def screen_rect(self, el: Element) -> list[float] | None:
         """Element rect in macOS screen points (for the HUD highlight)."""

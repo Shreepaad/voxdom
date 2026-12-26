@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Rebuilds clips/ from lines.txt with macOS's built-in voices (3 voices per line), and idx.tsv.
 cd "$(dirname "$0")"
-mkdir -p clips; rm -f clips/c*.wav(N) idx.tsv
+mkdir -p clips; rm -f clips/c[0-9]*.wav(N) idx.tsv
 voices=("Fred" "Eddy (English (US))" "Flo (English (US))" "Daniel (English (UK))" "Karen" "Moira (English (Ireland))" "Rishi (English (India))" "Tessa" "Kathy")
 i=0; n=0
 while IFS= read -r l; do

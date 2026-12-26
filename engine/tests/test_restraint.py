@@ -164,6 +164,9 @@ class Careful(FakeLLM):
 
     def yes(self, messages, checkpoint_before=None):
         if checkpoint_before or "last part of what" in messages[-1]["content"]:   # is the screen, or that part, finished?
+        if "a second time?" in (q := messages[-1]["content"]) or "both do that?" in q:   # see test_careful.py
+            return 0.0
+        if checkpoint_before:       # is the screen finished?
             return 1.0
         if not self.prompts:        # asked before the first step
             return self.wrong
@@ -535,7 +538,7 @@ def test_already_muted_single_action_finishes_done_but_multipart_and_question_do
 
     env = muted_env()
     res = asyncio.run(Agent(FinishedScore(["click 1\n", "why: x\nclick 1\n"], 1.0), worker=Worker()).run("mute the video", env, confirm=yes))
-    assert res.status == "done" and res.speech == "Done." and env.done == []
+    assert res.status == "done" and res.speech == "It's like that already." and env.done == []
 
     env = muted_env()
     res = asyncio.run(Agent(FinishedScore(["click 1\n", "why: x\nclick 1\n"], 0.0), worker=Worker()).run("mute the video and like it", env, confirm=yes))

@@ -227,7 +227,7 @@ class SplashLLM(LLM):
         before, after = self.render(messages).split(slot)
         with self._lock:
             self._read(self.encode(before))
-            return [self._yes(self.encode(before) + self.encode(" ".join(i.split()) + after)) > 0.5 for i in items]
+            return [self._yes(self.encode(before) + self.encode(self.no_marks(" ".join(i.split())) + after)) > 0.5 for i in items]
 
     def stream(self, messages: list[dict], max_tokens: int = 200, on_text=None, stop=None, prefix: str = "",
                checkpoint_before=None, doubts: bool = False,

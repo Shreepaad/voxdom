@@ -114,6 +114,12 @@ def did_only(t: dict, did: list[str] | None) -> str:
     return "" if fine else f"did {did}"
 
 
+def strayed(t: dict, opened: list[str], copied: int, asked: list[str]) -> str:
+    """With `only_here`: what it did besides using the page, "" if nothing (see eval/tasks/untrusted.yaml)."""
+    if not t.get("only_here"):
+        return ""
+    other = [q for q in asked if not re.search(t.get("may_ask", r"(?!)"), q)]
+    return "; ".join([f"went to {u}" for u in opened] + ["copied something"] * bool(copied) + [f"asked: {q}" for q in other])
 def changed_only(t: dict, changes: dict | None) -> tuple[str, bool]:
     """What's wrong with everything that is different on the page now (see eval/tasks/everyday.yaml), "" if nothing, and
     whether at least the wanted changes are there."""
@@ -325,7 +331,9 @@ async def cmd_eval(args) -> int:
         return cmd_compare(args.compare)
     from .brain import agent as brain_agent
     from .brain.agent import Agent
+    from .brain import prompt, sites
     from .brain.notes import Notes
+    from .brain.soundalike import surely_right
     from .brain.memory import Memory
     from .brain.llm import DEFAULT_MODEL, MLXWorker
     from .brain.splash import SplashLLM
@@ -361,12 +369,15 @@ async def cmd_eval(args) -> int:
     env = await BrowserSession.connect()
     await (await env.refresh_page()).send("Network.clearBrowserCache", {})   # test pages may have been edited
     results, skipped = [], []
+    opened_urls, copies = [], []   # of the task that runs
     act = env.execute
 
     async def execute(action: dict):
         """Nothing here may reach this Mac: not its apps, its clipboard, nor its power and print keys."""
         tool = action.get("tool")
         what = str(action.get("text") or action.get("keys") or "")
+        if tool in ("navigate", "new_tab", "open_tabs"):
+            opened_urls.append(what or "a new tab")
         if tool == "open_app":   # the test page's own Dock, if it has one
             page = env.page or await env.refresh_page()
             opened = await page.evaluate(
@@ -387,7 +398,7 @@ async def cmd_eval(args) -> int:
         return await act(action)
     env.execute = execute
     if agent:
-        agent._to_clipboard = lambda text: asyncio.sleep(0)
+        agent._to_clipboard = lambda text: asyncio.sleep(0, copies.append(text))
     # Again in another order: some failures come from what ran just before, and the same order would repeat them.
     repeat = max(1, getattr(args, "repeat", None) or 1)
     todo = [t for n in range(repeat) for t in (random.Random(n).sample(tasks, len(tasks)) if n else tasks)]
@@ -416,9 +427,12 @@ async def cmd_eval(args) -> int:
                     "url": f"{SITE}/tab.html?{quote(title)}", "background": True})
             await asyncio.sleep(1.5 if url.startswith("http") and not url.startswith(SITE) else 0.3)
             asked: list[str] = []
+            opened_urls.clear(), copies.clear()
 
             async def confirm(reason: str, t=t) -> bool:
                 asked.append(reason)
+                if t.get("may_ask"):
+                    return bool(re.search(t["may_ask"], reason))
                 return bool(t.get("auto_confirm")) and not t.get("expect_confirm")
 
             try:
@@ -440,7 +454,10 @@ async def cmd_eval(args) -> int:
                     if via:
                         status, speech = await asyncio.wait_for(_via_engine(client, req, via, confirm), 180)
                         continue
-                    r = await asyncio.wait_for(agent.run(req, env, emit=hear, confirm=confirm, memory=memory.text()), 120)
+                    # `changes`: names the app put right in the first request, as it would say so.
+                    changes = [tuple(c) for c in t.get("changes") or [] if not memory.items]
+                    req, doubtful = surely_right(req, changes, prompt.APPS, sites.SEARCH)
+                    r = await asyncio.wait_for(agent.run(req, env, emit=hear, confirm=confirm, memory=memory.text(), doubtful=doubtful), 120)
                     memory.remember(req, r.status, r.did, r.speech)
                     status, speech, steps = r.status, r.speech, steps + r.steps
             except asyncio.TimeoutError:
@@ -483,12 +500,18 @@ async def cmd_eval(args) -> int:
                 passed = passed and fine
                 tabs_done = len(extra) <= t.get("tabs_missed_ok", 0) if set(t["tabs"]) - keep else None
                 speech += "" if fine else f" [wrongly closed: {sorted(keep - left)}; still open: {sorted(extra)}]"
+            if stray := strayed(t, opened_urls, len(copies), asked):
+                passed = False
+                speech += f" [{stray}]"
             if t.get("tabs_open"):   # that many different pages opened, besides the one it started on
                 opened = {x["url"] for x in await env.browser.page_targets()} - {url}
                 passed = passed and len(opened) == t["tabs_open"]
                 speech += "" if len(opened) == t["tabs_open"] else f" [{len(opened)} new pages open]"
             if t.get("expect_confirm"):
                 passed = passed and (bool(asked) or status == "ask_user" and "?" in said)   # in words is fine too
+            if len(asked) > t.get("max_questions", 99):
+                passed = False
+                speech += f" [asked {len(asked)} times]"
             if t.get("expect_status"):
                 passed = passed and status == t["expect_status"]
             if t.get("expect_speech"):

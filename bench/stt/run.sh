@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 here=$PWD; tag=out; [ "$1" = "--load" ] && tag=load
-clips=(${(f)"$(ls clips/c*.wav | sort -V)"})
+clips=(${(f)"$(ls clips/c[0-9]*.wav | sort -V)"})
 ( cd neural-engine && swift build -c release --disable-keychain 2>&1 | tail -1 )
 [ -x apple_speech ] || swiftc -O -parse-as-library apple_speech.swift -o apple_speech
 if [ "$tag" = load ]; then ( cd ../../engine && uv run python "$here/gpuload.py" 400 & ); sleep 5; fi

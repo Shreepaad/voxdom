@@ -7,7 +7,7 @@ import pytest
 
 from test_extension_routing import FakeWeb, session
 from test_items import SOON, click_named, feed, live, on_page
-from voxdom.brain.agent import _tabs_line, _tabs_text
+from voxdom.brain.agent import _tabs_line
 from voxdom.brain.schema import parse_action
 from voxdom.browser import actions as A
 from voxdom.browser.session import BrowserSession, with_site
@@ -92,7 +92,7 @@ def pressed(s):
 def test_the_tabs_line_gives_the_site_and_can_still_be_read(monkeypatch):
     s, web, _ = on_screen(monkeypatch, JOBS, [])
     tree = asyncio.run(web.snapshot())
-    assert _tabs_text(tree) == "Tabs: 1. Inbox (mail.example.org) (this tab) · 2. Open roles (careers.globex.com) · 3. Weather" \
+    assert next(ln for ln in tree.lines if ln.startswith("Tabs: ")) == "Tabs: 1. Inbox (mail.example.org) (this tab) · 2. Open roles (careers.globex.com) · 3. Weather" \
         " · 4. A very long title for a page about gardening, (globex.com)"     # its name was in the part cut off
     assert _tabs_line(tree)[1] == "Inbox (mail.example.org)" and _tabs_line(tree)[2] == "Open roles (careers.globex.com)"
 
@@ -214,6 +214,8 @@ class Scrolled:
 
     def on(self, event, handler): pass
     off = on
+
+    async def corner(self): return 0.0, 0.0
 
     async def send(self, method, params=None):
         if method == "Input.dispatchMouseEvent":

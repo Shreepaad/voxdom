@@ -51,13 +51,7 @@ def sounds_alike(name: str, label: str) -> bool:
 
 def labels(tree) -> list[str]:
     """What says where a message goes: the window's title, headings, "To" and the message field's name."""
-    out = []
-    for ln in tree.text().splitlines():
-        t = ln.strip()
-        if m := re.match(r'(?:Page: |App: .*\| Window: )"(.*?)"', t):
-            out += re.split(r" [-–—|·] ", m.group(1))
-        elif m := re.match(r'#+ (.+)|(?:dialog|group) "(.+?)":?$', t):
-            out.append(m.group(1) or m.group(2))
+    out = list(getattr(tree, "labels", []))
     for e in getattr(tree, "elements", {}).values():
         if e.role in _FIELDS:
             if re.match(r"(to|recipients?)\b", e.name or "", re.I):
