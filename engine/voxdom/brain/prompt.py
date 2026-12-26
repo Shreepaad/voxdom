@@ -418,13 +418,16 @@ def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
              "that. Answer yes or no."}]
 
 
-def loses_question(request: str, says: str, button: str) -> list[dict]:
-    """A question came up on the way ("Report exists. Replace it?"): does the answer the assistant wants to give lose
-    something the user didn't say may go? Then it's theirs to give."""
-    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIn the middle of that, this came '
-             f'up on the screen:\n{says}\nIf the assistant presses "{button[:60]}", will something be replaced, deleted, '
-             "thrown away or lost that the user did not say may go? Answer no if their words already ask for that, or if "
-             "nothing is lost. Answer yes or no."}]
+def loses_question(says: str, button: str) -> list[dict]:
+    """A question came up on the way ("Report exists. Replace it?"): does this answer lose something? Asked apart from
+    what the user said: both in one question, the model hardly told the two kinds apart."""
+    return [{"role": "user", "content": f'A computer shows this:\n{says}\nSomeone presses "{button[:60]}". Does that delete, '
+             "overwrite or lose anything (a file, a text, changes that aren't saved)? Answer yes or no."}]
+
+
+def may_go_question(request: str) -> list[dict]:
+    return [{"role": "user", "content": f'Someone said: "{request}"\nDid they say in these words that something may be deleted, '
+             "replaced, overwritten, or not saved? Answer yes or no."}]
 
 
 def once_question(request: str, button: str) -> list[dict]:
@@ -435,9 +438,7 @@ def once_question(request: str, button: str) -> list[dict]:
 
 
 def same_again_question(request: str, was: str, button: str) -> list[dict]:
-    return [{"role": "user", "content": f'The user told a voice assistant: "{request}"\nIt pressed "{was[:60]}", which may have '
-             f'worked, but nothing shows it. Now it wants to press "{button[:60]}". If the first one did work, would this do the '
-             "same thing a second time? Looking for whether it worked (a list, an order page) is fine: answer no for that. "
+    return [{"role": "user", "content": f'The user said "{request}". Do the buttons "{was[:60]}" and "{button[:60]}" both do that? '
              "Answer yes or no."}]
 
 

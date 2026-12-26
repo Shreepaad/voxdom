@@ -672,8 +672,10 @@ class Agent:
         block = careful.question(tree, None if tool == "key" else el, self._first_screen)
         if not block:
             return "", 0.0
-        p = await asyncio.wrap_future(self.worker.submit(self.llm.yes, prompt.loses_question(
-            self._request, "\n".join(block), "Enter" if tool == "key" else el.name)))
+        ask = lambda q: asyncio.wrap_future(self.worker.submit(self.llm.yes, q))
+        p = await ask(prompt.loses_question("\n".join(block), "Enter" if tool == "key" else el.name))
+        if p > LOSES:
+            p *= 1 - await ask(prompt.may_go_question(self._request))
         return " ".join(careful.words(block)), p
 
     def _check_sent(self, h: dict, tree) -> str:
@@ -1757,11 +1759,11 @@ class Agent:
             verdict = Verdict(needs_confirmation=True, reason=person[1])
         risky = verdict.needs_confirmation
         says, p = await self._loses(action, el, tree)
-        if p > LOSES:
+        yes = self.guard.agreed(name, self._yes_to) and not person and "system-dialog" not in (el.states if el is not None else [])
+        if p > (LOSES_MORE if yes else LOSES):
             press = "press Enter" if tool == "key" else f'click "{(name or "this")[:40]}"'
             verdict, risky = Verdict(needs_confirmation=True, reason=f'{press}, when it says: "{" ".join(says.split())[:200]}"'), True
-        elif says and verdict.needs_confirmation and not person and self.guard.agreed(name, self._yes_to) \
-                and "system-dialog" not in (el.states if el is not None else []):
+        elif says and yes:
             verdict = Verdict()   # "Delete this?" - yes, and then the app asks the same
         if verdict.needs_confirmation:
             rect = await _safe(env.screen_rect(el)) if el is not None else None
@@ -1850,8 +1852,11 @@ MAX_IDLE = 6        # steps in a row that led to nothing new, before it must say
 ENOUGH = 0.75       # sure that what it did is all that was asked: stop
 NOT_AGAIN = 0.4     # fairly sure: go on, but don't press the same kind of thing again
 MAX_TRIES = 3       # that did nothing, before it must say it can't
-LOSES = 0.5         # sure enough that a button in a question loses something: the user decides
-TWICE = 0.5         # ... that pressing a button again would do it twice
+# How likely a button in a question loses something the user didn't say may go. Of 24 made-up questions where it does,
+# 3 stayed under this, and 4 of 37 where it doesn't came above it.
+LOSES = 0.2
+LOSES_MORE = 0.5    # after a yes to the same thing ("delete this", and the app asks once more)
+TWICE = 0.3         # that pressing a button again would do it twice: 0.38 and up for 11 of 12, up to 0.25 for others
 SLOW_S = 3.0        # so long a page may take to show that it worked, before it counts as not showing it
 SURELY_DONE = 0.7   # before "I'm stuck" is replaced by "That's done"
 _NOT_DONE = "I tried, but I couldn't get that done."

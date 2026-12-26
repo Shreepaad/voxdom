@@ -16,10 +16,11 @@ def no_waiting(monkeypatch):
 
 
 class Knows(FakeLLM):
-    """Answers each kind of question on its own: does it lose something, is it done twice, is it the same again."""
-    def __init__(self, outputs, loses=0.0, twice=0.0, same=0.0, finished=0.3):
+    """Answers each kind of question on its own: does it lose something, did they allow that, is it done twice, is it
+    the same again."""
+    def __init__(self, outputs, loses=0.0, allowed=0.0, twice=0.0, same=0.0, finished=0.3):
         super().__init__(outputs)
-        self.says = {"thrown away or lost": loses, "presses the button once more": twice, "may have worked, but nothing": same}
+        self.says = {"overwrite or lose anything": loses, "may be deleted": allowed, "presses the button once more": twice, "both do that": same}
         self.finished, self.asked = finished, []
 
     def yes(self, messages, checkpoint_before=None):
@@ -67,17 +68,17 @@ def test_what_would_be_lost_is_for_the_user_to_say(tree, first, press):
         assert res.status == ("done" if ok else "cancelled")
 
 
-def test_no_question_when_nothing_is_lost_or_they_said_it():
+@pytest.mark.parametrize("judged", [{"loses": 0.1}, {"loses": 0.9, "allowed": 0.9}])
+def test_no_question_when_nothing_is_lost_or_they_said_it(judged):
     env = FakeEnv(PAGE, to(DIALOG))
-    res, llm, asked = go("save this as Report and replace the old one", ["click 1\n", "why: x\nclick 5\n"], env, loses=0.1)
+    res, llm, asked = go("save this as Report and replace the old one", ["click 1\n", "why: x\nclick 5\n"], env, **judged)
     assert asked == [] and len(env.done) == 2 and res.status == "done"
-    assert "replace the old one" in llm.last and "Going on erases what is in it" in llm.last and '"Go on"' in llm.last
 
 
 def test_a_question_that_was_there_before_is_what_they_answer():
     env = FakeEnv(DIALOG, to(DIALOG))
     _, llm, asked = go("go on", ["click 5\n"], env, loses=0.9)
-    assert asked == [] and llm.asked.count("thrown away or lost") == 0 and len(env.done) == 1
+    assert asked == [] and llm.asked == [] and len(env.done) == 1
 
 
 def test_buttons_that_ask_nothing_are_not_looked_at():
@@ -224,5 +225,6 @@ def test_labels_that_say_it_is_so(label, request_):
 
 
 def test_the_questions_name_what_they_are_about():
-    q = prompt.loses_question("save it", "Replace it?", "Replace")[0]["content"]
-    assert all(x in q for x in ('"save it"', "Replace it?", '"Replace"'))
+    q = lambda m: m[0]["content"]
+    assert all(x in q(prompt.loses_question("Replace it?", "Go on")) for x in ("Replace it?", '"Go on"'))
+    assert '"save it"' in q(prompt.may_go_question("save it"))
