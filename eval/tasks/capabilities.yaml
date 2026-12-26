@@ -5,7 +5,7 @@
   category: read
   url: /article.html
   request: what does appendix B say the error rate was?
-  check: "true"
+  check: "!document.getElementById('notes').value"
   expect_speech: "4\\.2"
 - id: read-then-type-summary
   category: memory
@@ -13,41 +13,41 @@
   requests:
     - summarize appendix B in one sentence
     - type that summary into the notes box
-  check: "/lichen|spectrometer|4\\.2/i.test(document.getElementById('notes').value)"
+  check: "/4\\.2|misread|granite|crustose|\\bdew\\b|\\bnoon\\b/i.test(document.getElementById('notes').value)"
 - id: click-suggestion-no-button
   category: mouse
   url: /suggest.html
   request: open problem 426
-  check: "voxState.opened === 426"
+  check: "only('opened 426')"
 - id: drag-card-to-done
   category: mouse
   url: /board.html
   request: drag the Write report card to the Done column
-  check: "voxState.moved === 'Write report:Done'"
+  check: "only('moved Write report:Done')"
 - id: right-click-duplicate
   category: mouse
   url: /files.html
   request: right-click report.pdf and duplicate it
-  check: "voxState.duplicated === 'report.pdf'"
+  check: "only('duplicated report.pdf')"
 - id: memory-reply-to-her
   category: memory
   url: /inbox.html
   requests:
     - who emailed me about lunch?
     - open a reply to her
-  check: "voxState.compose_open === 'Priya Shah'"
+  check: "voxState.compose_open === 'Priya Shah' && only()"
 - id: memory-answer-question
   category: memory
   url: /longlist.html
   requests:
     - message Grace
     - number 3
-  check: "voxState.messaged === 'Grace Hopper 3'"
+  check: "only('messaged Grace Hopper 3')"
 - id: hover-menu
   category: mouse
   url: /hover.html
   request: open settings from the profile menu
-  check: "voxState.opened === 'settings'"
+  check: "only('opened settings')"
 - id: chat-finish-draft
   category: fields
   auto_confirm: true
@@ -64,4 +64,4 @@
   category: fields
   url: /chat.html
   request: search my chats for transcription model
-  check: "voxState.searched === 'transcription model'"
+  check: "only('searched transcription model') && !voxState.sent.length"

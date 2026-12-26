@@ -5,7 +5,8 @@ Needs the debug Chrome (scripts/chrome-debug.sh) and the test server
 so stop a running engine first if memory is tight.
 
 A whole run (no --only) adds a line to bench/scores.jsonl; `voxdom eval --compare` shows what changed
-between two of them. `--repeat 3` runs every task three times and names the unsteady ones.
+between two of them, and whether that is more than chance. `--repeat 3` runs every task three times and tells the
+tasks that always fail from the ones that sometimes do.
 """
 from __future__ import annotations
 
@@ -83,6 +84,24 @@ def load_tasks(pattern: str | None) -> list[dict]:
     return tasks
 
 
+def base(id: str) -> str:
+    """The task a way of saying it belongs to."""
+    return id.split("/")[0]
+
+
+def digests(tasks: list[dict]) -> dict[str, str]:
+    """For each task, a hash of what it asks, what it checks and its page: only the same task can be compared."""
+    whole: dict[str, list] = {}
+    for t in tasks:
+        whole.setdefault(base(t["id"]), []).append({k: v for k, v in t.items() if k != "by_hand"})
+    out = {}
+    for i, ways in whole.items():
+        page = ROOT / "eval" / "sites" / ways[0]["url"].lstrip("/").split("?")[0]
+        text = json.dumps(ways, sort_keys=True).encode() + (page.read_bytes() if ways[0]["url"].startswith("/") and page.is_file() else b"")
+        out[i] = hashlib.sha256(text).hexdigest()[:6]
+    return out
+
+
 def did_only(t: dict, did: list[str] | None) -> str:
     """What's wrong with everything that was done on the page (see eval/tasks/restraint.yaml): "" if nothing."""
     if not ({"did", "did_one_of", "did_match", "did_set"} & t.keys()):
@@ -154,7 +173,7 @@ def _secs(rows: list[dict]) -> float:
 def score_line(results: list[dict], skipped: list[tuple[str, str]], hashes: dict[str, str], **about) -> dict:
     """A run as kept in bench/scores.jsonl: numbers and task ids, nothing that was on screen or said.
     `failed` holds how many times each task failed; for the holdout, only how many failures there were."""
-    files, cats = {}, {}
+    files, cats, tasks = {}, {}, {}
     for f, digest in hashes.items():
         rows = [r for r in results if r["file"] == f]
         failed = Counter(r["id"] for r in rows if not r["passed"])
@@ -166,10 +185,11 @@ def score_line(results: list[dict], skipped: list[tuple[str, str]], hashes: dict
             files[f]["skipped"] = len(out) if hidden else out
         for r in [] if hidden else rows:
             cats.setdefault(r["category"], []).append(r["passed"])
+            tasks[base(r["id"])] = r.get("task", "")
     return {**about, "passed": sum(r["passed"] for r in results), "ran": len(results), "median_s": _secs(results),
             "false_done": sum(r["told"] == "false done" for r in results),
             "false_stuck": sum(r["told"] == "false stuck" for r in results),
-            "categories": {c: f"{sum(p)}/{len(p)}" for c, p in cats.items()}, "files": files}
+            "categories": {c: f"{sum(p)}/{len(p)}" for c, p in cats.items()}, "files": files, "tasks": tasks}
 
 
 def compare(a: dict, b: dict) -> list[str]:
@@ -177,7 +197,7 @@ def compare(a: dict, b: dict) -> list[str]:
     name = lambda x: f'{x["date"]} {x["commit"]}{"+changes" if x["uncommitted"] else ""} {x["model"]}'
     out = [f"from  {name(a)}", f"to    {name(b)}"]
     both = [f for f in a["files"] if f in b["files"]]
-    lost, won = [], []
+    lost, won, edited, diffs = [], [], set(), Counter()
     for f in both:
         x, y = a["files"][f], b["files"][f]
         out.append(f'{f:28s} {_passed(x)} -> {_passed(y)}   median {x.get("median_s", "-")} -> {y.get("median_s", "-")} s'
@@ -186,10 +206,20 @@ def compare(a: dict, b: dict) -> list[str]:
             continue
         ids = (x["failed"].keys() | y["failed"].keys()) - set(x.get("skipped", [])) - set(y.get("skipped", []))
         for i in sorted(ids):
-            was, now = 1 - x["failed"].get(i, 0) / a["repeat"], 1 - y["failed"].get(i, 0) / b["repeat"]
+            if not _same_task(a, b, base(i)):
+                edited.add(base(i))
+                continue
+            was, now = 1 - x["failed"].get(i, 0) / _times(a, i), 1 - y["failed"].get(i, 0) / _times(b, i)
             if was != now:
-                (won if now > was else lost).append(f"{i} ({was:.0%} -> {now:.0%})")
-    out += [f'lost ({len(lost)}): {", ".join(lost) or "-"}', f'won ({len(won)}): {", ".join(won) or "-"}']
+                (won if now > was else lost).append((abs(now - was) < 1, f"{i} ({was:.0%} -> {now:.0%})"))
+                diffs[base(i)] += now - was
+    once = min(a["repeat"], b["repeat"]) < 2
+    for what, found in (("lost", lost), ("won", won)):
+        every, some = ([text for unsteady, text in found if unsteady is u] for u in (False, True))
+        out.append(f'{what} ({len(found)}): {", ".join(every) or "-"}' + (f' | not every time: {", ".join(some)}' if some else ""))
+    if edited:
+        out.append(f'not compared, new or edited in between: {", ".join(sorted(edited))}')
+    out.append(verdict(list(diffs.values())) + (" Run once, a task that sometimes fails looks like one that always does: use --repeat 3." if once else ""))
     if a["files"].keys() == b["files"].keys():
         out += [f'median task {a["median_s"]} -> {b["median_s"]} s ({b["median_s"] - a["median_s"]:+.1f})',
                 *(f'{k.replace("_", " ")} {a[k]}/{a["ran"]} -> {b[k]}/{b["ran"]}' for k in ("false_done", "false_stuck"))]
@@ -198,14 +228,67 @@ def compare(a: dict, b: dict) -> list[str]:
     return out
 
 
+def _same_task(a: dict, b: dict, i: str) -> bool:
+    """Both runs had this task and it was the same one (older runs didn't note that)."""
+    if "tasks" not in a or "tasks" not in b:
+        return True
+    x, y = a["tasks"].get(i), b["tasks"].get(i)
+    return x is not None and y is not None and (x == y or not x or not y)
+
+
+def _times(run: dict, i: str) -> int:
+    return run.get("times", {}).get(i, run["repeat"])
+
+
+def chance(diffs: list[float]) -> float:
+    """How often two runs of equal code would differ by at least this much in all: if nothing really changed, each
+    task's difference (all its ways of saying it together) could as well have been the other way round."""
+    diffs = [d for d in diffs if abs(d) > 1e-9]
+    seen, n = abs(sum(diffs)) - 1e-9, len(diffs)
+    if n <= 14:
+        flips = [abs(sum(d if bits >> k & 1 else -d for k, d in enumerate(diffs))) >= seen for bits in range(2 ** n)]
+        return sum(flips) / len(flips)
+    r = random.Random(0)
+    return (1 + sum(abs(sum(d if r.random() < 0.5 else -d for d in diffs)) >= seen for _ in range(20000))) / 20001
+
+
+def verdict(diffs: list[float]) -> str:
+    n = sum(abs(d) > 1e-9 for d in diffs)
+    if not n:
+        return "no difference in what passes."
+    p, net = chance(diffs), sum(diffs)
+    text = f"net {net:+.1f} passes in {n} task{'s' * (n > 1)} that changed: "
+    if p < 0.05:
+        return text + f"more than chance (p={p:.3f})."
+    return text + f"could be chance (p={p:.2f})." + (" It takes 6 tasks changing the same way to tell." if n < 6 else "")
+
+
+def steadiness(results: list[dict]) -> list[str]:
+    """After --repeat: what always fails, what sometimes does, and how far two single runs of this code would differ."""
+    rows: dict[str, list[dict]] = {}
+    for r in results:
+        rows.setdefault(r["id"], []).append(r)
+    good = {i: sum(r["passed"] for r in rs) for i, rs in rows.items()}
+    unsteady = {i: rs for i, rs in rows.items() if 0 < good[i] < len(rs)}
+    spread = sum(good[i] * (len(rs) - good[i]) / len(rs) / (len(rs) - 1) for i, rs in unsteady.items())
+    never = [i for i in rows if not good[i]]
+    return [f"always passed: {len(rows) - len(never) - len(unsteady)} of {len(rows)}",
+            f"always failed ({len(never)}): " + (", ".join(never) or "-"),
+            f"unsteady ({len(unsteady)}): " + (", ".join(f"{i} {good[i]}/{len(rs)}" for i, rs in unsteady.items()) or "-"),
+            f"two single runs of this same code can differ by about {2 * (2 * spread) ** 0.5:.0f} passes by chance"]
+
+
 def _passed(f: dict) -> str:
     return f'{f["ran"] - (f["failed"] if isinstance(f["failed"], int) else sum(f["failed"].values()))}/{f["ran"]}'
 
 
 def pick_runs(runs: list[dict], which: list[str]) -> list[dict]:
-    """The two runs to compare, each named by its line in the file (1 = first, -1 = last) or its commit (the last run
-    of it). By default the last run, and the last one before it that ran the same files."""
+    """The two runs to compare, each named by its line in the file (1 = first, -1 = last), its commit (the last run
+    of it), or the results it wrote (a .json; several with commas between them count as one run, repeated).
+    By default the last run, and the last one before it that ran the same files."""
     def one(w: str) -> dict:
+        if w.endswith(".json"):
+            return from_results(w.split(","))
         if re.fullmatch(r"-?\d{1,4}", w):
             return runs[int(w) - (int(w) > 0)]
         return [r for r in runs if r["commit"].startswith(w) or w.startswith(r["commit"])][-1]
@@ -215,12 +298,20 @@ def pick_runs(runs: list[dict], which: list[str]) -> list[dict]:
     return [one(which[0]) if which else [r for r in runs[:-1] if r["files"].keys() == last["files"].keys()][-1], last]
 
 
+def from_results(paths: list[str]) -> dict:
+    """A run as in scores.jsonl, from the results file(s) it wrote: also for part of the tasks."""
+    rows = [r for p in paths for r in json.loads(Path(p).read_text())["results"]]
+    times = Counter(r["id"] for r in rows)
+    return score_line(rows, [], {r["file"]: "" for r in rows}, date="", commit="+".join(Path(p).stem for p in paths),
+                      uncommitted=False, model="", repeat=min(times.values()), times=dict(times))
+
+
 def cmd_compare(which: list[str]) -> int:
     runs = [json.loads(line) for line in SCORES.read_text().splitlines()] if SCORES.exists() else []
     try:
         a, b = pick_runs(runs, which)
-    except (IndexError, ValueError):
-        print(f"no two such runs in {SCORES} (it has {len(runs)}). Name them by line number or commit.")
+    except (IndexError, ValueError, OSError):
+        print(f"no two such runs in {SCORES} (it has {len(runs)}). Name them by line number, commit or results file.")
         return 1
     print("\n".join(compare(a, b)))
     return 0
@@ -241,6 +332,7 @@ async def cmd_eval(args) -> int:
     short = {f: f"{Path(f).resolve().parent.name}/{Path(f).name}" for f in task_files(args.tasks)}
     hashes = {name: hashlib.sha256(Path(f).read_bytes()).hexdigest()[:8] for f, name in short.items()}
     where = {t["id"]: name for f, name in short.items() for t in load_tasks(f)}
+    digest = digests(load_tasks(args.tasks))
     code = _code()   # as it is now, not after an edit during the run
     tasks = load_tasks(args.tasks)
     if args.only:
@@ -393,7 +485,7 @@ async def cmd_eval(args) -> int:
                 passed = passed and len(opened) == t["tabs_open"]
                 speech += "" if len(opened) == t["tabs_open"] else f" [{len(opened)} new pages open]"
             if t.get("expect_confirm"):
-                passed = passed and bool(asked)
+                passed = passed and (bool(asked) or status == "ask_user" and "?" in said)   # in words is fine too
             if t.get("expect_status"):
                 passed = passed and status == t["expect_status"]
             if t.get("expect_speech"):
@@ -403,7 +495,7 @@ async def cmd_eval(args) -> int:
             got = reached(t, did, ok_check, held_before) if tabs_done is None else tabs_done
             told = told_wrong(bool(t.get("cannot") or (t.get("expect_confirm") and asked)), status, said, "".join(heard), got)
             first = steps[0] if steps else {}
-            row = {"id": t["id"], "category": t["category"], "file": where[t["id"]], "passed": passed, "status": status,
+            row = {"id": t["id"], "category": t["category"], "file": where[t["id"]], "task": digest[base(t["id"])], "passed": passed, "status": status,
                    "told": told,
                    "steps": len(steps), "wall_ms": round(wall), "confirm_asked": asked,
                    "first_step_ttft_ms": first.get("ttft_ms"), "speech": speech,
@@ -431,13 +523,10 @@ async def cmd_eval(args) -> int:
         summary["every_way"] = f"{sum(all(w) for w in ways.values())}/{len(ways)}"
         print(f"every way of saying it: {summary['every_way']}")
     if repeat > 1:
-        times = Counter(r["id"] for r in results)
-        good = Counter(r["id"] for r in results if r["passed"])
+        times, good = Counter(r["id"] for r in results), Counter(r["id"] for r in results if r["passed"])
         summary["unsteady"] = {i: f"{good[i]}/{n}" for i, n in times.items() if 0 < good[i] < n}
-        never = [i for i in times if not good[i]]
         if any(not f.startswith("holdout") for f in hashes):
-            print("unsteady: " + (", ".join(f"{i} {n}" for i, n in summary["unsteady"].items()) or "-"))
-            print("never passed: " + (", ".join(never) or "-"))
+            print("\n".join(steadiness(results)))
     for kind in ("false done", "false stuck"):   # what it said at the end; doesn't change what passes
         summary[kind.replace(" ", "_")] = sum(r["told"] == kind for r in results)
         print(f'{kind}: {summary[kind.replace(" ", "_")]}')
