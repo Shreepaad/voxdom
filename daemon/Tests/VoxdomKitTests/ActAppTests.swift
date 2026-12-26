@@ -231,6 +231,15 @@ final class ActAppTests: FakeAppCase {
         XCTAssertNil(AXActions(scraper: scraper).clickPoint(option.el))
     }
 
+    /// The days of a calendar: another month has other numbers in the same places.
+    func testANumberIsAnotherThingThanAnotherNumber() {
+        XCTAssertFalse(AXActions.sameName("14", "21"))
+        XCTAssertFalse(AXActions.sameName("14", "Settings"))
+        XCTAssertTrue(AXActions.sameName("14", "14"))
+        XCTAssertTrue(AXActions.sameName("Inbox 14", "Inbox 15"))
+        XCTAssertFalse(AXActions.sameName("Play", "Pause"))
+    }
+
     // MARK: - Typing
 
     private func field(_ role: String, _ value: String, web: Bool = false) -> FakeApp.Node {

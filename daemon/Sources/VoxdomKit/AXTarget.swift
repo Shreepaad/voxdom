@@ -40,7 +40,8 @@ extension AXActions {
         if row, a.prefix(2) != b.prefix(2) { return false }
         let bare = { (w: [String]) in Set(w.filter { !$0.allSatisfy(\.isNumber) }) }
         let x = bare(a), y = bare(b)
-        return Double(x.intersection(y).count) >= Double(min(x.count, y.count)) / 2
+        if x.isEmpty, y.isEmpty { return a == b }   // a day in a calendar
+        return Double(x.intersection(y).count) >= Double(max(1, min(x.count, y.count))) / 2
     }
 
     // MARK: - Pressing
