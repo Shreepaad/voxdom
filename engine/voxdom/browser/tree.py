@@ -377,7 +377,8 @@ def build(raw: dict, target_id: str = "", keep: set[str] | None = None) -> TreeS
             return None
         eid = len(elements) + 1
         attrs = (info or {}).get("attrs", {})
-        sensitive = attrs.get("type") == "password" or attrs.get("autocomplete", "").startswith("cc-")
+        sensitive = attrs.get("type", "").lower() == "password" or any(
+            w.startswith("cc-") or w == "one-time-code" for w in attrs.get("autocomplete", "").lower().split())
         value = (node.get("value") or {}).get("value")
         value = None if value is None else str(value)
         if sensitive:
