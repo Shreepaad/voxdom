@@ -1,24 +1,87 @@
 import AppKit
 import ApplicationServices
 
+/// Who answers questions about elements and carries actions out: macOS, or a made-up app in tests.
+protocol AXSource {
+    func copy(_ el: AXUIElement, _ name: String) -> (AXError, CFTypeRef?)
+    func copy(_ el: AXUIElement, _ names: [String]) -> [AnyObject]?
+    func text(_ el: AXUIElement, in range: CFTypeRef) -> String?
+    func actions(_ el: AXUIElement) -> [String]
+    func perform(_ el: AXUIElement, _ action: String) -> AXError
+    func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError
+    func isSettable(_ el: AXUIElement, _ name: String) -> Bool
+    func at(_ p: CGPoint, in app: AXUIElement) -> AXUIElement?
+    func pid(_ el: AXUIElement) -> pid_t
+}
+
+struct MacAX: AXSource {
+    func copy(_ el: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
+        var v: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        return (err, v)
+    }
+
+    func copy(_ el: AXUIElement, _ names: [String]) -> [AnyObject]? {
+        var values: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        return err == .success ? values as? [AnyObject] : nil
+    }
+
+    func text(_ el: AXUIElement, in range: CFTypeRef) -> String? {
+        var out: CFTypeRef?
+        let err = AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, range, &out)
+        return err == .success ? out as? String : nil
+    }
+
+    func actions(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else { return [] }
+        return arr
+    }
+
+    func perform(_ el: AXUIElement, _ action: String) -> AXError { AXUIElementPerformAction(el, action as CFString) }
+
+    func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
+        AXUIElementSetAttributeValue(el, name as CFString, value)
+    }
+
+    func isSettable(_ el: AXUIElement, _ name: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success && settable.boolValue
+    }
+
+    func at(_ p: CGPoint, in app: AXUIElement) -> AXUIElement? {
+        var el: AXUIElement?
+        return AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &el) == .success ? el : nil
+    }
+
+    func pid(_ el: AXUIElement) -> pid_t {
+        var p: pid_t = 0
+        AXUIElementGetPid(el, &p)
+        return p
+    }
+}
+
 /// Thin, safe wrappers over the C accessibility API.
 public enum AX {
+    static var source: AXSource = MacAX()
+
+    /// An app that hangs answers no question: give each up after a second instead of the six macOS
+    /// waits (a time set on the app's element isn't passed on to the elements inside it).
+    static let limitWaiting: Void = { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1) }()
+
     public static func isTrusted(prompt: Bool = false) -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
     }
 
     public static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
-        var v: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        let (err, v) = source.copy(el, name)
         return err == .success ? v : nil
     }
 
     /// What the app answers when asked about the element (.invalidUIElement: it's gone).
-    static func error(_ el: AXUIElement) -> AXError {
-        var v: CFTypeRef?
-        return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v)
-    }
+    static func error(_ el: AXUIElement) -> AXError { source.copy(el, kAXRoleAttribute).0 }
 
     public static func string(_ el: AXUIElement, _ name: String) -> String? {
         attr(el, name) as? String
@@ -36,9 +99,7 @@ public enum AX {
 
     /// Fetch many attributes in one IPC round trip. Missing values come back as nil.
     public static func multi(_ el: AXUIElement, _ names: [String]) -> [String: AnyObject] {
-        var values: CFArray?
-        let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
-        guard err == .success, let arr = values as? [AnyObject] else { return [:] }
+        guard let arr = source.copy(el, names) else { return [:] }
         var out: [String: AnyObject] = [:]
         for (i, name) in names.enumerated() where i < arr.count {
             let v = arr[i]
@@ -67,46 +128,26 @@ public enum AX {
     }
 
     /// What the app has at a point of the screen.
-    static func at(_ p: CGPoint, in app: AXUIElement) -> AXUIElement? {
-        var el: AXUIElement?
-        return AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &el) == .success ? el : nil
-    }
+    static func at(_ p: CGPoint, in app: AXUIElement) -> AXUIElement? { source.at(p, in: app) }
 
     static func number(_ el: AXUIElement, _ name: String) -> Double? { (attr(el, name) as? NSNumber)?.doubleValue }
 
-    public static func actions(_ el: AXUIElement) -> [String] {
-        var names: CFArray?
-        guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else { return [] }
-        return arr
-    }
+    public static func actions(_ el: AXUIElement) -> [String] { source.actions(el) }
 
     @discardableResult
-    public static func perform(_ el: AXUIElement, _ action: String) -> AXError {
-        AXUIElementPerformAction(el, action as CFString)
-    }
+    public static func perform(_ el: AXUIElement, _ action: String) -> AXError { source.perform(el, action) }
 
     @discardableResult
-    public static func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
-        AXUIElementSetAttributeValue(el, name as CFString, value)
-    }
+    public static func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError { source.set(el, name, value) }
 
-    public static func isSettable(_ el: AXUIElement, _ name: String) -> Bool {
-        var settable: DarwinBoolean = false
-        return AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success && settable.boolValue
-    }
+    public static func isSettable(_ el: AXUIElement, _ name: String) -> Bool { source.isSettable(el, name) }
 
-    public static func pid(_ el: AXUIElement) -> pid_t {
-        var p: pid_t = 0
-        AXUIElementGetPid(el, &p)
-        return p
-    }
+    public static func pid(_ el: AXUIElement) -> pid_t { source.pid(el) }
 
     /// The text currently visible in a text area (terminal output, editor viewport).
     public static func visibleText(_ el: AXUIElement) -> String? {
         guard let rv = attr(el, kAXVisibleCharacterRangeAttribute), CFGetTypeID(rv) == AXValueGetTypeID() else { return nil }
-        var out: CFTypeRef?
-        let err = AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, rv, &out)
-        return err == .success ? out as? String : nil
+        return source.text(el, in: rv)
     }
 
     /// Text that represents a value attribute (strings, numbers, booleans).

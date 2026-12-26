@@ -19,6 +19,12 @@ public enum Stop {
 public enum Input {
     static let source = CGEventSource(stateID: .hidSystemState)
 
+    /// Where events go and which clipboard a paste uses: tests have their own.
+    static var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    static var pasteboard = NSPasteboard.general
+
+    private static func send(_ e: CGEvent?) { if let e { post(e) } }
+
     /// Called with true before mouse events are sent and false after, however the action ends.
     public static var onMouse: ((Bool) -> Void)?
 
@@ -26,43 +32,43 @@ public enum Input {
         onMouse?(true); defer { onMouse?(false) }
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.post(tap: .cghidEventTap)
+        send(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn))
         for i in 1...max(1, count) {
             let d = CGEvent(mouseEventSource: source, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-            d?.post(tap: .cghidEventTap)
+            send(d)
             let u = CGEvent(mouseEventSource: source, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
             u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-            u?.post(tap: .cghidEventTap)
+            send(u)
         }
     }
 
     public static func move(to p: CGPoint) {
         onMouse?(true); defer { onMouse?(false) }
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        send(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
     }
 
     /// Press at one point, move in small steps, release at another (pieces, sliders, files).
     public static func drag(from a: CGPoint, to b: CGPoint, steps: Int = 12) {
         onMouse?(true); defer { onMouse?(false) }
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
-        CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left)?.post(tap: .cghidEventTap)
+        send(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left))
+        send(CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left))
         usleep(60_000)
         for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
             let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-            CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            send(CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left))
             usleep(12_000)
         }
         usleep(60_000)
-        CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left)?.post(tap: .cghidEventTap)
+        send(CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left))
     }
 
     public static func scroll(at p: CGPoint, dy: Int32, dx: Int32 = 0) {
         onMouse?(true); defer { onMouse?(false) }
         let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
         e?.location = p
-        e?.post(tap: .cghidEventTap)
+        send(e)
     }
 
     /// Type arbitrary Unicode text as keyboard events (works in nearly every app).
@@ -78,10 +84,10 @@ public enum Input {
             } else {
                 let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
                 down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                down?.post(tap: .cghidEventTap)
+                send(down)
                 let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
                 up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                up?.post(tap: .cghidEventTap)
+                send(up)
             }
             i += chunk.count
             usleep(2000)
@@ -120,10 +126,10 @@ public enum Input {
     public static func key(_ code: UInt16, flags: CGEventFlags) {
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         down?.flags = flags
-        down?.post(tap: .cghidEventTap)
+        send(down)
         let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         up?.flags = flags
-        up?.post(tap: .cghidEventTap)
+        send(up)
     }
 
     /// "Meta+Shift+Z", "Cmd+[", "Enter", "Option+/"
@@ -172,9 +178,9 @@ public enum Input {
         for down in [true, false] {
             let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
             let data1 = Int((type << 16) | ((down ? 0xa : 0xb) << 8))
-            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: flags, timestamp: 0,
+            send(NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: flags, timestamp: 0,
                                windowNumber: 0, context: nil, subtype: 8, data1: data1, data2: -1)?
-                .cgEvent?.post(tap: .cghidEventTap)
+                .cgEvent)
         }
     }
 
@@ -208,9 +214,9 @@ public enum Input {
 
     /// Paste text through the clipboard, restoring the previous contents afterwards.
     public static func paste(_ text: String) {
-        let count = lend(.general, text)
+        let pb = pasteboard, count = lend(pb, text)
         key(UInt16(kVK_ANSI_V), flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { giveBack(.general, count) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { giveBack(pb, count) }
     }
 
     private static let lendLock = NSLock()

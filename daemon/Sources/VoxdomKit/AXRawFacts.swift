@@ -68,6 +68,74 @@ extension AXScraper {
         (role == "AXList" && isChoiceList(subrole: subrole)) || subrole == "AXOpaqueProviderGroup"
     }
 
+    /// Something around many others that can be pressed only because it listens for all of them (apps
+    /// made of web pages): a pane taller than half the window, not a row or a card.
+    static func isPane(_ f: CGRect?, children: Int, in window: CGRect?) -> Bool {
+        guard let f, let window, children > 0 else { return false }
+        return f.height > max(200, window.height / 2)
+    }
+
+    /// The columns of three or more boxes of one width and about one height, each below the last.
+    static func stacks(_ boxes: [(id: Int, box: [Double])]) -> [[Int]] {
+        Dictionary(grouping: boxes) { "\(Int($0.box[0] / 4)) \(Int($0.box[2] / 4))" }.values.compactMap { column in
+            let c = column.sorted { $0.box[1] < $1.box[1] }, heights = c.map(\.box[3])
+            guard c.count >= 3, heights.max()! <= min(200, 3 * heights.min()!),
+                  zip(c, c.dropFirst()).allSatisfy({ $1.box[1] >= $0.box[1] + $0.box[3] - 4 }) else { return nil }
+            return c.map(\.id)
+        }
+    }
+
+    /// Which of many things below each other are in sight or close to it, asking only a few where they
+    /// are. Nil: they aren't in order, or all fit.
+    static func inSight(_ count: Int, _ clip: CGRect, _ frame: (Int) -> CGRect?) -> [Int]? {
+        guard count > 10, let top = frame(1), let bottom = frame(count - 2), bottom.minY - top.minY > clip.height * 2 else { return nil }
+        var inOrder = true
+        func first(_ fits: (CGRect) -> Bool) -> Int {
+            var (lo, hi) = (1, count - 1)
+            while lo < hi, inOrder {
+                let mid = (lo + hi) / 2
+                guard let f = frame(mid), f.minY >= top.minY, f.minY <= bottom.minY else { inOrder = false; break }
+                if fits(f) { hi = mid } else { lo = mid + 1 }
+            }
+            return lo
+        }
+        let from = first { $0.maxY > clip.minY }, to = first { $0.minY >= clip.maxY }
+        guard inOrder, from <= to else { return nil }
+        // The ends too: a header that stays in place, a box at the bottom.
+        return (0..<count).filter { $0 < 3 || $0 >= count - 3 || ($0 >= from - 3 && $0 < to + 3) }
+    }
+
+    /// Controls that have their label beside them when they have none themselves. Not a button: text next
+    /// to an icon is usually what it is about, not what it does.
+    static let labelled: Set<String> = ["AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXTextField", "AXTextArea",
+                                        "AXSlider", "AXIncrementor", "AXColorWell", "AXDateField"]
+
+    /// The text before it on its line, else over it (a field) or after it (a tick box).
+    static func labelBeside(_ f: CGRect, _ role: String, _ texts: [(String, CGRect)]) -> String? {
+        let onLine = texts.filter { abs($0.1.midY - f.midY) < max($0.1.height, f.height) / 2 }
+        if let left = onLine.filter({ $0.1.maxX <= f.minX + 4 }).max(by: { $0.1.maxX < $1.1.maxX }) { return left.0 }
+        if fieldRoles.contains(role) {
+            return texts.first { f.minY - $0.1.maxY > -4 && f.minY - $0.1.maxY < 14 && abs($0.1.minX - f.minX) < 12 }?.0
+        }
+        guard ["AXCheckBox", "AXRadioButton"].contains(role) else { return nil }
+        return onLine.first { $0.1.minX >= f.maxX - 4 && $0.1.minX - f.maxX < 20 }?.0
+    }
+
+    /// Controls with a number on a scale.
+    static let rangeRoles: Set<String> = ["AXSlider", "AXIncrementor"]
+
+    /// "30 (0 to 100)", or in the app's own words ("1 minute, 31 seconds").
+    static func rangeText(_ el: AXUIElement, _ value: AnyObject?) -> String? {
+        let m = AX.multi(el, [kAXValueDescriptionAttribute, kAXMinValueAttribute, kAXMaxValueAttribute])
+        if let words = m[kAXValueDescriptionAttribute] as? String, !words.isEmpty { return words.clipped(60) }
+        guard let v = value as? NSNumber else { return AX.valueText(value) }
+        guard let lo = m[kAXMinValueAttribute] as? NSNumber, let hi = m[kAXMaxValueAttribute] as? NSNumber, hi.doubleValue > lo.doubleValue
+        else { return plain(v.doubleValue) }
+        return "\(plain(v.doubleValue)) (\(plain(lo.doubleValue)) to \(plain(hi.doubleValue)))"
+    }
+
+    static func plain(_ v: Double) -> String { v == v.rounded() && abs(v) < 1e15 ? String(Int(v)) : String(format: "%.2f", v) }
+
     static func shortRole(_ role: String) -> String {
         if let s = interactive[role] { return s }
         return role.hasPrefix("AX") ? String(role.dropFirst(2)).lowercased() : role.lowercased()
