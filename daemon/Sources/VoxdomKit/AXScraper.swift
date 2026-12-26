@@ -60,7 +60,7 @@ public final class AXScraper {
     public var timeBudget: TimeInterval = 0.8
     public var maxElements = 150
     public var maxTextLines = 60
-    public private(set) var last: AXSnapshot?
+    public internal(set) var last: AXSnapshot?
     var shortcutCache: [pid_t: (Date, [String])] = [:]
     var allShortcutCache: [pid_t: (Date, [String])] = [:]
     /// Each element's AX action list, remembered between reads of the same app: asking the app
@@ -85,6 +85,8 @@ public final class AXScraper {
         "AXColorWell": "colorwell", "AXDateField": "datefield", "AXRow": "row", "AXDockItem": "dockitem",
         "AXCell": "cell",
     ]
+    /// They open over the window, and also reach outside it, whatever control they belong to.
+    static let overlays: Set<String> = ["AXSheet", "AXPopover", "AXMenu"]
     static let sections: [String: String] = [
         "AXSheet": "sheet", "AXToolbar": "toolbar", "AXTabGroup": "tabs", "AXPopover": "popover",
         "AXMenu": "menu", "AXTable": "table", "AXOutline": "outline", "AXList": "list",
@@ -92,9 +94,11 @@ public final class AXScraper {
     ]
     static let contextRoles: Set<String> = ["AXRow", "AXCell", "AXGroup", "AXSheet", "AXTabGroup", "AXList"]
     static let skipRoles: Set<String> = ["AXScrollBar", "AXSplitter", "AXGrowArea", "AXRuler", "AXValueIndicator",
-                                         "AXMatte", "AXLayoutItem", "AXUnknown"]
+                                         "AXMatte", "AXColumn"]
+    /// Say nothing by themselves, but apps put content in them.
+    static let boxRoles: Set<String> = ["AXLayoutItem", "AXUnknown"]
 
-    public init() {}
+    public init() { AX.limitWaiting }
 
     // MARK: - Snapshot
 
@@ -135,10 +139,17 @@ public final class AXScraper {
     }
 
     func scrape(pid requested: pid_t?) throws -> AXSnapshot {
-        let start = Date()
         guard let front = requested.flatMap({ FrontApp.of(pid: $0) }) ?? FrontApp.current() else {
             throw VoxdomError.noFrontApp
         }
+        let snap = read(front, dialogs: Self.systemDialogOwners(excluding: front.pid))
+        last = snap
+        return snap
+    }
+
+    /// `dialogs`: the background processes with a dialog on screen.
+    func read(_ front: FrontApp, dialogs: [(pid_t, String)]) -> AXSnapshot {
+        let start = Date()
         let appEl = AXUIElementCreateApplication(front.pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         askForTree(appEl, pid: front.pid)
@@ -162,7 +173,7 @@ public final class AXScraper {
 
         // Dialogs from background system processes (location / permission / password prompts,
         // "Open with…"): they belong to another process, so reading only the front app missed them.
-        for (dpid, dname) in Self.systemDialogOwners(excluding: front.pid) {
+        for (dpid, dname) in dialogs {
             let dapp = AXUIElementCreateApplication(dpid)
             AXUIElementSetMessagingTimeout(dapp, 0.25)
             for win in AX.elements(dapp, kAXWindowsAttribute).prefix(2) {
@@ -182,6 +193,7 @@ public final class AXScraper {
         }
         if let window {
             let wf = AX.frame(window)
+            w.window = wf
             w.walk(window, depth: 0, indent: 0, clip: wf, inWidget: false, ctx: [])
         } else {
             header.append("(no window)")
@@ -213,7 +225,6 @@ public final class AXScraper {
         snap.timings["action_cached"] = Double(w.actionHits)
         snap.timings["nodes"] = Double(snap.nodeCount)
         snap.timings["total_ms"] = snap.ms
-        last = snap
         return snap
     }
 
@@ -292,6 +303,7 @@ public final class AXScraper {
         let el: AXUIElement
         let role: String
         let subrole: String
+        let title: String
         let name: String
         let value: AnyObject?
         let enabled: Bool
@@ -299,7 +311,7 @@ public final class AXScraper {
         let selected: Bool
         let expanded: Bool?
         let frame: CGRect?
-        let children: [AXUIElement]
+        var children: [AXUIElement]
         let placeholder: String?
         let roleDesc: String
         let help: String
@@ -328,6 +340,10 @@ public final class AXScraper {
         var row: String?        // inside a numbered row: its own title, "" if it is named by its cells' text
         var cellSeconds: TimeInterval = 0
         var columns: [String: Bool] = [:]   // the last answer in each column: is it only text?
+        var window: CGRect?
+        var siblings: [AXUIElement] = []    // what stands next to the element being read
+        /// Elements asked before it was their turn (a row is named by what is in it): not asked again.
+        var peeked: [CFHashCode: [Node]] = [:]
 
         /// AXUIElementCopyActionNames costs one call to the app per element: cap how many.
         mutating func actionNames(_ el: AXUIElement) -> [String] {
@@ -365,8 +381,7 @@ public final class AXScraper {
             scraper.cellCache[Int(CFHash(el))]?.first { CFEqual($0.0, el) }?.1
         }
 
-        mutating func read(_ el: AXUIElement) -> Node {
-            snap.nodeCount += 1
+        static func ask(_ el: AXUIElement) -> Node {
             let m = AX.multi(el, AXScraper.attrs)
             let role = m[kAXRoleAttribute] as? String ?? ""
             let title = (m[kAXTitleAttribute] as? String) ?? ""
@@ -379,26 +394,47 @@ public final class AXScraper {
             if let p = AX.point(m[kAXPositionAttribute]), let s = AX.size(m[kAXSizeAttribute]) {
                 frame = CGRect(origin: p, size: s)
             }
-            var children = (m[kAXChildrenAttribute] as? [AnyObject] ?? []).compactMap {
+            let children = (m[kAXChildrenAttribute] as? [AnyObject] ?? []).compactMap {
                 CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
             }
-            if ["AXTable", "AXOutline", "AXList"].contains(role) {
-                // Huge lists: only the rows the user can see.
-                let visible = AX.elements(el, kAXVisibleRowsAttribute)
-                if !visible.isEmpty {
-                    let all = Set(AX.elements(el, kAXRowsAttribute))
-                    let rest = children.filter { c in all.isEmpty ? AX.string(c, kAXRoleAttribute) != "AXRow" : !all.contains(c) }
-                    offscreen += max(0, (all.isEmpty ? children.count - rest.count : all.count) - visible.count)
-                    children = rest + visible
-                }
-            }
-            return Node(el: el, role: role, subrole: m[kAXSubroleAttribute] as? String ?? "", name: name,
+            return Node(el: el, role: role, subrole: m[kAXSubroleAttribute] as? String ?? "", title: title, name: name,
                         value: m[kAXValueAttribute], enabled: (m[kAXEnabledAttribute] as? NSNumber)?.boolValue ?? true,
                         focused: (m[kAXFocusedAttribute] as? NSNumber)?.boolValue ?? false,
                         selected: (m[kAXSelectedAttribute] as? NSNumber)?.boolValue ?? false,
                         expanded: (m["AXExpanded"] as? NSNumber)?.boolValue, frame: frame, children: children,
                         placeholder: placeholder, roleDesc: m[kAXRoleDescriptionAttribute] as? String ?? "",
                         help: help, identifier: m[kAXIdentifierAttribute] as? String ?? "")
+        }
+
+        mutating func peek(_ el: AXUIElement) -> Node {
+            let key = CFHash(el)
+            if let n = peeked[key]?.first(where: { CFEqual($0.el, el) }) { return n }
+            let n = Self.ask(el)
+            peeked[key, default: []].append(n)
+            return n
+        }
+
+        mutating func read(_ el: AXUIElement, clip: CGRect?) -> (node: Node, hidden: Int) {
+            snap.nodeCount += 1
+            var n = peek(el), hidden = 0
+            if ["AXTable", "AXOutline", "AXList"].contains(n.role) {
+                // Huge lists: only the rows the user can see.
+                let visible = AX.elements(el, kAXVisibleRowsAttribute)
+                if !visible.isEmpty {
+                    let all = Set(AX.elements(el, kAXRowsAttribute))
+                    // Besides its rows only a header and such: not worth asking thousands what they are.
+                    let rest = all.isEmpty ? n.children.prefix(20).filter { peek($0).role != "AXRow" } : n.children.filter { !all.contains($0) }
+                    hidden = max(0, (all.isEmpty ? n.children.count - rest.count : all.count) - visible.count)
+                    n.children = rest + visible
+                    offscreen += hidden
+                    return (n, hidden)
+                }
+            }
+            if n.children.count > 60, let clip, let near = AXScraper.inSight(n.children.count, clip, { AX.frame(n.children[$0]) }) {
+                offscreen += n.children.count - near.count
+                n.children = near.map { n.children[$0] }
+            }
+            return (n, hidden)
         }
 
         mutating func flush(_ indent: Int) {
@@ -419,11 +455,19 @@ public final class AXScraper {
         }
 
         mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, clip: CGRect?, inWidget: Bool, ctx: [AXUIElement]) {
+            var (clip, inWidget) = (clip, inWidget)
             if depth > scraper.maxDepth || snap.nodeCount >= scraper.maxNodes { return }
             if Date() > deadline { timedOut = true; return }
             if row == "", knownCell(el) == true { return }   // the row's line has its text
-            let n = read(el)
-            if AXScraper.skipRoles.contains(n.role) { return }
+            let (n, hidden) = read(el, clip: clip)
+            if AXScraper.skipRoles.contains(n.role) || (AXScraper.boxRoles.contains(n.role) && n.children.isEmpty) { return }
+            let around = (inChoices, inItems, row, extra)
+            defer { (inChoices, inItems, row, extra) = around }
+            if AXScraper.overlays.contains(n.role) {
+                flush(indent)
+                (clip, inWidget) = (nil, false)
+                (inChoices, inItems, row, extra) = (false, false, nil, max(extra, 60))   // also when the window is full
+            }
             let vis = visible(n.frame, clip)
 
             if n.role == "AXWebArea" {
@@ -450,7 +494,8 @@ public final class AXScraper {
                 for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: true, ctx: ctx) }
                 return
             }
-            let maybe = isChoice || ((n.role == "AXGroup" || n.role == "AXImage") && !inWidget && vis == true)
+            let maybe = isChoice || ((n.role == "AXGroup" || n.role == "AXImage") && !inWidget && vis == true
+                                     && !AXScraper.isPane(n.frame, children: n.children.count, in: window))
             let rawActs = maybe ? actionNames(el) : []
             if maybe, AXScraper.isActionable(rawActs) {
                 // Not a control by role, but it does something (a clickable group, an image with a
@@ -458,7 +503,7 @@ public final class AXScraper {
                 flush(indent)
                 guard snap.elements.count < scraper.maxElements + extra else { dropped += 1; return }
                 let id = snap.elements.count + 1
-                var label = n.name.isEmpty ? (n.role == "AXStaticText" ? (AX.valueText(n.value) ?? "") : firstText(n.children)) : n.name
+                var label = n.name.isEmpty ? (n.role == "AXStaticText" ? (AX.valueText(n.value) ?? "") : firstText(n.children, budget: Self.rowRoom)) : n.name
                 if label.isEmpty { label = n.help }
                 if label.isEmpty { label = otherLabel(n) }
                 var states: [String] = []
@@ -466,7 +511,7 @@ public final class AXScraper {
                 if !n.enabled { states.append("disabled") }
                 if n.selected { states.append("selected") }
                 if let e = n.expanded { states.append(e ? "expanded" : "collapsed") }
-                var info = AXElementInfo(id: id, role: isChoice ? "option" : inItems && !label.isEmpty ? "row" : AXScraper.shortRole(n.role), name: label.clipped(80), value: nil,
+                var info = AXElementInfo(id: id, role: isChoice ? "option" : inItems && !label.isEmpty ? "row" : AXScraper.shortRole(n.role), name: label.clipped(Self.rowRoom), value: nil,
                                          states: states, context: nil,
                                          bounds: n.frame.map { [$0.minX, $0.minY, $0.width, $0.height] },
                                          sensitive: false, options: nil)
@@ -476,9 +521,7 @@ public final class AXScraper {
                 pending.append((id, ctx.last))
                 lines.append(String(repeating: "  ", count: indent) + Self.fmt(info))
                 if isChoice { return }
-                let outer = (inChoices, inItems)
                 (inChoices, inItems) = (false, false)   // text inside a control is its label, not an option
-                defer { (inChoices, inItems) = outer }
                 for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: ctx + [el]) }
                 flush(indent + 1)
                 return
@@ -509,12 +552,14 @@ public final class AXScraper {
                 let secure = n.subrole == "AXSecureTextField"
                 if secure { short = "passwordfield" }
                 var label = n.name
-                if n.role == "AXRow" || label.isEmpty { label = label.isEmpty ? (n.role == "AXRow" ? Self.rowText(n.children) : firstText(n.children)) : label }
+                if label.isEmpty { label = firstText(n.children, budget: n.role == "AXRow" ? Self.rowRoom : 60) }
                 if label.isEmpty { label = otherLabel(n) }
+                if label.isEmpty, n.role == "AXMenuItem" { return }   // the line between two groups of items
                 if n.role == "AXRow" && label.isEmpty {
                     for c in n.children { walk(c, depth: depth + 1, indent: indent, clip: clip, inWidget: inWidget, ctx: ctx) }
                     return
                 }
+                if n.name.isEmpty, textBuf.last == label { textBuf.removeLast() }   // said on its line
                 flush(indent)
                 guard snap.elements.count < scraper.maxElements + extra else { dropped += 1; return }
                 let id = snap.elements.count + 1
@@ -522,11 +567,15 @@ public final class AXScraper {
                 if n.focused { states.append("focused"); focusedId = id }
                 if !n.enabled { states.append("disabled") }
                 if n.selected { states.append("selected") }
-                if let e = n.expanded { states.append(e ? "expanded" : "collapsed") }
+                let isTriangle = n.role == "AXDisclosureTriangle"
+                if let e = n.expanded ?? (isTriangle ? (n.value as? NSNumber)?.boolValue : nil) { states.append(e ? "expanded" : "collapsed") }
+                if n.role == "AXMenuItem", AX.string(el, kAXMenuItemMarkCharAttribute)?.isEmpty == false { states.append("checked") }
                 var value: String? = nil
                 if ["AXCheckBox", "AXRadioButton"].contains(n.role), let v = n.value as? NSNumber {
                     if v.intValue == 1 { states.append("checked") } else if v.intValue == 2 { states.append("mixed") }
-                } else if !["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXRow"].contains(n.role) {
+                } else if AXScraper.rangeRoles.contains(n.role) {
+                    value = AXScraper.rangeText(el, n.value)
+                } else if !["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXRow", "AXDisclosureTriangle"].contains(n.role) {
                     // Text fields get room: a half-written message must be readable, not "Hi, I wante…".
                     let room = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(n.role) ? 300 : 60
                     value = AX.valueText(n.value).map { secure ? ($0.isEmpty ? "" : "••••") : $0.clipped(room) }
@@ -559,13 +608,9 @@ public final class AXScraper {
                     lines.append(contentsOf: visibleLines.map { pad + "| " + $0 })
                 }
                 // Look inside widgets only for nested widgets (e.g. buttons inside a row).
-                let outer = (inChoices, inItems)
                 (inChoices, inItems) = (false, false)
-                defer { (inChoices, inItems) = outer }
                 let inner = n.role == "AXRow" ? ctx + [el] : ctx   // a row's buttons say which row they're in
-                let outerRow = row
                 if n.role == "AXRow" { row = n.name }
-                defer { row = outerRow }
                 for c in n.children { walk(c, depth: depth + 1, indent: indent + 1, clip: clip, inWidget: true, ctx: inner) }
                 flush(indent + 1)
                 return
@@ -579,8 +624,6 @@ public final class AXScraper {
             if ["AXScrollArea", "AXWindow", "AXSheet", "AXSplitGroup"].contains(n.role), let f = n.frame, f.width > 0 {
                 childClip = clip.map { $0.intersection(f) } ?? f
             }
-            let outer = (inChoices, inItems)
-            defer { (inChoices, inItems) = outer }
             if AXScraper.holdsItems(role: n.role, subrole: n.subrole) { inItems = true }
             if n.role == "AXList", AXScraper.isChoiceList(subrole: n.subrole) {
                 inChoices = true   // its items' positions run on past its own scrolled box
@@ -599,24 +642,50 @@ public final class AXScraper {
                 }
             }
             let newCtx = AXScraper.contextRoles.contains(n.role) ? ctx + [el] : ctx
-            for c in n.children { walk(c, depth: depth + 1, indent: sub, clip: childClip, inWidget: inWidget, ctx: newCtx) }
+            var children = n.children
+            let before = snap.elements.count
+            if n.role == kAXWindowRole {   // a sheet comes first: the rest waits behind it
+                let front = children.filter { AXScraper.overlays.contains(peek($0).role) }
+                if !front.isEmpty { children = front + children.filter { !front.contains($0) } }
+            }
+            for c in children {
+                siblings = n.children
+                walk(c, depth: depth + 1, indent: sub, clip: childClip, inWidget: inWidget, ctx: newCtx)
+            }
             flush(sub)
+            if hidden > 0 {
+                let pad = String(repeating: "  ", count: sub)
+                let lastRow = (before..<snap.elements.count).last { snap.elements[$0 + 1]?.role == "row" }
+                if let chosen = AX.elements(el, kAXSelectedRowsAttribute).first, !n.children.contains(chosen) {
+                    lines.append(pad + "--- selected, out of sight: \"\(firstText([chosen], budget: Self.rowRoom))\" ---")
+                }
+                lines.append(pad + "--- \(hidden) more rows in this list (scroll\(lastRow.map { " [\($0 + 1)]" } ?? ""), or find) ---")
+            }
             if isSection, let last = lines.last, last.hasSuffix(":") { lines.removeLast() }
         }
 
-        /// A control with no title, description or text of its own: the label it points to, its
-        /// icon's description, or a role description that says more than the role ("close button").
-        /// Otherwise it stays without a name. (It used to be named "button": the model took
-        /// Messages' nameless emoji button for Send.)
-        func otherLabel(_ n: Node) -> String {
+        /// A control with no title, description or text of its own: the label it points to, its icon's
+        /// description, its tooltip, the label beside it, or a role description that says more than the
+        /// role ("close button"). Otherwise it stays without a name. (It used to be named "button": the
+        /// model took Messages' nameless emoji button for Send.)
+        mutating func otherLabel(_ n: Node) -> String {
             if let t = AX.element(n.el, kAXTitleUIElementAttribute) {
                 let s = AX.valueText(AX.attr(t, kAXValueAttribute)) ?? AX.string(t, kAXTitleAttribute) ?? ""
                 if !s.isEmpty { return s }
             }
-            for c in n.children {
-                let m = AX.multi(c, [kAXRoleAttribute, kAXDescriptionAttribute])
-                if m[kAXRoleAttribute] as? String == kAXImageRole, let d = m[kAXDescriptionAttribute] as? String, !d.isEmpty { return d }
+            for c in n.children.prefix(5) {
+                let icon = peek(c)
+                guard icon.role == kAXImageRole else { continue }
+                if let name = icon.name.isEmpty ? AXScraper.cleanIdentifier(icon.identifier) : icon.name { return name }
             }
+            if n.role == "AXRow" { return "" }
+            if !n.help.isEmpty { return n.help }
+            if let f = n.frame, AXScraper.labelled.contains(n.role) {
+                let texts = siblings.prefix(40).map { peek($0) }.filter { $0.role == "AXStaticText" }
+                let places = texts.compactMap { t in t.frame.map { (AX.valueText(t.value) ?? t.name, $0) } }.filter { !$0.0.isEmpty }
+                if let label = AXScraper.labelBeside(f, n.role, places) { return label }
+            }
+            if ["AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(n.role) { return "" }
             let plain = NSAccessibility.Role(rawValue: n.role).description(with: nil) ?? ""
             return n.roleDesc.lowercased() == plain.lowercased() ? "" : n.roleDesc
         }
@@ -662,32 +731,35 @@ public final class AXScraper {
         }
 
         /// Concatenated text under some nodes (for unlabeled rows and context labels).
-        func firstText(_ els: [AXUIElement], budget: Int = 60) -> String { Self.text(els, budget: budget) }
+        mutating func firstText(_ els: [AXUIElement], budget: Int = 60) -> String { Self.text(els, budget: budget) { peek($0) } }
 
         /// A row's name: room for more than who and when, so two mails from one sender differ.
         static let rowRoom = 100
-        static func rowText(_ els: [AXUIElement]) -> String { text(els, budget: rowRoom) }
+        static func rowText(_ els: [AXUIElement]) -> String { text(els, budget: rowRoom, ask) }
 
-        static func text(_ els: [AXUIElement], budget: Int) -> String {
-            var out: [String] = []
+        static func text(_ els: [AXUIElement], budget: Int, _ ask: (AXUIElement) -> Node) -> String {
+            var out: [String] = [], picture = ""
             var stack = Array(els.reversed())
             var seen = 0
             while let e = stack.popLast(), seen < 60, out.joined(separator: " ").count < budget {
                 seen += 1
-                let m = AX.multi(e, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute])
-                let role = m[kAXRoleAttribute] as? String ?? ""
-                if role == "AXStaticText" || role == "AXTextField" {
-                    if let s = AX.valueText(m[kAXValueAttribute]) ?? (m[kAXTitleAttribute] as? String), !s.isEmpty { out.append(s) }
+                let n = ask(e)
+                let add = { (s: String) in if !s.isEmpty, out.last != s { out.append(s) } }   // a heading and the text in it
+                if ["AXStaticText", "AXTextField", "AXTextArea"].contains(n.role) {
+                    add(AX.valueText(n.value) ?? n.name)
                     continue
                 }
-                let kids = (m[kAXChildrenAttribute] as? [AnyObject] ?? []).compactMap {
-                    CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
+                if !n.title.isEmpty, n.role != "AXGroup" {
+                    add(n.title)
+                    if ["AXHeading", "AXLink", "AXButton"].contains(n.role) { continue }
+                } else if n.children.isEmpty {
+                    if n.role == "AXCell", let s = AX.valueText(n.value), !s.isEmpty { add(s) }
+                    else if n.role == "AXImage" { if picture.isEmpty { picture = n.name } }
+                    else if n.role == "AXCell" || AXScraper.interactive[n.role] == nil { add(n.name) }
                 }
-                if let t = m[kAXTitleAttribute] as? String, !t.isEmpty, role != "AXGroup" { out.append(t) }
-                else if role == "AXCell", kids.isEmpty, let s = AX.valueText(m[kAXValueAttribute]), !s.isEmpty { out.append(s) }
-                stack.append(contentsOf: kids.reversed())
+                stack.append(contentsOf: n.children.reversed())
             }
-            return out.joined(separator: "  ").clipped(budget)
+            return (out.isEmpty ? picture : out.joined(separator: "  ")).clipped(budget)
         }
 
         mutating func assignContexts() {
