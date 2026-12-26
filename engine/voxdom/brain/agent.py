@@ -721,8 +721,10 @@ class Agent:
         steps = [prompt.format_step(h, h.get("sent") or "") +
                  (" (picked after comparing the whole list)" if h in history[listed + 1:] and h["action"]["tool"] in
                   ("click", "double_click", "navigate") else "") for h in done]
-        self._enough = await asyncio.wrap_future(self.worker.submit(
-            self.llm.yes, prompt.enough_question(self._answers or self._request, steps)))
+        left = getattr(self.llm, "asks_left", False)
+        p = await asyncio.wrap_future(self.worker.submit(
+            self.llm.yes, prompt.enough_question(self._answers or self._request, steps, left)))
+        self._enough = 1 - p if left else p
         # After "no, the other one" it's never as sure: what was said is also about the one before.
         picked = self._not_these and done[-1]["action"]["tool"] == "click" and done[-1].get("role") != "button"
         return self._enough > (NOT_AGAIN if picked else ENOUGH)
@@ -1461,7 +1463,7 @@ class Agent:
             if not _BY_NUMBER.search(self._request) and hasattr(self.llm, "yes_each"):
                 # Which ones they mean is asked title by title, not taken from the numbers.
                 fits = await asyncio.wrap_future(self.worker.submit(
-                    self.llm.yes_each, prompt.which_tabs(self._request, self._memory), list(tab_names.values())))
+                    self.llm.yes_each, prompt.which_tabs(self._request, self._memory, list(tab_names.values())), list(tab_names.values())))
                 nums = ids = [i for i, fit in zip(tab_names, fits) if fit]
                 if not ids and self._closed:
                     return "repeat", "not repeated: every tab that fits is closed already and it worked. If that " \

@@ -68,6 +68,9 @@ class SplashLLM(LLM):
     def __init__(self, model_id: str = DEFAULT_MODEL):
         from mlx_lm.utils import _download, load_tokenizer
         self.model_id = model_id
+        # Of 78 finished requests Qwen4 was sure (0.75) of 36 when asked "is every part done?", and of 69 when asked
+        # "is any part left?" (2 of 49 unfinished ones too). Qwen3.6 is better with the first: 68 and none, against 48.
+        self.asks_left = "qwen4" in model_id.lower()
         self.files = Path(_download(model_id))
         self.tokenizer = load_tokenizer(self.files)
         self.socket = DIR / f"{os.getpid()}.sock"
@@ -207,14 +210,24 @@ class SplashLLM(LLM):
 
     # ---------------------------------------------------------------- generation
 
+    def _yes(self, toks: list[int]) -> float:
+        """How likely a yes is, spelled either way. Qwen4 answers "Yes" but "no": of "yes" and "no" alone, "no" nearly
+        always won, and where it didn't, that said nothing (it closed the wrong tabs)."""
+        ps, _ = self._score(toks, [self.encode(w)[0] for w in ("yes", "Yes", "no", "No")])
+        return ps[0] + ps[1]
+
+    def yes(self, messages: list[dict], checkpoint_before=None) -> float:
+        text = self.render(messages)
+        toks = self.encode(text)
+        with self._lock:
+            self._read_points(text, toks, checkpoint_before)
+            return self._yes(toks)
+
     def yes_each(self, messages: list[dict], items: list[str], slot: str = "{item}") -> list[bool]:
-        yes, no = self.encode("yes")[0], self.encode("no")[0]
         before, after = self.render(messages).split(slot)
         with self._lock:
             self._read(self.encode(before))
-            scores = [self._score(self.encode(before) + self.encode(" ".join(i.split()) + after), [yes, no])[0]
-                      for i in items]
-        return [y > n for y, n in scores]
+            return [self._yes(self.encode(before) + self.encode(" ".join(i.split()) + after)) > 0.5 for i in items]
 
     def stream(self, messages: list[dict], max_tokens: int = 200, on_text=None, stop=None, prefix: str = "",
                checkpoint_before=None, doubts: bool = False,

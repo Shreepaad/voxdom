@@ -399,12 +399,14 @@ def same_person_question(names: list[str], label: str) -> list[dict]:
              "group they are in? Answer yes or no."}]
 
 
-def enough_question(request: str, steps: list[str]) -> list[dict]:
+def enough_question(request: str, steps: list[str], left: bool = False) -> list[dict]:
     """Was that all? Asked without the screen: after closing a window the next one is in front, and "close
-    this window" looks like it's still to be done. From what it did alone the model can tell."""
+    this window" looks like it's still to be done. From what it did alone the model can tell.
+    `left`: asked the other way round, so a no means that was all (see SplashLLM.asks_left)."""
     return [{"role": "user", "content": f'The user said: "{request}"\nThe assistant did this, and it worked:\n'
              + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
-             "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no."}]
+             ("\nIs any part of what the user asked for still to be done? Answer yes or no." if left else
+              "\nIs every part of what the user asked for done now, so it should stop? Answer yes or no.")}]
 
 
 def twice_question(request: str, steps: list[str], name: str) -> list[dict]:
@@ -438,12 +440,14 @@ def lasting(request: str, question: str, answer: str) -> list[dict]:
              "time? Answer yes or no."}]
 
 
-def which_tabs(request: str, memory: str | None) -> list[dict]:
-    """Asks of one tab title whether the user wants it closed (see LLM.yes_each)."""
+def which_tabs(request: str, memory: str | None, titles: list[str]) -> list[dict]:
+    """Asks of one tab title whether the user wants it closed (see LLM.yes_each). With all of them listed first:
+    on its own, "Payslip November" seemed to be what "the billing page" meant, with the invoice open next to it."""
     before = f"Earlier in this conversation (oldest first):\n{memory}\n\n" if memory else ""
-    return [{"role": "user", "content": before + f'The user is closing browser tabs and said: "{request}"\n'
-             "Is the tab below one of the tabs they want closed? Judge by what the page is about. "
-             'Answer yes or no.\nTab title: "{item}"'}]
+    listing = "\n".join("- " + " ".join(t.split())[:100].replace("{item}", "item") for t in titles)
+    return [{"role": "user", "content": before + f'Open browser tabs:\n{listing}\n\nThe user said: "{request}"\n'
+             "Tabs that don't fit what they said stay open. Judge by what the page is about.\n"
+             'Tab: "{item}"\nDo they want this tab closed? Answer yes or no.'}]
 
 
 EARLIER = "Earlier in this conversation (oldest first):"

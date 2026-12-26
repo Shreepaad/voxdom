@@ -890,3 +890,12 @@ def test_scroll_rejects_unknown_direction():
     assert not res.ok and "sideways" in res.detail
     assert [c for c in page.calls if c[0] == "eval"] == []
     assert not any(c[0] == "send" and c[1] == "Input.dispatchMouseEvent" for c in page.calls)
+
+
+def test_a_model_can_be_asked_what_is_left_instead():
+    from voxdom.brain.agent import Agent as A
+    for left, answer, closed in ((False, 1.0, 1), (True, 0.0, 1), (True, 1.0, 2)):
+        llm, desk = Careful(CLOSE * 2, enough=[answer] * 4), Desk("Calendar", "Photos", "Mail")
+        llm.asks_left = left
+        asyncio.run(A(llm, worker=Worker()).run("close this window", desk, confirm=yes))
+        assert (len(desk.done) == 1) == (closed == 1), (left, answer)

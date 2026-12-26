@@ -32,6 +32,27 @@ Memory: all of them fill the 22 GB they are given. The 3-bit Qwen3.6 files take 
   (`splash-2026-12-24.md`).
 - **Muse Glimmer 1.5**: accurate, but it uses all 30B weights for every token. Compared before: another 4-bit file on MLX, 11 tokens/s.
 
+## After fitting Voxdom to Qwen4 (same day, Splash 1.9.2 for both)
+
+Its wrong tabs came from Voxdom: only "yes" and "no" were scored, and Qwen4 answers "Yes" but "no".
+
+1. Both spellings count (`SplashLLM._yes`). On 62 new tab examples, right and wrong tabs told apart: 0.78 -> 0.998 (1 is perfect).
+2. Every open tab is listed when each is asked about (`which_tabs`). Mistakes on those examples: Qwen3.6 3 -> 1, Qwen4 18 (with 1.) -> 2.
+3. For Qwen4 only, "is any part left?" instead of "is every part done?" (`asks_left`). With 1. alone it was too unsure to stop and
+   closed one tab after another.
+
+| | Qwen3.6 4-bit before | with 1, 2 | Qwen4 3-bit before | with 1, 2 | with 1, 2, 3 |
+|---|---|---|---|---|---|
+| All (190) | 167 | **169** | 168 | 164 | **169** |
+| Tab tasks, 3 times (45) | 45 | 45 | 35 | 40 | 45 |
+| Not more than asked (50) | 47 | 48 | 45, 48, 48 | 40, 43 | 46, 48 |
+| Longer (22) / everyday (48) | 16 / 35 | 16 / 35 | 19 / 41 | 19 / 41 | 16 / 41 |
+| Hidden set (39) | 33 | 34 | 31 | 31 | 32 |
+| Typical / average task | 1.5 / 2.6 s | 1.5 / 2.6 s | 1.9 / 2.5 s | 2.0 / 2.9 s | 1.8 / 2.4 s |
+
+Now level overall, so no reason to switch: Qwen4 is better at everyday tasks, Qwen3.6 at short commands and slightly on the hidden set.
+3. was chosen on questions recorded from these tasks, so the hidden set says more about it than the rest.
+
 ## Not tested, and why
 
 - Qwen3.8-27B: dense like Muse, so several seconds per command. Qwen3.8-Flash-Next and 2.4T: far too big.

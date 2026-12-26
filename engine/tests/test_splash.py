@@ -80,11 +80,19 @@ def test_the_screen_is_read_on_its_own_first_and_only_once(model):
 
 def test_yes_gives_the_probability_and_generates_nothing(model):
     m, seen, answer = model
-    assert m.yes(ask("done?")) == pytest.approx(0.881, abs=0.001)
+    assert m.yes(ask("done?")) == pytest.approx(0.807, abs=0.001)
     answer["likes"] = "✗"
-    assert m.yes(ask("done?")) == pytest.approx(0.119, abs=0.001)
+    assert m.yes(ask("done?")) == pytest.approx(0.193, abs=0.001)
     assert {p for p, _ in seen} == {"/voxdom/score"}
     assert m.yes_each(ask('Tab: "{item}"?'), ["a", "b"]) == [False, False]
+
+
+def test_a_yes_counts_however_it_is_spelled(model):
+    m, _, answer = model
+    answer["likes"] = "Y"   # "Yes", where a no would have been "no"
+    assert m.yes(ask("done?")) > 0.75 and m.yes_each(ask('Tab: "{item}"?'), ["a"]) == [True]
+    answer["likes"] = "N"
+    assert m.yes(ask("done?")) < 0.25 and m.yes_each(ask('Tab: "{item}"?'), ["a"]) == [False]
 
 
 def test_the_first_word_can_be_forced(model):
