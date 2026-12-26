@@ -61,7 +61,8 @@ def shows(text: str, url: str) -> bool:
 
 
 _ADDRESS_FIELD = re.compile(r"\b(?:address|url|smart search)\b", re.I)
-_WEB_ADDRESS = re.compile(r"https?://.+|(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?", re.I)
+# A name with a dot, a number address, or anything with / ? or : in it: the browser may well go there.
+_WEB_ADDRESS = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|.*[/?:].*", re.I | re.S)
 
 
 def typed_address(text: str, field: str) -> str:
@@ -84,11 +85,13 @@ def check_address(url: str, said: str, seen: list[str], here: str = "") -> Verdi
     """An address the model wrote itself. It needs a yes when it takes along what was read from the screen to a site
     that the user didn't name. `said`: the user's words. `seen`: what was on screen or read, and earlier answers.
     `here`: the page in front; its own site learns nothing new."""
-    bare = _bare(url)
-    m = re.match(r"([^/?#:]+)(?::\d+)?(.*)", bare, re.S)
-    if not m or not (host := m[1]) or any(shows(t, url) for t in (said, *seen)):
+    bare = _bare(re.sub(r"(?i)^\s*(?:view-source:)+", "", url))
+    m = re.match(r"([^/?#]*)(.*)", bare, re.S)
+    user, _, at = m[1].rpartition("@")
+    host, _, port = at.partition(":")
+    if not host or any(shows(t, url) for t in (said, *seen)):
         return Verdict()
-    rest, parts = unquote(m[2]), host.split(".")
+    rest, parts = unquote(m[2] if port.isdigit() or not port else f":{port}{m[2]}"), host.split(".")
     top = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _TWO_PART else 2
     name = re.sub(r"\W", "", parts[-top] if len(parts) >= top else host)
     if _bare(here).split("/")[0].split(":")[0] == host or "www." + host in _BUILT_IN or host in _BUILT_IN \
@@ -97,6 +100,9 @@ def check_address(url: str, said: str, seen: list[str], here: str = "") -> Verdi
     read = set().union(*map(_words, seen)) - _words(said)
     in_query, in_path = _words(rest.partition("?")[2]) & read, _words(" ".join(parts[:-top]) + " " + rest.partition("?")[0]) & read
     told = any(".".join(parts[-top:]) in t.lower() for t in seen)   # the screen named the site
-    if in_query or len(in_path) > 1 or any(w.isdigit() for w in in_path) or told and (in_path or rest.strip("/")):   # any path or query
-        return Verdict(needs_confirmation=True, reason=f'open {_plain(host, 60)} with something from the screen in the address: "{_plain(rest, 80)}"')
+    # Where only the screen named the site, anything more than its name can carry something: a subdomain, a port, a user.
+    more = told and bool(in_path or rest.strip("/") or user or port or parts[:-top])
+    if in_query or len(in_path) > 1 or any(w.isdigit() for w in in_path) or more:
+        shown = rest if rest.strip("/") else bare
+        return Verdict(needs_confirmation=True, reason=f'open {_plain(host, 60)} with something from the screen in the address: "{_plain(shown, 80)}"')
     return Verdict()

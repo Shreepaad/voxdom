@@ -122,13 +122,20 @@ class BrowserSession:
         return [u for u in out if u != ""]
 
     async def label_at(self, point: str) -> str | None:
-        """What a click at "x,y" would press ("" if nothing there has a name, None: a frame, can't be seen)."""
+        """What a click at "x,y" would press ("" if nothing there has a name, None: in another site's frame, can't
+        be seen)."""
         x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
         return await self.page.evaluate("""((x, y) => {
             let e = document.elementFromPoint(x, y);
-            while (e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y) && e.shadowRoot.elementFromPoint(x, y) !== e)
-                e = e.shadowRoot.elementFromPoint(x, y);
-            if (e && /^I?FRAME$/.test(e.tagName)) return null;
+            for (;;) {
+                const inner = e && e.shadowRoot && e.shadowRoot.elementFromPoint(x, y);
+                if (inner && inner !== e) { e = inner; continue; }
+                if (!e || !/^I?FRAME$/.test(e.tagName)) break;
+                if (!e.contentDocument) return null;
+                const r = e.getBoundingClientRect();
+                x -= r.left + e.clientLeft; y -= r.top + e.clientTop;
+                e = e.contentDocument.elementFromPoint(x, y);
+            }
             e = e && e.closest('button,a,input,summary,[role=button],[role=link],[role=menuitem],[role=option]');
             return e ? (e.getAttribute('aria-label') || e.innerText || e.value || e.title || '').trim().slice(0, 200) : '';
         })(%f, %f)""" % (x, y))

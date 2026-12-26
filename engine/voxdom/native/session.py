@@ -559,6 +559,17 @@ class NativeSession:
         web = getattr(self, "web", None)
         if web is not None and (on_page := await web.label_at_screen(point)) is not False:
             return on_page
+        return self._read_at(point)
+
+    async def drop_label_at(self, point: str, source: int | None) -> str | None:
+        """label_at for a point of a drag, which is the page's own unless it starts in the browser's window."""
+        web = getattr(self, "web", None)
+        if web is not None and not (self.screen is not None and self.screen.window_id(source) is not None):
+            return await web.label_at(point)
+        return self._read_at(point)
+
+    def _read_at(self, point: str) -> str:
+        web = getattr(self, "web", None)
         x, y = (float(v) for v in point.replace(" ", "").split(",")[:2])
         here = [e for e in (self.tree.elements.values() if self.tree else ()) if e.bounds and e.name
                 and (web is None or self.screen is not None and self.screen.window_id(e.id) is not None)

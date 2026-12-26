@@ -1512,6 +1512,7 @@ class Agent:
                 _emit(emit, {"type": "confirm_result", "ok": ok})
             if not ok:
                 return "cancelled", "user declined"
+        self._yes_to = []
         _emit(emit, {"type": "state", "state": "acting"})
         if do == "open":
             res = await _tried(env.execute({"tool": "open_tabs", "element_id": None, "text": None, "urls": urls}))
@@ -1946,7 +1947,10 @@ class Agent:
             verdict = self.guard.check({"tool": "vision_click", "text": self._last_look, "under": under}, tree)
         elif tool == "drag":
             ends = parse_drag(action.get("element_id"), action.get("text")) or ()
-            under = [await _safe(env.label_at(f"{v[0]},{v[1]}")) for k, *v in ends if k == "pt"] if hasattr(env, "label_at") else []
+            at = getattr(env, "label_at", None)
+            if hasattr(env, "drop_label_at"):   # a drag's points may be the page's, not the screen's
+                at = lambda point: env.drop_label_at(point, action.get("element_id"))
+            under = [await _safe(at(f"{v[0]},{v[1]}")) for k, *v in ends if k == "pt"] if at else []
             verdict = self.guard.check(dict(action, under=under), tree)
         else:
             if tool == "key" and "+" in (action.get("text") or "") and hasattr(env, "shortcuts"):
@@ -2008,6 +2012,8 @@ class Agent:
             if person:
                 self._agreed.add(self._open_with(tree))
 
+        if tool not in _LOOKS:
+            self._yes_to = []   # a yes is for the next thing done, and only if that was pressed with it
         _emit(emit, {"type": "state", "state": "acting"})
         if _presses(action, el):
             self._press = {"name": "Enter" if tool == "key" else name, "screen": careful.still(tree.text()), "risky": risky}
@@ -2034,10 +2040,9 @@ class Agent:
         if tool in ("read", "read_tabs"):
             detail = as_lines(detail)
         self._press = self._press if ok else None
-        if ok and tool in ("click", "double_click"):
-            # A yes holds for the button that was pressed with it, and the question that brings up about the
-            # same item: not for typed text, and not after another button.
-            self._yes_to = [name] if agreed else []
+        if ok and agreed and tool in ("click", "double_click", "menu_search"):
+            # It holds for the question this brings up about the same item: not for typed text.
+            self._yes_to = [name]
         if detail.startswith("not repeated:"):
             return "repeat", detail
         if tool not in ("read", "read_tabs") and tree is self._view.tree:

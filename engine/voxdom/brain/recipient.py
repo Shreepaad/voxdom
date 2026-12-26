@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from ..safety.guard import is_submit
 from .soundalike import sound
 
 _NAME = r"[A-Z][\w-]*(?:['’](?!s\b)\w+)?(?: [A-Z][\w-]*)*(?!['’]s\b)(?![\w-])"   # not "Omar's brother"
@@ -78,8 +79,7 @@ def sends(action: dict, el) -> bool:
     tool, text = action["tool"], (action.get("text") or "")
     if tool in ("click", "double_click"):
         return bool(_SEND.search(el.name or "") and el.role == "button" if el is not None else _SEND.match(text.strip()))
-    return tool == "type_submit" or tool == "key" and text.lower().replace(" ", "") in {
-        "enter", "return", "meta+enter", "cmd+enter", "ctrl+enter"}
+    return tool == "type_submit" or tool == "key" and is_submit(text)
 
 
 def is_message_field(el) -> bool:

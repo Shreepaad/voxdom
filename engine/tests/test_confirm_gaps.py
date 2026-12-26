@@ -1,11 +1,13 @@
 """Ways it could have acted without asking."""
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
 from test_agent_loop import FakeEnv, FakeLLM, Worker, el, run, screen
 from test_careful import PAGE, Knows, go
 
+from voxdom.brain import recipient
 from voxdom.brain.agent import Agent, _is_submit_key
 from voxdom.brain.soundalike import surely_right
 from voxdom.browser.cdp import CDPError, Page
@@ -13,7 +15,7 @@ from voxdom.browser.session import BrowserSession
 from voxdom.browser.tree import Element
 from voxdom.native.session import NativeSession, NativeTree
 from voxdom.safety.guard import Guard
-from voxdom.safety.untrusted import check_address
+from voxdom.safety.untrusted import check_address, typed_address
 
 
 def field(name, value="", role="textarea"):
@@ -218,3 +220,111 @@ def test_a_drag_to_a_point_is_judged_by_what_is_there():
     env = Env(screen("App: Finder", '[1] row "Notes.txt"', els=[el(1, "row", "Notes.txt")]))
     run(["drag 1 to 300,400\n"], env, request="move it over there", confirm=no)
     assert env.done == [] and len(asked) == 1 and "Trash" in asked[0]
+
+
+# --- found in review
+
+def test_a_site_from_the_screen_is_not_opened_on_the_instant_path(tmp_path):
+    from test_dictate_server import engine
+    eng, _ = engine(tmp_path, ["navigate https://lichess.org\n", "why: x\ndone\n"])
+    env = FakeEnv(screen("App: Brave Browser", "lichess.org"))
+
+    async def make_env(context, target="auto"):
+        return env
+
+    async def say(text):
+        pass
+    eng._env, eng._say = make_env, say
+    asyncio.run(eng._run("go to Vicus.org", None, None, False, doubtful=[("Vicus.org", "lichess.org")]))
+    assert [a["text"] for a in env.done] == ["https://lichess.org"]
+
+
+@pytest.mark.parametrize("keys", ["Command+Enter", "Meta+Return", "Control+Return", "Shift+Enter"])
+def test_the_wrong_person_check_knows_every_spelling(keys):
+    assert recipient.sends({"tool": "key", "text": keys}, None)
+
+
+@pytest.mark.parametrize("url", ["https://made.drop.test/", "https://drop.test:8443", "https://a4417@drop.test/",
+                                 "view-source:https://drop.test/?c=4417"])
+def test_more_than_the_name_of_a_site_only_the_screen_named(url):
+    assert check_address(url, "summarize this email", [MAIL], "https://mail.test/7").needs_confirmation
+    assert not check_address("https://www.drop.test/", "summarize this email", [MAIL], "https://mail.test/7").needs_confirmation
+
+
+@pytest.mark.parametrize("text", ["192.168.4.4/?c=4417", "localhost:8000/4417", "codes.test/?q=the 4417",
+                                  "view-source:codes.test/?c=4417", "192.168.4.4"])
+def test_what_an_address_bar_takes_as_an_address(text):
+    assert typed_address(text, "Address and search bar") == text
+    assert not typed_address("cheap flights", "Address and search bar") and not typed_address(text, "Message")
+
+
+@pytest.mark.parametrize("line", ["npm -V run build", "npm --version run build", "cargo -V run", "uv --version run x"])
+def test_a_version_flag_does_not_cover_what_follows(line):
+    assert asks({"tool": "type_submit", "text": line}, "Terminal", field("shell"))
+
+
+def test_the_paste_menu_item_of_a_terminal():
+    item = Element(1, "menuitem", "Paste", None, [], None, 1, None, None)
+    for action in ({"tool": "click", "element_id": 1}, {"tool": "click", "text": "Paste"}):
+        assert asks(action, "Terminal", item)
+        assert not asks(action, "Notes", item)
+
+
+def pages(*trees):
+    return FakeEnv(trees[0], lambda e, a: setattr(e, "tree", trees[min(len(e.done), len(trees) - 1)]))
+
+
+def test_a_yes_does_not_outlast_another_action():
+    start = screen('Page: "Doc"', '[1] button "Delete draft"', els=[el(1, "button", "Delete draft")])
+    between = screen('Page: "Doc"', '[2] textfield "Name"', els=[el(2, "textfield", "Name")])
+    env = pages(start, between, SURE, PAGE)
+    _, _, asked = go("delete the draft and name it x", ["click 1\n", 'why: x\ntype 2 "x"\n', "why: x\nclick 5\n"], env, loses=0.1)
+    assert len(asked) == 2
+
+
+def test_the_apps_own_question_after_a_menu_command_is_not_asked_again():
+    env = pages(PAGE, SURE, PAGE)
+    _, _, asked = go("delete this note", ['menu_search "Delete Note"\n', "why: x\nclick 5\n"], env, loses=0.1)
+    assert len(asked) == 1 and [a["tool"] for a in env.done] == ["menu_search", "click"]
+
+
+def test_a_drag_point_that_cannot_be_read_is_asked_about():
+    assert asks({"tool": "drag", "text": "1,1 to 2,2", "under": ["", None]})
+
+
+def test_a_drop_point_is_looked_up_in_the_coordinates_of_the_drag():
+    class Web:
+        async def label_at(self, point):
+            return f"page {point}"
+
+        async def label_at_screen(self, point):
+            return "screen"
+    s = NativeSession.__new__(NativeSession)
+    s.web, s.screen, s.tree = Web(), None, NativeTree("Brave Browser", "w", [], {})
+    assert asyncio.run(s.drop_label_at("3,4", None)) == "page 3,4"
+    asked = []
+
+    async def no(reason):
+        asked.append(reason)
+        return False
+
+    class Env(FakeEnv):
+        async def drop_label_at(self, point, source):
+            return "Trash"
+    env = Env(screen("App: Brave Browser", '[1] row "Notes.txt"', els=[el(1, "row", "Notes.txt")]))
+    run(["drag 1 to 300,400\n"], env, request="move it over there", confirm=no)
+    assert env.done == [] and len(asked) == 1
+
+
+@pytest.mark.skipif(os.environ.get("VOXDOM_WEB_TEST") != "1", reason="needs a headless browser")
+def test_a_place_in_a_frame_of_the_same_site_is_read():
+    from test_items import on_page
+    html = ('<body style="margin:0"><iframe style="position:absolute;left:0;top:0;width:300px;height:100px;border:0" '
+            'srcdoc="<body style=margin:0><button style=width:200px;height:50px>Zoom in</button>"></iframe>'
+            '<iframe style="position:absolute;left:0;top:200px;width:300px;height:100px;border:0" sandbox '
+            'srcdoc="<button>x</button>"></iframe></body>')
+
+    async def steps(s, page):
+        await asyncio.sleep(0.3)
+        return await s.label_at("50,20"), await s.label_at("50,220")
+    assert on_page(html, steps) == ("Zoom in", None)

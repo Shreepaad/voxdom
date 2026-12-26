@@ -42,8 +42,8 @@ _SAFE_CMD = re.compile(
     r"git\s+(?:status|log|diff|show)\b.*|"
     r"git\s+branch(?:\s+(?:-a|-r|-v|-vv|-av|--all|--remotes|--verbose|--show-current|(?:--list|--merged|--no-merged|--contains)(?:\s+[^-\s]\S*)?))*|"
     r"git\s+remote(?:\s+(?:-v|--verbose))*(?:\s+(?:show|get-url)(?:\s+[\w./-]+)*)?|"
-    r"(?:python3?|node)\s+(?:--version|-V)\b.*|"                    # "python3 list" runs a file called list
-    r"(?:npm|brew)\s+(?:--version|-V|list|ls|outdated)\b.*|(?:uv|swift)\s+(?:--version|-V)\b.*|cargo\s+(?:--version|-V|list)\b.*)")
+    r"(?:python3?|node|npm|brew|uv|swift|cargo)\s+(?:--version|-V)|"   # only on its own: "npm -V run x" runs a script
+    r"(?:npm|brew)\s+(?:list|ls|outdated)\b.*|cargo\s+list\b.*)")        # "python3 list" runs a file called list
 _SHELL = re.compile(r"[;&|<>`$()\r\n]")
 _WRITES = re.compile(r"\s--?(pre|output|o)\b|\s--(ext|textc|outp|hostname-b)")   # ... unless told to run a program or write a file
 MANY_LINKS = 8   # opening more than this many at once needs a yes
@@ -60,6 +60,11 @@ def _combo(keys: str) -> tuple[frozenset, str]:
     """"Command+Return" -> ({"meta"}, "enter"): one spelling for every way of writing it."""
     *mods, key = keys.lower().replace(" ", "").split("+")
     return frozenset(_MODIFIERS.get(m, m) for m in mods), {"return": "enter", "numpadenter": "enter"}.get(key, key)
+
+def is_submit(keys: str) -> bool:
+    """Any combination ending in Enter or Return, however it's written."""
+    return _combo(keys)[1] == "enter"
+
 
 @dataclass
 class Verdict:
@@ -131,6 +136,9 @@ class Guard:
         if app in TERMINALS and (tool == "replace_selection"
                                  or tool == "menu_search" and re.search(r"\bpaste\b", action.get("text") or "", re.I)):
             return Verdict(needs_confirmation=True, reason=f"paste into {app}")
+        if app in TERMINALS and tool in ("click", "double_click") and \
+                re.match(r"\s*paste\b", el.name if el is not None else action.get("text") or "", re.I):
+            return Verdict(needs_confirmation=True, reason=f"paste into {app}")   # the menu's own item
         if app in TERMINALS and tool in ("type_submit", "type", "key"):
             line = (action.get("text") or "").strip()
             mods, key = _combo(line) if tool == "key" else (frozenset(), "")
@@ -188,6 +196,8 @@ class Guard:
                 return Verdict(needs_confirmation=True, reason=f'click "{_plain(desc, 80)}"')
 
         if tool == "drag":
+            if None in (action.get("under") or ()):
+                return Verdict(needs_confirmation=True, reason="drag where I can't tell what is there")
             ends = parse_drag(action.get("element_id"), action.get("text")) or ()
             names = [e.name for k, *v in ends if k == "el" and tree is not None and (e := tree.find(v[0]))]
             # A long name is a title ("How to delete a page"), not a command.

@@ -458,7 +458,7 @@ class Engine:
                     self.memory.remember(request, "cancelled", "", "")
                 self._stop_ahead()
                 return
-            if not answering and await self._instant(request, env, tree, cli):
+            if not answering and not doubtful and await self._instant(request, env, tree, cli):
                 self._stop_ahead()
                 return
             result = await self.agent.run(request, env, emit=emit, confirm=confirm, look=look,
