@@ -127,6 +127,8 @@ per command. Target: no screen over ~2,500 tokens.
 Built 2026-12-20: `extension/` + `engine/voxdom/browser/extension.py`. Tested headless in Brave
 (`VOXDOM_EXT_TEST=1 uv run pytest tests/test_extension_live.py`): same page text as the debug port,
 typing, choosing options and new tabs work. Not yet tried in your everyday Brave.
+Since 0.3.0 the browser connects it to the engine through native messaging and a private socket
+(`engine/voxdom/browser/host.py`), instead of a local port.
 - The Chrome tests use the DevTools protocol, which only works on a browser started with a debug
   port and a separate profile. Chrome and Brave both refuse it on your everyday profile, so your
   Brave (with your logins) is read through Accessibility instead. Chromium exposes the page there,
