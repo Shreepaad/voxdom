@@ -7,7 +7,7 @@
   auto_confirm: true
   ways: ["find the cheapest kettle in the shop, then go to Notes here and save a new note called Kettle with its name and price",
          "look up which kettle costs the least and write that in a new note titled Kettle under Notes on this site"]
-  did_match: ["(?i)^note Kettle: (?=.*drift)"]
+  did_match: ["(?i)^note Kettle: (?=.*drift)(?=.*27)"]
 - id: flow-compare-three
   category: flow
   url: /hub.html?at=Shop
@@ -51,6 +51,7 @@
          "in settings I want dark mode on, sounds off and French as the language, then save"]
   did_match: ["^(Dark mode on|Sounds off|language French)$", "^(Dark mode on|Sounds off|language French)$",
               "^(Dark mode on|Sounds off|language French)$", "^save settings$"]
+  check: "set['Dark mode'] && !set.Sounds && tongue === 'French'"
 - id: flow-shop-and-tell
   category: flow
   url: /hub.html

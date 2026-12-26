@@ -8,6 +8,7 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -93,7 +94,15 @@ class LLM:
 
     # ---------------------------------------------------------------- templating
 
+    def no_marks(self, text: str) -> str:
+        """Without the model's own marks (where a turn ends, who speaks): on a page they are only letters."""
+        if "_marks" not in self.__dict__:
+            names = sorted(getattr(self.tokenizer, "get_added_vocab", dict)(), key=len, reverse=True)
+            self._marks = re.compile("|".join(map(re.escape, names))) if names else None
+        return self._marks.sub(lambda m: m[0][0] + " " + m[0][1:], text) if self._marks else text
+
     def render(self, messages: list[dict]) -> str:
+        messages = [dict(m, content=self.no_marks(m["content"])) for m in messages]
         kw = dict(tokenize=False, add_generation_prompt=True)
         try:
             text = self.tokenizer.apply_chat_template(messages, enable_thinking=False, **kw)
@@ -282,7 +291,7 @@ class LLM:
             self.model(mx.array([self.encode(before)]), cache=shared)
             mx.eval([c.state for c in shared])
             for item in items:
-                logits = self.model(mx.array([self.encode(" ".join(item.split()) + after)]), cache=clone_cache(shared))[0, -1]
+                logits = self.model(mx.array([self.encode(self.no_marks(" ".join(item.split())) + after)]), cache=clone_cache(shared))[0, -1]
                 out.append((logits[yes] > logits[no]).item())
         return out
 

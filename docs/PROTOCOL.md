@@ -2,7 +2,8 @@
 
 The Python engine listens on a Unix domain socket at `~/.voxdom/voxdom.sock`
 (mode 0600, inside the user's home, not world-writable `/tmp`). Clients are the
-Swift daemon (`voxdomd`) and the `voxdom` CLI.
+Swift daemon (`voxdomd`) and the `voxdom` CLI. The browser extension has a socket of its own,
+`~/.voxdom/browser/browser.sock`: see [extension/README.md](../extension/README.md).
 
 ## Framing
 

@@ -90,7 +90,7 @@ public final class AXActions {
                 activateTarget(pid)
                 Input.drag(from: CGPoint(x: nums[0], y: nums[1]), to: CGPoint(x: nums[2], y: nums[3]))
                 return ActionResult(true, "dragged from (\(Int(nums[0])),\(Int(nums[1]))) to (\(Int(nums[2])),\(Int(nums[3])))")
-            case "menu_search": return menuSearch(text, pid: pid ?? scraper.last?.pid)
+            case "menu_search": return menuSearch(text, pid: pid ?? scraper.last?.pid, risky: action["risky"] as? [String] ?? [])
             case "back":
                 activateTarget(pid)
                 try Input.combo("Cmd+[")
@@ -1011,7 +1011,14 @@ public final class AXActions {
         return best?.index
     }
 
-    func menuSearch(_ query: String, pid: pid_t?) -> ActionResult {
+    /// The item found does something that needs a yes ("Move to Trash") which the words looked for ("Move to") don't say.
+    static func unsaid(_ query: String, item: String, risky: [String]) -> Bool {
+        let has = { (s: String, word: String) in
+            s.range(of: "\\b\(NSRegularExpression.escapedPattern(for: word))\\b", options: [.regularExpression, .caseInsensitive]) != nil }
+        return risky.contains { has(item, $0) } && !risky.contains { has(query, $0) }
+    }
+
+    func menuSearch(_ query: String, pid: pid_t?, risky: [String] = []) -> ActionResult {
         guard let pid else { return ActionResult(false, "no app") }
         let entries = menuEntries(pid: pid)
         if let listing = Self.menuListing(query, entries.map(\.path)) { return ActionResult(false, listing) }
@@ -1019,6 +1026,9 @@ public final class AXActions {
             return ActionResult(false, "no menu item matches \"\(query)\"")
         }
         if !best.enabled { return ActionResult(false, "menu item \(best.path.joined(separator: " > ")) is disabled") }
+        if Self.unsaid(query, item: best.path.last ?? "", risky: risky) {
+            return ActionResult(false, "not chosen: that finds \"\(best.path.joined(separator: " > "))\". If that is meant, use its full name")
+        }
         activateTarget(pid)
         let pressed = Self.press(best.el)
         return ActionResult(pressed != .no, "\(pressed != .no ? "chose" : "could not choose") \(best.path.joined(separator: " > "))"

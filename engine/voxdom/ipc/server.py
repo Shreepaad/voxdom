@@ -30,6 +30,7 @@ log = logging.getLogger("voxdom.engine")
 
 YES = re.compile(r"\b(yes|yeah|yep|yup|sure thing|sure|ok|okay|do it|go ahead|go for it|that's right|confirm|send it|correct)\b", re.I)
 NO = re.compile(r"\b(no|nope|cancel|stop|don't|not|wait|never mind)\b", re.I)
+_CLI_MAY = {"ask", "confirm", "cancel"}   # `voxdom ask`; the rest is the app's to say
 _FILLER = set("it that this them the a an to in on and just now please thanks thank you um uh oh well way yet do "
               "actually i said".split())
 CONFIRM_S = 20.0
@@ -75,6 +76,7 @@ class Engine:
         self.browser: BrowserSession | None = None
         self.extensions = ExtensionHub()   # the browser extension, in your everyday browser
         self.task: asyncio.Task | None = None
+        self._asker: Conn | None = None   # the client whose `ask` is running
         self.confirm_fut: asyncio.Future | None = None
         self.confirm_reason = ""
         self.answering = False              # the key is held to answer it
@@ -114,6 +116,7 @@ class Engine:
 
     async def serve(self) -> None:
         SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(SOCKET_PATH.parent, 0o700)   # logs, notes and the socket are the user's alone
         if SOCKET_PATH.exists():
             SOCKET_PATH.unlink()
         server = await asyncio.start_unix_server(self._handle, path=str(SOCKET_PATH))
@@ -121,7 +124,8 @@ class Engine:
         try:
             await self.extensions.start()
         except OSError as e:
-            log.warning("browser extension port unavailable: %s", e)
+            log.warning("the browser extension can't connect: %s", e)
+        asyncio.ensure_future(self.extensions.look_for_old())
         asyncio.ensure_future(self._speaker())
         log.info("listening on %s", SOCKET_PATH)
         async with server:
@@ -160,6 +164,9 @@ class Engine:
 
     async def _on_message(self, conn: Conn, role: str, msg: dict) -> None:
         t = msg.get("type")
+        if role != "daemon" and t not in _CLI_MAY:
+            log.warning("ignored %r from a client that isn't the app", str(t)[:20])
+            return
         if t == "reply" and self.link:
             self.link.on_reply(msg)
         elif t == "ptt_down":
@@ -172,7 +179,7 @@ class Engine:
             await self._text_command(msg.get("text") or "", msg.get("context") or {})
         elif t == "cancel":
             await self._cancel()
-        elif t == "confirm":
+        elif t == "confirm" and (role == "daemon" or conn is self._asker):   # not a yes to what someone else asked
             self._resolve_confirm(bool(msg.get("ok")))
         elif t == "confirm_shown":
             self._confirm_shown(bool(msg.get("shown")))
@@ -182,10 +189,13 @@ class Engine:
             if self.task and not self.task.done():
                 await conn.send({"type": "error", "message": "busy"})
                 return
+            self._asker = conn
             self.task = asyncio.ensure_future(self._ask(conn, msg))
 
     async def broadcast(self, event: dict, cli: Conn | None = None) -> None:
-        targets = [c for c in [self.daemon, *self.clients] if c is not None]
+        # What the inspector shows is the whole screen: for the app's own window only.
+        others = () if str(event.get("type", "")).startswith("inspect_") else self.clients
+        targets = [c for c in [self.daemon, *others] if c is not None]
         await asyncio.gather(*(c.send(event) for c in targets), return_exceptions=True)
 
     # ------------------------------------------------------------------ environments
@@ -266,6 +276,7 @@ class Engine:
             await self._cancel()
         self._stop_ahead()
         self.prefetch = asyncio.ensure_future(self._prefetch(context))
+        self._asker = None
         self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False))
 
     async def _prefetch(self, context: dict):
@@ -316,6 +327,7 @@ class Engine:
             return
         self.speech_meta = {"mic_start_ms": msg.get("mic_start_ms"), "stt_ms": stt_ms,
                             "audio_s": float(msg.get("audio_s") or 0)}
+        self._asker = None
         self.task = asyncio.ensure_future(self._run(text, self.prefetch, None, auto_confirm=False, context=self.context))
 
     async def _dictate(self, said: str) -> None:
@@ -449,13 +461,17 @@ class Engine:
             await self._mention_old_extension()
 
     async def _mention_old_extension(self) -> None:
-        """Once, after a command that went well: the browser still runs the extension it loaded long ago."""
-        old = next((b for b in self.extensions.browsers if b.outdated), None)
-        if old is None or self.told_old or not self.memory.last or self.memory.last["status"] not in ("done", "answer"):
+        """Once, after a command: the browser still runs the extension it loaded long ago. One that
+        still works waits for a command that went well; one that can't connect any more doesn't."""
+        lost = self.extensions.too_old
+        name = lost or next((b.name for b in self.extensions.browsers if b.outdated), None)
+        when = ("done", "answer", "error", "stuck", "max_steps") if lost else ("done", "answer")
+        if not name or self.told_old or not self.memory.last or self.memory.last["status"] not in when:
             return
         self.told_old = True
-        page = "brave://extensions" if "brave" in old.name.lower() else "chrome://extensions"
-        tip = f"By the way, the Voxdom extension in {old.name} is an older version. To update it, open {page} and press its reload button."
+        page = "brave://extensions" if "brave" in name.lower() else "chrome://extensions"
+        tip = (f"By the way, the Voxdom extension in {name} is an older version"
+               + (" and no longer works" if lost else "") + f". To update it, open {page} and press its reload button.")
         if self.speech_enabled:
             await self._say(tip)
         else:

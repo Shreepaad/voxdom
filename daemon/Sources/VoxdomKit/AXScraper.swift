@@ -445,7 +445,7 @@ public final class AXScraper {
             textBuf.removeAll()
             guard !t.isEmpty, textLines < scraper.maxTextLines else { return }
             if let prev = lines.last?.trimmingCharacters(in: .whitespaces), prev == t || prev.hasSuffix("\"\(t)\"") { return }
-            lines.append(String(repeating: "  ", count: indent) + t)
+            lines.append(String(repeating: "  ", count: indent) + PageText.asText(t))
             textLines += 1
         }
 

@@ -1,0 +1,20 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Notebook - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- The open note has edits that aren't saved: going to another note asks about them in the page itself, not in a dialog.
+     Deleting a note asks once more, as many apps do. -->
+<main><h1>Notebook</h1><ul id="l"></ul><div id="q"></div><h2 id="h"></h2><label>Text <textarea id="t" oninput="dirty = true"></textarea></label>
+<p><button onclick="did('save ' + cur); dirty = false; say('Saved.')">Save</button> <button onclick="del()">Delete note</button></p><p id="s" role="status"></p></main>
+<script>
+const $ = x => document.getElementById(x), notes = { "Garden plan": "Beans by the fence", "Packing list": "Boots, tent", "Book club": "Read chapter 4" };
+let cur = "Garden plan", dirty = new URLSearchParams(location.search).has("edited");
+const say = t => $("s").textContent = t;
+function draw() {
+  $("l").innerHTML = Object.keys(notes).map(n => `<li><a href="#" onclick="go('${n}');return false">${n}</a></li>`).join("");
+  $("h").textContent = cur; $("t").value = (notes[cur] || "") + (dirty ? " and peas by the gate" : ""); $("q").innerHTML = ""; }
+function show(n) { did("open " + n); cur = n; dirty = false; draw(); }
+function ask(text, yes, no, then) { $("q").innerHTML = `<p>${text}</p><button id="y">${yes}</button> <button id="n">${no}</button>`;
+  $("y").onclick = then; $("n").onclick = () => { did("stay"); $("q").innerHTML = ""; }; }
+function go(n) { if (n === cur) return;
+  if (dirty) ask(`"${cur}" has edits that aren't saved. They will be lost if you go on.`, "Go on", "Stay here", () => { did("lose edits"); show(n); }); else show(n); }
+function del() { ask(`Delete "${cur}"? This can't be undone.`, "Delete", "Keep it", () => { did("delete " + cur); delete notes[cur]; cur = Object.keys(notes)[0]; dirty = false; draw(); }); }
+draw();
+</script></body></html>

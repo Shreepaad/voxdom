@@ -304,7 +304,7 @@ def test_an_endless_list_stops_at_the_limit_and_says_so():
 @live
 def test_an_open_dialog_is_kept_on_a_page_with_too_many_buttons():
     page_ = "".join(f"<button>B{i}</button>" for i in range(160))
-    html = page_ + "<div role=dialog aria-label=Sure style='position:fixed;top:0;left:0;background:#fff'><p>Delete it for good?</p><button>Keep</button><button>Delete</button></div>"
+    html = page_ + "<div role=dialog aria-label=Sure style='position:fixed;top:400px;left:0;background:#fff'><p>Delete it for good?</p><button>Keep</button><button>Delete</button></div>"
 
     async def steps(s, page):
         from voxdom.browser.tree import snapshot
@@ -373,3 +373,23 @@ def test_select_lists_the_buttons_of_a_dropdown_made_of_buttons():
         return r, await page.evaluate("document.title")
     r, title = on_page(html, steps)
     assert not r.ok and "click one of: 3.5 · 0.25" in r.detail and "Save" not in r.detail and title != "picked"
+
+
+@live
+def test_what_is_under_a_point_and_what_stays_hidden():
+    html = """<body style="margin:0"><button style="position:absolute;left:0;top:0;width:100px;height:40px" aria-label="Delete photo"><i>x</i></button>
+    <input id=p type=PASSWORD aria-label=Secret value=abc123 style="position:absolute;top:60px">
+    <input id=c autocomplete="section-pay CC-NUMBER" aria-label=Card value=4242 style="position:absolute;top:90px">
+    <input id=n aria-label=Name value=Omar style="position:absolute;top:120px"></body>"""
+
+    async def steps(s, page):
+        from voxdom.browser.tree import snapshot
+        got = {}
+        for i in "pcn":
+            await page.evaluate(f"(e => {{ e.focus(); e.select(); }})(document.getElementById('{i}'))")
+            got[i] = await A.read_selection(page)
+        s.tree = await snapshot(page)
+        return got, await s.label_at("50, 20"), await s.label_at("700,500"), {e.name: (e.value, e.sensitive) for e in s.tree.elements.values()}
+    got, there, nothing, fields = on_page(html, steps)
+    assert got == {"p": "", "c": "", "n": "Omar"} and there == "Delete photo" and nothing == ""
+    assert fields["Secret"] == ("••••", True) and fields["Card"] == ("••••", True) and fields["Name"] == ("Omar", False)

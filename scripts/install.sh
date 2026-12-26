@@ -7,6 +7,9 @@
 #   ~/.voxdom/engine/           the installed Python engine (its own venv, non-editable)
 #   ~/.voxdom/config.json       tells the app how to start the engine
 #   ~/.voxdom/logs, state/      logs, traces, last tree
+#   ~/.voxdom/browser/          the socket the browser extension is connected to
+#   ~/Library/Application Support/<browser>/NativeMessagingHosts/dev.voxdom.browser.json
+#                               tells each browser how to start the program that connects it
 #
 # Nothing the app runs lives in ~/Documents, so macOS doesn't need to grant folder access.
 # The app is signed with your Apple Development certificate when there is one, so
@@ -42,6 +45,8 @@ cfg["engine_command"] = [exe, "engine"]
 cfg.setdefault("autostart_engine", True)
 json.dump(cfg, open(path, "w"), indent=2)
 PY
+  # Lets the browser extension reach the engine: one small file in each browser's own folder.
+  "$ENGINE_ENV/bin/python" -I -m voxdom.browser.host install
 }
 
 install_app() {
@@ -97,3 +102,4 @@ fi
 echo "done. Logs: $HOME_DIR/logs/engine.log"
 echo "Browser pages: install the extension once per browser (brave://extensions or chrome://extensions,"
 echo "  Developer mode on, Load unpacked: $(cd "$(dirname "$0")/.." && pwd)/extension)"
+echo "  Already installed? After an update, press the reload button on its card there."
