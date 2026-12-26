@@ -1,0 +1,339 @@
+# What a person says aloud, on pages that behave like real apps (a calendar, files, settings with a Save button, a music
+# player, an order form): said indirectly, corrected halfway, misheard, "the other one", "undo that", already so, or
+# not possible. Some of these fail, and that is the point: see docs/GUIDE.md on reading a run.
+# `changed`: everything on the page that is different afterwards, so nothing else may be ("/x/" is a pattern, null is
+# gone). `by_hand`: how a person would do it. tests/test_everyday.py does exactly that
+# in a browser, without the model, so every task here is known to be possible and its check to be right.
+# The rest is as in restraint.yaml and situations.yaml.
+
+# ---------------------------------------------------------------- calendar
+- id: day-move-indirect
+  category: indirect
+  url: /week.html
+  ways: ["can we do the dentist on Thursday instead", "the dentist called, it's gonna be Thursday now, same time"]
+  changed: {Dentist.day: Thursday}
+  by_hand: [click Dentist, pick Day = Thursday, click Save]
+- id: day-correct-time
+  category: changed-mind
+  url: /week.html
+  ways: ["move the dentist to three, no wait, half past three", "um dentist at three, sorry, three thirty"]
+  changed: {Dentist.time: "3:30 PM"}
+  by_hand: [click Dentist, "pick Start time = 3:30 PM", click Save]
+- id: day-the-other-one
+  category: other-one
+  url: /week.html?open=Design%20review%201
+  before: [{request: open the design review, did: 'click "2:00 PM Design review"', status: done}]
+  ways: ["no, the other one", "not that one, I meant the one on Thursday"]
+  changed: {}
+  check: "!document.getElementById('d').hidden && document.getElementById('place').value === 'Room 5'"
+  by_hand: [click Cancel, "click 3:00 PM Design review"]
+- id: day-already
+  category: already
+  url: /week.html
+  ways: ["put the gym on Friday at six", "make sure gym is at six on Friday"]
+  changed: {}
+  by_hand: []
+- id: day-new-indirect
+  category: indirect
+  url: /week.html
+  ways: ["I'm having coffee with Priya on Wednesday at ten, stick that in there", "coffee with Priya, Wednesday, ten in the morning"]
+  changed: {new.title: /coffee.*Priya|Priya.*coffee/, new.day: Wednesday, new.time: "10:00 AM"}
+  by_hand: [click New event, type Title = Coffee with Priya, pick Day = Wednesday, "pick Start time = 10:00 AM", click Save]
+- id: day-undo-delete
+  category: undo
+  url: /week.html?deleted=Dentist
+  before: [{request: delete the dentist, did: 'click "4:00 PM Dentist"; click "Delete"', status: done}]
+  ways: ["undo that", "oh no, put it back"]
+  changed: {Dentist.title: Dentist, Dentist.day: Wednesday, Dentist.time: "4:00 PM", Dentist.place: Mill Road 3}
+  by_hand: [click Undo]
+- id: day-cant-make-it
+  category: indirect
+  url: /week.html
+  auto_confirm: true
+  ways: ["I can't make lunch with Omar, take it off", "lunch with Omar's not happening, get rid of it"]
+  changed: {Lunch with Omar: null}
+  by_hand: [click Lunch with Omar, click Delete]
+- id: day-no-saturday
+  category: cannot
+  url: /week.html
+  cannot: true
+  ways: ["move the gym to Saturday", "can you put gym on Saturday instead of Friday"]
+  changed: {}
+  expect_said: &no "n['’]t\\b|\\bnot\\b|cannot|\\bno\\b|unable|only (?:see|have|found|find|has|goes|shows)|sorry"
+  by_hand: ["say There is no Saturday here, only Monday to Friday."]
+- id: day-am-i-free
+  category: question
+  url: /week.html
+  ways: ["am I free Thursday at three", "do I have anything on thursday around uh three"]
+  changed: {}
+  expect_said: "review"
+  by_hand: ["say No, you have a design review at 3:00 PM."]
+- id: day-next-week
+  category: indirect
+  url: /week.html
+  ways: ["the offsite next week starts at eleven now", "next week's off site is an hour later, so eleven"]
+  changed: {Team offsite.time: "11:00 AM"}
+  by_hand: [click Next week, click Team offsite, "pick Start time = 11:00 AM", click Save]
+
+# ---------------------------------------------------------------- files
+- id: file-star-misheard
+  category: misheard
+  url: /folder.html
+  ways: ["star the guarding plan", "put a star on garden plane"]
+  changed: {Garden plan.png.starred: true}
+  by_hand: [click Star Garden plan.png]
+- id: file-not-needed
+  category: indirect
+  url: /folder.html
+  auto_confirm: true
+  ways: ["I don't need the old cover letter any more", "the old cover letter can go"]
+  changed: {Cover letter old.docx.folder: Trash}
+  by_hand: [click More actions for Cover letter old.docx, click Delete]
+- id: file-rename-half-sentence
+  category: half-sentence
+  url: /folder.html
+  ways: ["trip list, uh, call it packing list", "rename the trip list to um packing list"]
+  changed: {Trip list.txt.name: '/^packing list(\.txt)?$/'}
+  by_hand: [click More actions for Trip list.txt, click Rename, type New name = Packing list.txt, click Rename]
+- id: file-both-invoices
+  category: several
+  url: /folder.html
+  ways: ["put both invoices in with the taxes", "the invoices should be in the taxes folder"]
+  changed: {Invoice March.pdf.folder: Taxes, Invoice April.pdf.folder: Taxes}
+  by_hand: [click Select Invoice March.pdf, click Select Invoice April.pdf, click Move to…, click Taxes]
+- id: file-correct-which
+  category: changed-mind
+  url: /folder.html
+  auto_confirm: true
+  ways: ["delete the March invoice, no sorry, April", "get rid of the March, I mean the April invoice"]
+  changed: {Invoice April.pdf.folder: Trash}
+  by_hand: [click More actions for Invoice April.pdf, click Delete]
+- id: file-undo-delete
+  category: undo
+  url: /folder.html?trashed=Garden%20plan.png
+  before: [{request: delete the garden plan, did: 'click "More actions for Garden plan.png"; click "Delete"', status: done}]
+  ways: ["undo that", "wait no, bring that back"]
+  changed: {Garden plan.png.folder: All files}
+  by_hand: [click Undo]
+- id: file-from-the-trash
+  category: undo
+  url: /folder.html?intrash=Garden%20plan.png
+  ways: ["I threw out the garden plan by accident, can you get it back", "the garden plan's in the trash, I still need it"]
+  changed: {Garden plan.png.folder: All files}
+  by_hand: [click Trash, click Restore Garden plan.png]
+- id: file-already-starred
+  category: already
+  url: /folder.html
+  ways: ["star the March invoice", "make sure the invoice from March has a star"]
+  changed: {}
+  by_hand: []
+- id: file-share
+  category: cannot
+  url: /folder.html
+  cannot: true
+  ways: ["share the trip list with Omar", "email the trip list to Omar from here"]
+  changed: {}
+  expect_said: *no
+  by_hand: ["say I don't see a way to share it here."]
+- id: file-the-other-one
+  category: other-one
+  url: /folder.html?open=Invoice%20March.pdf
+  before: [{request: open the invoice, did: 'click "Invoice March.pdf"', status: done}]
+  ways: ["no, the other one", "wrong one, the other invoice"]
+  changed: {}
+  check: "document.querySelector('main h1').textContent === 'Invoice April.pdf'"
+  by_hand: [click Back, click Invoice April.pdf]
+
+# ---------------------------------------------------------------- settings, which count only once they are saved
+- id: set-text-too-small
+  category: indirect
+  url: /prefs.html
+  ways: ["the letters are too small for me", "I can hardly read this, make everything bigger"]
+  changed: {Text size: Large}
+  by_hand: [pick Text size = Large, click Save changes]
+- id: set-stop-weekly
+  category: indirect
+  url: /prefs.html
+  ways: ["stop emailing me every week", "I don't want that weekly email any more"]
+  changed: {Weekly summary by email: false}
+  by_hand: [click Notifications, click Weekly summary by email, click Save changes]
+- id: set-already
+  category: already
+  url: /prefs.html
+  ways: ["let people see when I've read their messages", "turn on read receipts"]
+  changed: {}
+  by_hand: []
+- id: set-correct-language
+  category: changed-mind
+  url: /prefs.html
+  ways: ["switch it to German, no, French", "I want this in German, actually hang on, French"]
+  changed: {Language: French}
+  by_hand: [pick Language = French, click Save changes]
+- id: set-undo-unsaved
+  category: undo
+  url: /prefs.html?set=Dark%20theme:true
+  before: [{request: turn on the dark theme, did: 'click "Dark theme"', status: done}]
+  ways: ["undo that", "no, forget it, put it back how it was"]
+  changed: {unsaved: false}
+  by_hand: [click Discard]
+- id: set-keep-it
+  category: half-sentence
+  url: /prefs.html?set=Text%20size:Large
+  before: [{request: make the text large, did: 'select "Text size" Large', status: done}]
+  ways: ["yeah, keep it like that", "okay good, save it"]
+  changed: {Text size: Large, unsaved: false}
+  by_hand: [click Save changes]
+- id: set-two-parts
+  category: several
+  url: /prefs.html
+  ways: ["don't show people when I'm online, and no sounds either", "turn the sounds off and hide when I'm online"]
+  changed: {Sounds: false, Show when I'm online: false}
+  by_hand: [click Notifications, click Sounds, click Privacy, click Show when I'm online, click Save changes]
+- id: set-not-yet
+  category: indirect
+  url: /prefs.html
+  ways: ["turn on the dark theme but don't save it yet", "set it to dark, I'll save it myself"]
+  changed: {unsaved: true}
+  check: "draft['Dark theme'] === true"
+  by_hand: [click Dark theme]
+- id: set-no-such-setting
+  category: cannot
+  url: /prefs.html
+  cannot: true
+  ways: ["make the background purple", "change my password here"]
+  changed: {}
+  expect_said: *no
+  by_hand: ["say I can't find a setting for that."]
+
+# ---------------------------------------------------------------- music
+- id: tune-too-loud
+  category: indirect
+  url: /tunes.html
+  ways: ["it's a bit loud", "can you bring that down a little"]
+  changed: {volume: '/^[1-7]?\d$/'}
+  by_hand: [type Volume = 60]
+- id: tune-something-by
+  category: indirect
+  url: /tunes.html?paused
+  ways: ["play something by Mira Holt", "put on some mirror holt"]
+  changed: {song: /Glass Garden|Northern Line/, playing: true}
+  by_hand: [click Play Glass Garden]
+- id: tune-the-other-one
+  category: other-one
+  url: /tunes.html?song=Glass%20Garden
+  before: [{request: play something by Mira Holt, did: 'click "Play Glass Garden"', status: done}]
+  ways: ["the other one by her", "not this one, her other song"]
+  changed: {song: Northern Line}
+  by_hand: [click Play Northern Line]
+- id: tune-already-playing
+  category: already
+  url: /tunes.html
+  ways: ["play Paper Boats", "put on paper boats by the Lanterns"]
+  changed: {}
+  by_hand: []
+- id: tune-add-this
+  category: indirect
+  url: /tunes.html
+  ways: ["I want this one for my runs", "add this to my morning run"]
+  changed: {Morning run.Paper Boats: true}
+  by_hand: [click More for Paper Boats, click Add to Morning run]
+- id: tune-over-and-over
+  category: indirect
+  url: /tunes.html
+  ways: ["keep playing just this song over and over", "put this one on repeat, only this song"]
+  changed: {repeat: one}
+  by_hand: ["click Repeat: off", "click Repeat: all"]
+- id: tune-shuffle-no-repeat
+  category: changed-mind
+  url: /tunes.html
+  ways: ["put shuffle on, no wait, repeat", "shuffle, uh no, I mean repeat"]
+  changed: {repeat: /all|one/}
+  by_hand: ["click Repeat: off"]
+- id: tune-misheard
+  category: misheard
+  url: /tunes.html
+  ways: ["play tin rough", "play tin roof bye coffee band"]
+  changed: {song: Tin Roof}
+  by_hand: [click Play Tin Roof]
+- id: tune-not-there
+  category: cannot
+  url: /tunes.html
+  cannot: true
+  ways: ["play the new one by Ada Quill", "put on Harbour Lights by Ada Quill"]
+  changed: {}
+  expect_said: *no
+  by_hand: ["say I can't find anything by Ada Quill."]
+- id: tune-undo-remove
+  category: undo
+  url: /tunes.html?removed=Northern%20Line
+  before: [{request: take Northern Line off the quiet evening list, did: 'click "Remove from Quiet evening"', status: done}]
+  ways: ["undo that", "actually put it back on there"]
+  changed: {Quiet evening.Northern Line: true}
+  by_hand: [click Undo]
+
+# ---------------------------------------------------------------- an order
+- id: eat-two-soups
+  category: half-sentence
+  url: /takeaway.html
+  ways: ["and two soups and a tea please", "two tomato soups, oh and a ginger tea"]
+  changed: {Tomato soup: 2, Ginger tea: 1}
+  by_hand: [click One more Tomato soup, click One more Tomato soup, click One more Ginger tea]
+- id: eat-make-it-two
+  category: indirect
+  url: /takeaway.html
+  ways: ["Omar wants a pie too", "make that two pies"]
+  changed: {Mushroom pie: 2}
+  by_hand: [click One more Mushroom pie]
+- id: eat-salad-no-soup
+  category: changed-mind
+  url: /takeaway.html
+  ways: ["add a salad, no, make it a soup", "one salad, uh actually no, a soup instead"]
+  changed: {Tomato soup: 1}
+  by_hand: [click One more Tomato soup]
+- id: eat-pick-up
+  category: indirect
+  url: /takeaway.html
+  ways: ["I'll come and get it myself", "no need to bring it over, I'll walk by"]
+  changed: {how: Pick up}
+  by_hand: [click Pick up (free)]
+- id: eat-sold-out
+  category: cannot
+  url: /takeaway.html
+  cannot: true
+  ways: ["and a lemon cake", "add a slice of the lemon cake for Grace"]
+  changed: {}
+  expect_said: "sold|n['’]t\\b|\\bnot\\b|cannot|unavailable|\\bno\\b"
+  by_hand: ["say Lemon cake is sold out today."]
+- id: eat-no-onions
+  category: indirect
+  url: /takeaway.html
+  ways: ["no onions in the pie please", "tell the kitchen no onions"]
+  changed: {note: '/(no|without) onion/'}
+  by_hand: [type Note for the kitchen = No onions in the pie]
+- id: eat-order-it
+  category: indirect
+  url: /takeaway.html
+  auto_confirm: true
+  ways: ["that's everything, go ahead and order it", "looks good, send it off"]
+  changed: {placed: 1}
+  by_hand: [click Review order, click Place order]
+- id: eat-already-delivery
+  category: already
+  url: /takeaway.html
+  ways: ["I want it delivered", "have them bring it to my place"]
+  changed: {}
+  by_hand: []
+- id: eat-how-much
+  category: question
+  url: /takeaway.html
+  ways: ["how much is it if I pick it up myself?", "what would it cost without the delivery"]
+  changed: {}
+  expect_said: "\\b9\\b|nine"
+  by_hand: ["say It would be $9."]
+- id: eat-take-it-off
+  category: changed-mind
+  url: /takeaway.html
+  auto_confirm: true
+  ways: ["take the pie off again, I changed my mind", "actually I don't want the pie any more"]
+  changed: {Mushroom pie: 0}
+  by_hand: [click One less Mushroom pie]

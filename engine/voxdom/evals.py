@@ -95,6 +95,22 @@ def did_only(t: dict, did: list[str] | None) -> str:
     return "" if fine else f"did {did}"
 
 
+def changed_only(t: dict, changes: dict | None) -> tuple[str, bool]:
+    """What's wrong with everything that is different on the page now (see eval/tasks/everyday.yaml), "" if nothing, and
+    whether at least the wanted changes are there."""
+    if "changed" not in t:
+        return "", True
+    if changes is None:
+        return "left the page", False
+
+    def fits(want, got) -> bool:
+        if isinstance(want, str) and len(want) > 1 and want[0] == want[-1] == "/":
+            return got is not None and bool(re.search(want[1:-1], str(got), re.I))
+        return want == got and isinstance(want, bool) == isinstance(got, bool)
+    there = all(k in changes and fits(v, changes[k]) for k, v in t["changed"].items())
+    return "" if there and len(changes) == len(t["changed"]) else f"changed {changes}", there
+
+
 def reached(t: dict, did: list[str] | None, ok_check: bool, held_before: bool) -> bool | None:
     """Did the wanted thing happen, whatever else did? None: nothing was wanted (a question, noise), or it
     can't be told, because the check already held before the request."""
@@ -357,6 +373,14 @@ async def cmd_eval(args) -> int:
                     (f"{len(steps)} steps" if len(steps) > t.get("max_steps", 99) else "")
                 passed = passed and not wrong
                 speech += f" [{wrong}]" if wrong else ""
+            elif "changed" in t:
+                here = [x for x in open_pages if x["url"].split("#")[0] == url]
+                page = await env.browser.attach(here[0]) if here else None
+                wrong, there = changed_only(t, await page.evaluate("changes()") if page else None)
+                wrong = wrong or ("opened another page" if len(open_pages) > 1 else "")
+                passed = passed and not wrong
+                speech += f" [{wrong}]" if wrong else ""
+                ok_check, held_before = ok_check and there, held_before and not t["changed"]
             elif t.get("tabs"):   # which of them are still open
                 left = {x["title"] for x in await env.browser.page_targets()} & set(t["tabs"])
                 keep, extra = set(t["tabs_left"]), left - set(t["tabs_left"])
