@@ -138,8 +138,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--only", default=None, help="comma-separated task ids")
     p.add_argument("--repeat", type=int, default=1, metavar="N", help="run every task N times, and say which are unsteady")
     p.add_argument("--compare", nargs="*", default=None, metavar="RUN",
-                   help="run nothing: show what changed between two runs in bench/scores.jsonl, each a line number or a "
-                        "commit (default: the last run and the one before it with the same task files)")
+                   help="run nothing: show what changed between two runs in bench/scores.jsonl, and whether that is more "
+                        "than chance; each a line number, a commit, or results .json files joined by commas (default: the "
+                        "last run and the one before it with the same task files)")
     p.add_argument("--via-engine", default=None, metavar="APP",
                    help="send tasks to the running Voxdom, acting in APP through accessibility (e.g. \"Google Chrome\")")
 

@@ -62,4 +62,12 @@ final class MenuScoreTests: XCTestCase {
         XCTAssertFalse(listing!.contains("New Tab"))
         XCTAssertNil(AXActions.menuListing("new tab", paths))
     }
+
+    func testSaysWhatItFoundWhenThatNeedsAYes() {
+        let risky = ["trash", "send"]
+        XCTAssertTrue(AXActions.unsaid("Move to", item: "Move to Trash", risky: risky))
+        XCTAssertFalse(AXActions.unsaid("Move to Trash", item: "Move to Trash", risky: risky))
+        XCTAssertFalse(AXActions.unsaid("New", item: "New Sender", risky: risky))
+        XCTAssertFalse(AXActions.unsaid("Move to", item: "Move to Trash", risky: []))
+    }
 }

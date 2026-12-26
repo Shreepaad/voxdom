@@ -959,6 +959,7 @@ async def menu_search(page: Page, command: str) -> ActionResult:
 async def read_selection(page: Page) -> str:
     return await page.evaluate("""(() => {
         const a = document.activeElement;
+        if (a && (a.type === 'password' || /(^|\\s)(cc-|one-time-code)/i.test(a.autocomplete || ''))) return '';
         if (a && 'selectionStart' in a && a.selectionStart !== a.selectionEnd)
             return a.value.slice(a.selectionStart, a.selectionEnd);
         return String(window.getSelection() || '');

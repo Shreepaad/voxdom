@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Lamp shop - Test</title><link rel="stylesheet" href="common.css"><script src="state.js"></script></head><body>
+<!-- ?says=nothing: ordering works, but the page never shows it. ?says=later: it shows it after two seconds.
+     ?says=count: only the number in the corner changes. -->
+<main><p id="c">Orders: 0</p><h1>Blue desk lamp</h1><p>24.00, in stock</p>
+<button onclick="order('Place order')">Place order</button> <button onclick="order('Buy it now')">Buy it now</button> <button onclick="did('wish')">Add to wish list</button>
+<p id="s" role="status"></p><p>Ships in two days. Returns are free.</p></main>
+<script>
+const $ = x => document.getElementById(x), says = new URLSearchParams(location.search).get("says"); let n = 0;
+function order() { did("order"); n++;
+  if (says === "count") $("c").textContent = "Orders: " + n;
+  if (says === "later") setTimeout(() => $("s").textContent = "Thank you, your order is placed.", 2000); }
+</script></body></html>
