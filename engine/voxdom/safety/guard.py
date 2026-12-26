@@ -61,6 +61,10 @@ class Guard:
             (do != "open" and (n > 1 or self.check({"tool": "click", "text": button or ""}).needs_confirmation))
         return Verdict(needs_confirmation=bool(asks), reason=f"{what} {n} item{'s' * (n != 1)}: {_named(items)}")
 
+    def composes(self, el) -> bool:
+        """A field for something that goes to another person."""
+        return bool(_COMPOSE.search(f"{el.name} {el.context or ''}"))
+
     def covers(self, button: str, el) -> bool:
         """`each` found this control for the button you agreed to. False: it does something else that
         needs its own yes ("Archive and Delete" for "Archive", a button in a macOS prompt)."""

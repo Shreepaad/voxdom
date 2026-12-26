@@ -29,9 +29,9 @@ class Memory:
             if now - m["t"] > self.SECONDS:
                 continue
             line = f'- "{m["request"][:200]}"'
-            if m["did"]:
-                line += f' -> did: {m["did"]}'
-            said = (m["said"] or "").strip()
+            if m["did"]:   # (on one line: a second one would read as another command)
+                line += f' -> did: {" ".join(m["did"].split())}'
+            said = " ".join((m["said"] or "").split())
             if said:
                 verb = {"ask_user": "asked", "answer": "answered"}.get(m["status"], "said")
                 line += f'; {verb}: "{said[:600]}"'
