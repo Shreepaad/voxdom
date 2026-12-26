@@ -154,4 +154,28 @@ final class ReadAppTests: FakeAppCase {
         XCTAssertLessThan(fake.calls, 250)
         XCTAssertTrue(s.text.contains("more elements outside the visible area"))
     }
+
+    func testClickableGroupsBelowEachOtherAreRows() {
+        let group = { (name: String, f: CGRect) in node("AXGroup", name, at: f, actions: self.press) }
+        let s = show(node("AXWindow", "Chat", at: screen, [
+            group("Omar Reyes", box(0, 0, 300, 60)), group("Priya Shah", box(0, 60, 300, 60)), group("Grace Hopper", box(0, 120, 300, 40)),
+            group("Search", box(0, 200, 100, 40)), group("Send", box(900, 700, 80, 40))]))
+        XCTAssertEqual(s.elements.keys.sorted().map { s.elements[$0]!.role }, ["row", "row", "row", "group", "group"])
+        XCTAssertTrue(s.text.contains("[2] row \"Priya Shah\""), s.text)
+    }
+
+    func testAFileIconHasANumber() {
+        show(node("AXWindow", "Downloads", at: screen, [node("AXImage", "tickets.pdf", at: box(0, 0, 80, 80), actions: ["AXOpen", "AXShowMenu"])]))
+        XCTAssertGreaterThan(id("tickets.pdf"), 0)
+        XCTAssertEqual(act("double_click", 1).detail, "opened it")
+        XCTAssertTrue(fake.clicked.isEmpty)
+    }
+
+    /// Each mail of a conversation is a web page of its own.
+    func testAWholeConversationIsRead() {
+        let mail = { (s: String, y: CGFloat) in node("AXWebArea", at: box(300, y, 700, 200), [text(s, at: box(300, y, 700, 20))]) }
+        show(node("AXWindow", "Mail", at: screen, [text("Inbox", at: box(0, 0, 100, 20)), mail("Shall we meet on Thursday?", 0),
+                                                   mail("Friday is better.", 200), node("AXWebArea", at: box(0, 0, 0, 0), [text("tracking", at: box(0, 0, 0, 0))])]))
+        XCTAssertEqual(act("read").detail, "Shall we meet on Thursday?\nFriday is better.")
+    }
 }

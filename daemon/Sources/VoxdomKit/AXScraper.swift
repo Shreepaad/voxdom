@@ -4,7 +4,7 @@ import ApplicationServices
 /// One actionable element in a native snapshot. Mirrors the Python `Element`.
 public struct AXElementInfo: Codable {
     public let id: Int
-    public let role: String
+    public var role: String
     public var name: String
     public var value: String?
     public var states: [String]
@@ -202,6 +202,7 @@ public final class AXScraper {
         w.flush(0)
         w.findFocus(appEl)
         w.otherWindows(AX.elements(appEl, kAXWindowsAttribute), front: window)
+        w.nameRows()
         w.assignContexts()
         let common = AXScraper.commonActions(Array(snap.elements.values))
         if !common.isEmpty {
@@ -498,7 +499,7 @@ public final class AXScraper {
             let maybe = isChoice || ((n.role == "AXGroup" || n.role == "AXImage") && !inWidget && vis == true
                                      && !AXScraper.isPane(n.frame, children: n.children.count, in: window))
             let rawActs = maybe ? actionNames(el) : []
-            if maybe, AXScraper.isActionable(rawActs) {
+            if maybe, AXScraper.isActionable(rawActs) || rawActs.contains("AXOpen") {
                 // Not a control by role, but it does something (a clickable group, an image with a
                 // menu, an option in a list): number it like any control.
                 flush(indent)
@@ -682,12 +683,13 @@ public final class AXScraper {
                 if let name = icon.name.isEmpty ? AXScraper.cleanIdentifier(icon.identifier) : icon.name { return name }
             }
             if n.role == "AXRow" { return "" }
-            if !n.help.isEmpty { return n.help }
+            if !n.help.isEmpty, n.help.count <= 40 { return n.help }
             if let f = n.frame, AXScraper.labelled.contains(n.role) {
                 let texts = siblings.prefix(40).map { peek($0) }.filter { $0.role == "AXStaticText" }
                 let places = texts.compactMap { t in t.frame.map { (AX.valueText(t.value) ?? t.name, $0) } }.filter { !$0.0.isEmpty }
                 if let label = AXScraper.labelBeside(f, n.role, places) { return label }
             }
+            if !n.help.isEmpty { return n.help }
             if ["AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(n.role) { return "" }
             let plain = NSAccessibility.Role(rawValue: n.role).description(with: nil) ?? ""
             return n.roleDesc.lowercased() == plain.lowercased() ? "" : n.roleDesc
@@ -765,6 +767,14 @@ public final class AXScraper {
             return (out.isEmpty ? picture : out.joined(separator: "  ")).clipped(budget)
         }
 
+        /// Clickable groups below each other are the rows of a list, whatever they are made of.
+        mutating func nameRows() {
+            let groups = snap.elements.values.filter { $0.role == "group" && !$0.name.isEmpty }
+            for ids in AXScraper.stacks(groups.compactMap { e in e.bounds.map { (e.id, $0) } }) {
+                for id in ids { snap.elements[id]?.role = "row" }
+            }
+        }
+
         mutating func assignContexts() {
             var groups: [String: [(Int, AXUIElement?)]] = [:]
             for (id, ctx) in pending {
@@ -782,14 +792,7 @@ public final class AXScraper {
                     }
                 }
             }
-            // Re-render element lines with contexts.
-            for (i, line) in lines.enumerated() {
-                let trimmed = line.drop(while: { $0 == " " })
-                guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]"),
-                      let id = Int(trimmed[trimmed.index(after: trimmed.startIndex)..<close]),
-                      let e = snap.elements[id], e.context != nil else { continue }
-                lines[i] = String(line.prefix(line.count - trimmed.count)) + Self.fmt(e)
-            }
+            rerender()
         }
 
         /// Re-draw every element line from snap.elements (after they were edited).

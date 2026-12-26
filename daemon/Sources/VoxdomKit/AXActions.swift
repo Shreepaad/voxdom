@@ -777,16 +777,21 @@ public final class AXActions {
         AXUIElementSetMessagingTimeout(app, 0.5)
         guard let win = AX.element(app, kAXFocusedWindowAttribute) ?? AX.elements(app, kAXWindowsAttribute).first
         else { return ActionResult(false, "no window to read") }
-        // Prefer the page/document area over the app's toolbars and sidebars.
-        var root = win
+        // Prefer the page/document areas over the app's toolbars and sidebars. A conversation in a mail
+        // app has one for each mail.
+        var roots: [AXUIElement] = []
         var queue = [win], head = 0
-        while head < queue.count && head < 3000 {
+        let searching = Date().addingTimeInterval(1)
+        while head < queue.count && head < 3000 && Date() < searching {
             let el = queue[head]; head += 1
-            let role = AX.string(el, kAXRoleAttribute) ?? ""
-            if role == "AXWebArea" { root = el; break }
-            queue += AX.elements(el, kAXChildrenAttribute)
+            let m = AX.multi(el, [kAXRoleAttribute, kAXChildrenAttribute, kAXSizeAttribute])
+            if m[kAXRoleAttribute] as? String == "AXWebArea" {
+                if AX.size(m[kAXSizeAttribute]).map({ $0.width > 0 && $0.height > 0 }) ?? true { roots.append(el) }
+                continue
+            }
+            queue += (m[kAXChildrenAttribute] as? [AnyObject] ?? []).compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         }
-        if root == win, let f = AX.element(app, kAXFocusedUIElementAttribute),
+        if roots.isEmpty, let f = AX.element(app, kAXFocusedUIElementAttribute),
            ["AXTextArea", "AXTextField"].contains(AX.string(f, kAXRoleAttribute) ?? ""),
            let v = AX.string(f, kAXValueAttribute), v.count > 200 {
             return ActionResult(true, excerpt(v, query))  // a document or note being edited
@@ -796,11 +801,12 @@ public final class AXActions {
         func walk(_ el: AXUIElement, _ depth: Int) {
             guard depth < 60, nodes < 30000, out.count < 60000, Date() < deadline else { return }
             nodes += 1
-            let v = AX.multi(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute])
+            let v = AX.multi(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute, kAXDescriptionAttribute])
             let role = v[kAXRoleAttribute] as? String ?? ""
             if ["AXButton", "AXMenuButton", "AXPopUpButton", "AXScrollBar", "AXMenuBar", "AXToolbar"].contains(role) { return }
             if role == "AXStaticText" || role == "AXTextArea" || role == "AXTextField" {
-                if let t = v[kAXValueAttribute] as? String, !t.isEmpty { out += t + (role == "AXStaticText" ? " " : "\n") }
+                let said = [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].lazy.compactMap { v[$0] as? String }
+                if let t = role == "AXStaticText" ? said.first(where: { !$0.isEmpty }) : v[kAXValueAttribute] as? String, !t.isEmpty { out += t + (role == "AXStaticText" ? " " : "\n") }
                 if role != "AXStaticText" { return }
             } else if role == "AXHeading" || role == "AXParagraph" || role == "AXRow" || role == "AXListItem" {
                 if !out.hasSuffix("\n") { out += "\n" }
@@ -809,7 +815,11 @@ public final class AXActions {
                 walk(c as! AXUIElement, depth + 1)
             }
         }
-        walk(root, 0)
+        for root in roots.isEmpty ? [win] : roots {
+            while out.last == " " { out.removeLast() }
+            if !out.isEmpty, !out.hasSuffix("\n") { out += "\n" }
+            walk(root, 0)
+        }
         let text = out.replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "\\n\\s*\\n+", with: "\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)

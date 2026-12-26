@@ -75,6 +75,16 @@ extension AXScraper {
         return f.height > max(200, window.height / 2)
     }
 
+    /// The columns of three or more boxes of one width and about one height, each below the last.
+    static func stacks(_ boxes: [(id: Int, box: [Double])]) -> [[Int]] {
+        Dictionary(grouping: boxes) { "\(Int($0.box[0] / 4)) \(Int($0.box[2] / 4))" }.values.compactMap { column in
+            let c = column.sorted { $0.box[1] < $1.box[1] }, heights = c.map(\.box[3])
+            guard c.count >= 3, heights.max()! <= min(200, 3 * heights.min()!),
+                  zip(c, c.dropFirst()).allSatisfy({ $1.box[1] >= $0.box[1] + $0.box[3] - 4 }) else { return nil }
+            return c.map(\.id)
+        }
+    }
+
     /// Which of many things below each other are in sight or close to it, asking only a few where they
     /// are. Nil: they aren't in order, or all fit.
     static func inSight(_ count: Int, _ clip: CGRect, _ frame: (Int) -> CGRect?) -> [Int]? {
