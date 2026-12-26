@@ -1650,11 +1650,13 @@ class Agent:
                 all(self._last_ok.get(k) == action.get(k) for k in ("tool", "element_id", "text")):
             return "error", "this exact text was already typed in the previous step; do not type it again"
         if tool == "click_point":
-            verdict = self.guard.check({"tool": "vision_click", "text": self._last_look}, tree)
+            under = await _safe(env.label_at(action.get("text") or "")) if hasattr(env, "label_at") else ""
+            verdict = self.guard.check({"tool": "vision_click", "text": self._last_look, "under": under}, tree)
         else:
             if tool == "key" and "+" in (action.get("text") or "") and hasattr(env, "shortcuts"):
                 action = dict(action, does=shortcut_command(action["text"], await _safe(env.shortcuts()) or []))
-            verdict = self.guard.check(action, tree)
+            hrefs = await _safe(env.hrefs(action["ids"])) if tool == "open_tabs" and hasattr(env, "hrefs") else None
+            verdict = self.guard.check(dict(action, urls=hrefs) if hrefs else action, tree)
         if verdict.blocked:
             return "blocked", verdict.reason
         if tool == "quit_app":
@@ -2427,7 +2429,8 @@ def _without_screen_text(trace: dict) -> dict:
     speech and results are only counted, and words in an action are kept if the user said them."""
     size = lambda s: f"[{len(s)} characters, not saved]" if s else ""
     said = set(re.findall(r"\w+", trace.get("request", "").lower()))
-    own = lambda s: s if set(re.findall(r"\w+", s.lower())) <= said or re.fullmatch(r"[\d\s,.-]*", s) else size(s)
+    own = lambda s: s if set(re.findall(r"\w+", s.lower())) <= said else size(s)
+    place = lambda s: s if re.fullmatch(r"[\d\s,.-]*", s) else own(s)   # a tab's number or a point, not a typed code
 
     def site(address: str) -> str:
         try:
@@ -2437,7 +2440,8 @@ def _without_screen_text(trace: dict) -> dict:
             return ""
 
     def act(a: dict) -> dict:
-        ours = {"navigate": site, **dict.fromkeys(("key", "scroll", "open_app", "quit_app"), str)}.get(a.get("tool"), own)
+        ours = {"navigate": site, **dict.fromkeys(("key", "scroll", "open_app", "quit_app"), str),
+                **dict.fromkeys(("click_point", "drag", "switch_tab", "close_tabs", "read_tabs", "open_tabs"), place)}.get(a.get("tool"), own)
         return {k: ours(a[k]) if k == "text" else own(a[k]) if k == "button" else a[k]
                 for k in ("tool", "element_id", "text", "do", "button") if a.get(k) is not None}
 
