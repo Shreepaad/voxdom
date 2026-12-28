@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date
+from datetime import datetime
 
 from .schema import format_output
 
@@ -551,9 +551,9 @@ def user_message(request: str, screen: str, history: list[dict], selection: str 
                      "screen now (element numbers above are still valid):\n"
                      + changes if changes else "Screen now: the same as the Screen above.")
     # After the screen: they change with every command, and what follows a change is read again.
-    # Today sits after CHECKPOINT ("Steps so far") so a date rollover never invalidates cached screen states.
-    today = date.today()
-    parts.append(f"Today: {today.strftime('%a %b')} {today.day} (times without a date are today)")
+    # Today sits after CHECKPOINT ("Steps so far") so a new minute or day never invalidates cached screen states.
+    now = datetime.now()
+    parts.append(f"Today: {now.strftime('%a %b')} {now.day}, {now.hour % 12 or 12}:{now:%M %p} (times without a date are today)")
     parts += ["", "What the user told you before:", notes] if notes else []
     parts += ["", EARLIER, memory] if memory else []
     parts.append(f"Request: {request}")
