@@ -1,6 +1,7 @@
 """Doing what was asked and nothing more: when it stops, what it won't press or pick again, and how evals check it."""
 import asyncio
 import json
+import re
 import subprocess
 
 import pytest
@@ -570,6 +571,11 @@ def test_user_message_places_today_after_steps_and_before_notes_memory_and_reque
     idx2 = {k: msg2.index(k) for k in ("Steps so far", "Screen now:", "Today: ", "What the user told you before:", "Request: do it")}
     assert idx2["Steps so far"] < idx2["Screen now:"] < idx2["Today: "] < idx2["What the user told you before:"] < idx2["Request: do it"]
     assert max(prompt.checkpoints(msg2)) < msg2.index("Today: ")
+
+
+def test_the_time_is_told_so_it_can_be_asked_for():
+    msg = prompt.user_message("what time is it", "[1] button \"OK\"", [])
+    assert re.search(r"Today: \w{3} \w{3} \d{1,2}, \d{1,2}:\d\d [AP]M ", msg)
 
 
 def test_kind_question_has_bare_complaint_and_directive_examples():
